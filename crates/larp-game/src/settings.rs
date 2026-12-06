@@ -44,7 +44,7 @@ pub enum Target {
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
-    /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
+    /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
@@ -250,6 +250,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
@@ -369,9 +370,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -379,7 +380,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 4x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
@@ -452,7 +453,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default).",
+        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default; automatically 0 when DLSS, FSR, or DittoSR is active unless overridden here or by LARP_KEEP_GAME_TAA=1).",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],

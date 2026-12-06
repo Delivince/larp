@@ -116,6 +116,30 @@ fn await_persistence(store: &Store, blob: &[u8]) {
     }
 }
 
+#[test]
+fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
+    use super::super::make::Pending;
+
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let first_run = disk(&scratch.0, A);
+    assert!(!driver.request(&first_run, BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&first_run, BLOB_A);
+    drop(first_run);
+
+    let store = disk(&scratch.0, A);
+    let default = Pending::new(Vec::new(), None);
+    assert!(driver.request(&store, BLOB_A, default.needs_blob_only(false)));
+    driver.assert_calls(&[]);
+    assert!(default.release_if_unasked(false));
+
+    let resident = Pending::new(Vec::new(), None);
+    assert!(!driver.request(&store, BLOB_A, resident.needs_blob_only(true)));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    assert!(!resident.release_if_unasked(true));
+}
+
 fn a_b_a(identity_b: WindowsIdentity) {
     let scratch = Scratch::new();
     let driver = Driver::default();
@@ -278,4 +302,14 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.request(&store, BLOB_A, false);
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
+}
+
+#[test]
+fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
+    assert!(blobs_switch(None));
+    assert!(blobs_switch(Some("1")));
+    assert!(blobs_switch(Some("")));
+    assert!(!blobs_switch(Some("0")));
+    assert!(!blobs_switch(Some(" 0 ")));
+    assert!(!blobs_switch(Some("OFF")));
 }

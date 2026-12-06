@@ -313,6 +313,8 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
 }
 
@@ -1595,12 +1597,27 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
 static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
+/// Maps the title's native upscaler mode pick using its capability byte and whether
+/// a PC upscaler (DLSS/FSR) is answering in this run.
+fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
+    if pc_upscaler_answers {
+        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+    } else if picked == 7 {
+        6
+    } else {
+        picked
+    }
+}
+
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
 /// then where it picked the title's own upscaler (6) on a device that is
 /// not a Series S, FidelityFX (7) under the same condition on the caps as
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// When no PC upscaler answers (or the settings chose the title's own),
+/// a native Series S FidelityFX pick (7) falls back to the title's own
+/// TAA2 (6) so the console's un-translatable FSR4 shaders are not invoked.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1608,7 +1625,7 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -1746,6 +1763,33 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
         height.write(h);
     }
     h
+}
+
+/// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
+/// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
+/// when no PC upscaler is active (`LARP_UPSCALER=off` or none ready).
+pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if PICK_MODE.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            tracing::debug!(
+                "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
+                f.rva
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    }
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
@@ -2605,6 +2649,31 @@ pub fn speech(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_upscaler_mode;
+
+    #[test]
+    fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
+        // Without a PC upscaler answering, Series S native mode 7 falls back to TAA2 (6).
+        assert_eq!(map_upscaler_mode(7, 0x40, false), 6);
+        assert_eq!(map_upscaler_mode(7, 0x00, false), 6);
+        assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
+
+        // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
+        // mode 6 without cap bit stays 6, and native mode 7 stays 7.
+        assert_eq!(map_upscaler_mode(6, 0x40, true), 7);
+        assert_eq!(map_upscaler_mode(6, 0x00, true), 6);
+        assert_eq!(map_upscaler_mode(7, 0x40, true), 7);
+
+        // Unrelated modes remain unchanged in both directions.
+        for mode in [0, 1, 5, 8] {
+            assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
+            assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
     }
 }

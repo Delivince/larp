@@ -149,6 +149,8 @@ struct File {
     interface: Option<Interface>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
+    /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
+    od: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -182,14 +184,21 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// The usable file for program `hash` of `stage`.
-fn file(hash: &str, stage: &str) -> Option<&'static File> {
+fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let file = files().get(&(hash.to_owned(), stage))?;
+    files().get(&(hash.to_owned(), stage))
+}
+
+fn pick_heap_variant(file: &File) -> Option<&File> {
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
         return file.wide.as_deref();
     }
     Some(file)
+}
+
+/// The usable file for program `hash` of `stage`.
+fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    entry(hash, stage).and_then(pick_heap_variant)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -326,25 +335,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    // A wide variant inherits the portable file's interface and structure views.
-    // Only installed replacements qualify, so removing one also removes its variant.
-    for file in files.values_mut() {
-        let path = dir.join("heap-2097152").join(file.path.file_name().expect("loaded from the folder"));
-        if path.is_file() {
-            match load(&path) {
-                Ok((_, mut wide)) => {
-                    wide.views.clone_from(&file.views);
-                    wide.interface.clone_from(&file.interface);
-                    wide.heap = file.heap;
-                    file.wide = Some(Box::new(wide));
-                }
-                Err(why) => {
-                    refused += 1;
-                    tracing::warn!(file = %path.display(), "wide shader replacement refused: {why}");
-                }
-            }
-        }
-    }
+    attach_variants(dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -355,6 +346,48 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         "shader replacements: folder read"
     );
     Ok(files)
+}
+
+fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+    if !path.is_file() {
+        return None;
+    }
+    match load(path) {
+        Ok((_, mut variant)) => {
+            variant.views.clone_from(&base.views);
+            variant.interface.clone_from(&base.interface);
+            variant.heap = base.heap;
+            Some(variant)
+        }
+        Err(why) => {
+            *refused += 1;
+            tracing::warn!(file = %path.display(), "{label} shader replacement refused: {why}");
+            None
+        }
+    }
+}
+
+/// A variant inherits the portable file's interface and structure views.
+/// Only installed replacements qualify, so removing one also removes its variant.
+fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+    for file in files.values_mut() {
+        let fname = file
+            .path
+            .file_name()
+            .expect("loaded from the folder")
+            .to_owned();
+        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
+        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+            od.wide = load_variant(
+                &dir.join("nvidia-od").join("heap-2097152").join(&fname),
+                file,
+                "-Od wide",
+                refused,
+            )
+            .map(Box::new);
+            file.od = Some(Box::new(od));
+        }
+    }
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -501,6 +534,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         heap: false,
         interface: None,
         wide: None,
+        od: None,
     };
     Ok(((hash, stage), file))
 }
@@ -651,40 +685,104 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-/// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
-/// on native Windows NVIDIA drivers in the affected `616.00..621.00` range
-/// (issue #249 compiler OOM), unless overridden via `LARP_NVIDIA_SHADOW_REPLACE`.
-fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvidiaShadowPolicy {
+    UseO3,
+    UseOd,
+    Skip,
+}
+
+/// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
+/// - Only NVIDIA Blackwell (`RTX 50xx`) on `616.00..621.00` triggers `ptxas` OOM
+///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
+///   `Skip` if `nvidia-od/` is absent).
+/// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
+/// - `LARP_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
+fn nvidia_shadow_policy(
+    hash: &str,
+    stage: &str,
+    env_override: Option<&str>,
+    driver_version: Option<u32>,
+    is_blackwell: bool,
+    has_od: bool,
+) -> NvidiaShadowPolicy {
     if stage != "compute" || hash != "191ecaed66eea3b1" {
-        return false;
+        return NvidiaShadowPolicy::UseO3;
     }
-    match std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok().as_deref().map(str::trim) {
-        Some("1") => return false,
-        Some("0") => return true,
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "o3" | "on") => return NvidiaShadowPolicy::UseO3,
+        Some("od") => {
+            return if has_od {
+                NvidiaShadowPolicy::UseOd
+            } else {
+                NvidiaShadowPolicy::UseO3
+            };
+        }
+        Some("0" | "off" | "skip") => return NvidiaShadowPolicy::Skip,
         _ => {}
     }
-    let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
-        return false;
-    };
-    if (61600..62100).contains(&version) {
-        tracing::warn!(
-            hash,
-            driver = format_args!("{}.{:02}", version / 100, version % 100),
-            "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
-        );
-        return true;
+    if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
+        return if has_od {
+            NvidiaShadowPolicy::UseOd
+        } else {
+            NvidiaShadowPolicy::Skip
+        };
     }
-    false
+    NvidiaShadowPolicy::UseO3
 }
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if skip_nvidia_shadow_oom(hash, stage) {
-        return None;
-    }
-    let file = file(hash, stage)?;
+    let base = entry(hash, stage)?;
+    let o3_variant = pick_heap_variant(base);
+    let od_variant = base.od.as_deref().and_then(pick_heap_variant);
+    let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+        let host_info = crate::host::host();
+        let ver = host_info.and_then(|h| h.nvidia_driver_version());
+        let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
+        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+            NvidiaShadowPolicy::Skip => {
+                if let Some(version) = ver {
+                    tracing::warn!(
+                        hash,
+                        driver = format_args!("{}.{:02}", version / 100, version % 100),
+                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+                    );
+                } else {
+                    tracing::warn!(hash, "shader replacement skipped (LARP_NVIDIA_SHADOW_REPLACE=0)");
+                }
+                return None;
+            }
+            NvidiaShadowPolicy::UseOd => {
+                let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+                tracing::info!(
+                    hash,
+                    driver = %driver,
+                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                );
+                od_variant?
+            }
+            NvidiaShadowPolicy::UseO3 => {
+                if env
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
+                    && od_variant.is_none()
+                {
+                    tracing::warn!(
+                        hash,
+                        stage,
+                        "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
+                    );
+                }
+                o3_variant?
+            }
+        }
+    } else {
+        o3_variant?
+    };
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -913,4 +1011,32 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
+        const H: &str = "191ecaed66eea3b1";
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false), NvidiaShadowPolicy::UseO3);
+
+        for drv in [61656, 61664, 61692, 61714] {
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, false), NvidiaShadowPolicy::Skip);
+        }
+
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true), NvidiaShadowPolicy::UseO3);
+
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true), NvidiaShadowPolicy::UseOd);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
 }

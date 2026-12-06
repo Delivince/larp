@@ -1,6 +1,7 @@
-//! Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), for build 1.0.2.1
-//! (RVAs from the preferred base `0x140000000`). Off by default: the mouse
-//! then keeps turning the right stick (`gameinput::mouse`).
+//! Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`, default on when MnK is
+//! active), for build 1.0.2.1 (RVAs from the preferred base `0x140000000`). Set
+//! `LARP_MOUSE_CAMERA=stick` (or `0`/`off`) to restore emulated right-stick
+//! camera control (`gameinput::mouse`).
 //!
 //! Ported from Darner (`crates/darner-hle/src/mousehook.rs`, GPL-3.0,
 //! TrustNo1, git.gtahub.st/trustno1/Darner): the look hook and the radial
@@ -68,11 +69,18 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// `LARP_MOUSE_CAMERA=direct`, with mouse and keyboard on.
+fn parse_direct_camera(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) if v.is_empty() => true,
+        Some(v) => !matches!(v.as_str(), "0" | "off" | "false" | "no" | "stick" | "emulated"),
+    }
+}
+
+/// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
+/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled()
-        && std::env::var("LARP_MOUSE_CAMERA")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "direct" | "1" | "native"))
+    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -212,7 +220,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * mouse::look_sensitivity();
+        let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
@@ -361,5 +369,25 @@ pub unsafe fn install(base: usize) {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_direct_camera;
+
+    #[test]
+    fn direct_camera_defaults_on_with_stick_opt_out() {
+        assert!(parse_direct_camera(None));
+        assert!(parse_direct_camera(Some("")));
+        assert!(parse_direct_camera(Some("direct")));
+        assert!(parse_direct_camera(Some("1")));
+        assert!(parse_direct_camera(Some("native")));
+        assert!(!parse_direct_camera(Some("stick")));
+        assert!(!parse_direct_camera(Some("emulated")));
+        assert!(!parse_direct_camera(Some("0")));
+        assert!(!parse_direct_camera(Some("off")));
+        assert!(!parse_direct_camera(Some("false")));
+        assert!(!parse_direct_camera(Some(" OFF ")));
     }
 }

@@ -52,6 +52,7 @@ pub mod dlss;
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
+pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
@@ -133,7 +134,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
-pub use output_mode::set_present_size;
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

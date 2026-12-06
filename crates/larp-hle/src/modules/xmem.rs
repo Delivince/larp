@@ -58,6 +58,66 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
+/// Virtual address space reserved below 4 GiB before `D3D12CreateDevice` runs,
+/// so AMD's `amdxc64.dll` cannot exhaust the low 4 GiB before the title's
+/// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
+static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
+/// 4 GiB before the host D3D12 device is created. Released automatically if a
+/// 32-bit `XMemVirtualAlloc` needs the space.
+pub fn reserve_low4g_cushion() {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    for mb in [512usize, 384, 256] {
+        // SAFETY: reserves virtual address space only (no commit).
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                mb * MIB,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *slot = Some(at as usize);
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                size_mb = mb,
+                "xmem: reserved low-4GiB cushion for 32-bit title allocations"
+            );
+            return;
+        }
+    }
+}
+
+fn release_low4g_cushion() -> bool {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = slot.take() else {
+        return false;
+    };
+    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` above.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        "xmem: released low-4GiB cushion for 32-bit title allocation"
+    );
+    true
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -136,7 +196,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -151,7 +211,38 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    if base.is_null() {
+    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                &mut parameter,
+                1,
+            )
+        };
+    }
+    if at.is_null() {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            base = format_args!("{base:p}"),
+            size,
+            size_mb = size / MIB,
+            asked_kind = format_args!("{asked_kind:#x}"),
+            kind = format_args!("{kind:#x}"),
+            flags = format_args!("{flags:#x}"),
+            lowest = format_args!("{lowest:#x}"),
+            highest = format_args!("{highest:#x}"),
+            %error,
+            "XMemVirtualAlloc: failed"
+        );
+        if base.is_null() && flags & ADDRESS_32BIT != 0 {
+            log_low4g_map();
+        }
+    } else if base.is_null() {
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
@@ -172,6 +263,52 @@ pub extern "system" fn XMemVirtualAlloc(
         physical().reservations.insert(at as usize, size);
     }
     at
+}
+
+/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
+/// when a 32-bit `XMemVirtualAlloc` fails.
+fn log_low4g_map() {
+    use windows_sys::Win32::System::Memory::MEM_FREE;
+    let mut addr: usize = 0;
+    let limit: usize = 1usize << 32;
+    let mut max_free: usize = 0;
+    let mut total_free: usize = 0;
+    let mut busy = Vec::new();
+    while addr < limit {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                addr as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 || info.RegionSize == 0 {
+            break;
+        }
+        let end = addr.saturating_add(info.RegionSize).min(limit);
+        let span = end.saturating_sub(addr);
+        if info.State == MEM_FREE {
+            max_free = max_free.max(span);
+            total_free += span;
+        } else if span >= 32 * MIB {
+            busy.push(format!(
+                "{addr:#x}..{end:#x} ({} MiB, state={:#x}, type={:#x})",
+                span / MIB,
+                info.State,
+                info.Type
+            ));
+        }
+        addr = end;
+    }
+    tracing::warn!(
+        max_free_mb = max_free / MIB,
+        total_free_mb = total_free / MIB,
+        large_regions = ?busy,
+        "XMemVirtualAlloc: low 4 GiB address space map"
+    );
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the

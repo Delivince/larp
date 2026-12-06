@@ -62,13 +62,20 @@ pub enum PipelinesFrom {
 /// (`pipeline_cache_dir`). An empty value, or `default` in the file, asks
 /// for none: `<cache>/pipelines` is then the folder.
 pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
+    // Surrounding spaces and quotes go, as cmd keeps them (`set X="D:\a b"`);
+    // a value that is no Unicode is taken as it is.
+    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
     if let Some(dir) = env.filter(|v| !v.is_empty()) {
         return Some((PathBuf::from(dir), PipelinesFrom::Env));
     }
     let dir = setting
-        .map(|v| v.trim().trim_matches('"').trim())
+        .map(unquoted)
         .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
     Some((PathBuf::from(dir), PipelinesFrom::Settings))
+}
+
+fn unquoted(value: &str) -> &str {
+    value.trim().trim_matches('"').trim()
 }
 
 /// Returns `dir` as an absolute path, creating it, after checking that it is
@@ -154,6 +161,21 @@ mod tests {
             pipelines_override(None, Some("  \"E:\\my cache\\pipelines\" ")),
             Some((PathBuf::from(r"E:\my cache\pipelines"), PipelinesFrom::Settings))
         );
+    }
+
+    /// cmd keeps the quotes of `set LARP_PIPELINE_CACHE_DIR="D:\my pso"` and
+    /// the space before `&&`; the variable is read as the file's value is.
+    #[test]
+    fn the_environment_value_is_trimmed_and_unquoted() {
+        for value in ["\"D:\\my pso\"", "D:\\my pso ", " \"D:\\my pso\" "] {
+            assert_eq!(
+                pipelines_override(env(value), None),
+                Some((PathBuf::from(r"D:\my pso"), PipelinesFrom::Env)),
+                "{value:?}"
+            );
+        }
+        // Quotes alone are as unset.
+        assert_eq!(pipelines_override(env("\"\""), None), None);
     }
 
     /// A folder of this test's own under the system's temporary folder.

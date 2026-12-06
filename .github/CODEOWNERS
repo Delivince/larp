@@ -1,0 +1,9 @@
+# Peer-review merge model: any accepted maintainer below can review, approve,
+# and merge PRs once CI is green (GitHub enforces no self-approval).
+* @gamingwithhomie @ZerefDragnee1l @vanya890 @ambrosia-works @SteamEngineAmur @ExzoTikStyle @Logan1h @prikhi @erdtreefaithful
+
+# Strictly repository-admin only (CI/workflows, dependencies, and PR #376 blob scoping).
+/.github/ @gamingwithhomie
+/Cargo.toml @gamingwithhomie
+/Cargo.lock @gamingwithhomie
+/crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie

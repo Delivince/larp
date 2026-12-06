@@ -129,6 +129,9 @@ impl Store {
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
+    if !blobs_on() {
+        return None;
+    }
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
     Some(STORE.get_or_init(|| {
         let scope = match native {
@@ -147,6 +150,29 @@ fn store() -> Option<&'static Store> {
         }
         store
     }))
+}
+
+/// Whether compiled pipelines are kept on disk and loaded from there
+/// (`LARP_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
+/// without a blob and none is kept, while the lists of the title's
+/// creations are still read and written. Under Wine with Mesa RADV on
+/// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
+/// the GPU where the same pipelines made anew did not (#732).
+fn blobs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
+        if !on {
+            tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
+        }
+        on
+    })
+}
+
+/// `LARP_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
+/// other value keeps them.
+fn blobs_switch(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:

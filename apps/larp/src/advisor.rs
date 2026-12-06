@@ -49,16 +49,22 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
         ) -> u32;
     }
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
-    if size < 16 || size > 4 * 1024 * 1024 {
+    if !(16..=4 * 1024 * 1024).contains(&size) {
         return None;
     }
     let mut buf = vec![0u8; size as usize];
     let got = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr(), size) };
-    if got < 16 {
+    if got < 16 || got > size {
         return None;
     }
     // RawSMBIOSData header is 8 bytes; table data starts at offset 8.
-    let data = &buf[8..got as usize];
+    parse_smbios_ram_below_rated(&buf[8..got as usize])
+}
+
+/// Parses raw SMBIOS table bytes (after the 8-byte `RawSMBIOSData` header)
+/// for Type 17 (Memory Device) entries running meaningfully below their rated
+/// speed.
+fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
     let mut i = 0usize;
     let mut worst: Option<(u16, u16)> = None;
     while i + 4 <= data.len() {
@@ -68,7 +74,7 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
             break;
         }
         // SMBIOS Type 17: Memory Device
-        // Offset 0x0C: Size (u16, 0 = empty slot)
+        // Offset 0x0C: Size (u16; 0 = empty slot, 0xFFFF = unknown)
         // Offset 0x15: Speed (rated MT/s, u16)
         // Offset 0x20: Configured Memory Speed (MT/s, u16, SMBIOS 2.7+)
         if kind == 17 && len >= 0x22 {
@@ -76,10 +82,10 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
             let rated = u16::from_le_bytes([data[i + 0x15], data[i + 0x16]]);
             let configured = u16::from_le_bytes([data[i + 0x20], data[i + 0x21]]);
             if mem_size != 0
-                && rated >= 2400
-                && rated < 20000
+                && mem_size != 0xFFFF
+                && (2400..20000).contains(&rated)
                 && configured >= 1600
-                && configured + 200 < rated
+                && configured.saturating_add(200) < rated
             {
                 worst = Some(match worst {
                     Some((c, r)) if c <= configured => (c, r),
@@ -87,16 +93,85 @@ fn check_ram_below_rated() -> Option<(u16, u16)> {
                 });
             }
         }
-        // Advance past formatted area + double-NUL string section
+        // Advance past formatted area + double-NUL string section.
         let mut j = i + len;
+        let mut terminated = false;
         while j + 1 < data.len() {
             if data[j] == 0 && data[j + 1] == 0 {
                 j += 2;
+                terminated = true;
                 break;
             }
             j += 1;
         }
+        if !terminated {
+            break;
+        }
         i = j;
     }
     worst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_smbios_ram_below_rated;
+
+    fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {
+        let mut t = vec![0u8; 0x28];
+        t[0] = 17;
+        t[1] = t.len() as u8;
+        t[0x0C..0x0E].copy_from_slice(&mem_size.to_le_bytes());
+        t[0x15..0x17].copy_from_slice(&rated.to_le_bytes());
+        t[0x20..0x22].copy_from_slice(&configured.to_le_bytes());
+        if strings.is_empty() {
+            t.extend_from_slice(&[0, 0]);
+        } else {
+            t.extend_from_slice(strings);
+            t.push(0);
+        }
+        t
+    }
+
+    #[test]
+    fn detects_xmp_off_and_picks_slowest_populated_dimm() {
+        let mut table = Vec::new();
+        // Type 0 header with a string section before Type 17 entries.
+        table.extend_from_slice(&[0, 8, 0, 0, 0, 0, 0, 0]);
+        table.extend_from_slice(b"BIOS\0\0");
+        // Populated DIMM at rated speed (3200/3200): no warning.
+        table.extend_from_slice(&type17(16384, 3200, 3200, b"DIMM_A1\0"));
+        assert_eq!(parse_smbios_ram_below_rated(&table), None);
+
+        // Add two underclocked DIMMs: 2666/3600 and 2133/3200 -> reports slowest (2133, 3200).
+        table.extend_from_slice(&type17(16384, 3600, 2666, b"DIMM_A2\0"));
+        table.extend_from_slice(&type17(16384, 3200, 2133, b"DIMM_B2\0"));
+        assert_eq!(parse_smbios_ram_below_rated(&table), Some((2133, 3200)));
+    }
+
+    #[test]
+    fn ignores_empty_and_unknown_size_slots() {
+        let mut table = Vec::new();
+        table.extend_from_slice(&type17(0, 3200, 2133, &[]));
+        table.extend_from_slice(&type17(0xFFFF, 3200, 2133, &[]));
+        assert_eq!(parse_smbios_ram_below_rated(&table), None);
+    }
+
+    #[test]
+    fn ignores_out_of_range_configured_speeds_without_overflowing() {
+        for configured in [u16::MAX - 100, u16::MAX] {
+            let table = type17(16384, 3200, configured, &[]);
+            assert_eq!(parse_smbios_ram_below_rated(&table), None);
+        }
+    }
+
+    #[test]
+    fn handles_truncated_and_malformed_tables_without_panicking() {
+        assert_eq!(parse_smbios_ram_below_rated(&[]), None);
+        assert_eq!(parse_smbios_ram_below_rated(&[17, 2, 0, 0]), None);
+        assert_eq!(parse_smbios_ram_below_rated(&[17, 0x28, 0, 0, 0, 0]), None);
+        // Valid Type 17 header without double-NUL terminator terminates cleanly.
+        let mut unterminated = type17(16384, 3200, 2133, &[]);
+        unterminated.pop();
+        assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));
+    }
 }

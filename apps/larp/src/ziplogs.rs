@@ -33,6 +33,40 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Writes a standard uncompressed (Store) ZIP file containing `(name, bytes)` entries.
+/// The text of a log or settings file whatever its encoding: UTF-16 by its
+/// byte order mark (LE or BE), UTF-8 without its mark, and anything else as
+/// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
+/// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
+/// in U+FFFD for it.
+fn decode_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        let mut text: String = char::decode_utf16(words)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect();
+        if !rest.len().is_multiple_of(2) {
+            text.push('\u{FFFD}');
+        }
+        text
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Adds the file at `path`, decoded ([`decode_text`]) and redacted
+/// ([`sanitize_text`]), to `entries` as `zip_name`; a file that cannot be
+/// read is left out.
+fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+    if let Ok(bytes) = fs::read(path) {
+        let clean = sanitize_text(&decode_text(&bytes));
+        entries.push((zip_name, clean.into_bytes()));
+    }
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
@@ -101,18 +135,49 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+/// The controls file larp reads, the first of its places that is a file,
+/// in the order `gameinput::mouse` tries them: `LARP_CONTROLS_INI`
+/// (`explicit`, trimmed), `<root>\controls.ini`,
+/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working folder's (`cwd`).
+fn controls_file(
+    explicit: Option<&str>,
+    root: &Path,
+    bin_dir: &Path,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+    explicit
+        .into_iter()
+        .chain([
+            root.join("controls.ini"),
+            root.join("data").join("7952987A").join("controls.ini"),
+            bin_dir.join("controls.ini"),
+        ])
+        .chain(cwd.map(|d| d.join("controls.ini")))
+        .find(|p| p.is_file())
+}
+
+/// The data folders to take each title's `crashes.log` and `settings.ini`
+/// from, with the folder name they get in the zip: the one larp uses
+/// (`configured`, `larp_core::Config`'s: `LARP_DATA_DIR`, else the user's
+/// folder) as `data`, and without the variable (`env_set`) the folder beside
+/// larp as well, which the launchers point the variable at.
+fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'static str, PathBuf)> {
+    let beside = root.join("data");
+    match configured {
+        Some(dir) if env_set || dir == beside => vec![("data", dir)],
+        Some(dir) => vec![("data", dir), ("data-beside-larp", beside)],
+        None => vec![("data", beside)],
+    }
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add_file = |zip_name: String, path: &Path| {
-        if let Ok(text) = fs::read_to_string(path) {
-            let clean = sanitize_text(&text);
-            entries.push((zip_name, clean.into_bytes()));
-        }
-    };
+    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 1. logs\*.log beside larp
     for dir in [root.join("logs"), bin_dir.join("logs")] {
@@ -129,26 +194,29 @@ pub fn run() -> Result<()> {
     }
 
     // 2. options.ini & controls.ini
-    for name in ["options.ini", "controls.ini"] {
-        let p = root.join(name);
-        if p.is_file() {
-            add_file(name.to_owned(), &p);
-        }
+    let options = root.join("options.ini");
+    if options.is_file() {
+        add_file("options.ini".to_owned(), &options);
+    }
+    let explicit = std::env::var("LARP_CONTROLS_INI").ok();
+    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
+        add_file("controls.ini".to_owned(), &controls);
     }
 
     // 3. data\*\crashes.log & settings.ini
-    let data_dir = std::env::var_os("LARP_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("data"));
-    if let Ok(rd) = fs::read_dir(&data_dir) {
-        for ent in rd.flatten() {
-            let sub = ent.path();
-            if sub.is_dir() {
-                let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
-                for fname in ["crashes.log", "settings.ini"] {
-                    let p = sub.join(fname);
-                    if p.is_file() {
-                        add_file(format!("data/{title_id}/{fname}"), &p);
+    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
+    let env_set = std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty());
+    for (prefix, data_dir) in data_dirs(configured, env_set, root) {
+        if let Ok(rd) = fs::read_dir(&data_dir) {
+            for ent in rd.flatten() {
+                let sub = ent.path();
+                if sub.is_dir() {
+                    let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
+                    for fname in ["crashes.log", "settings.ini"] {
+                        let p = sub.join(fname);
+                        if p.is_file() {
+                            add_file(format!("{prefix}/{title_id}/{fname}"), &p);
+                        }
                     }
                 }
             }
@@ -175,4 +243,125 @@ pub fn run() -> Result<()> {
     let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
     println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod encoding_tests {
+    use super::{add_text_file, decode_text};
+
+    /// A play.log written as UTF-16 LE (with its byte order mark) goes into
+    /// the zip, decoded, with the profile path in it redacted. It was left
+    /// out before: `fs::read_to_string` refused it and nothing said so.
+    #[test]
+    fn a_utf16_play_log_is_included_and_redacted() {
+        let user = std::env::var("USERNAME").expect("USERNAME, which the redaction reads");
+        assert!(user.len() >= 2, "a USERNAME the redaction acts on");
+        let text = format!(r"INFO mods: C:\Users\{user}\Larp\bin\larp.exe")
+            + "\r\nERROR device removed\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let dir = std::env::temp_dir().join(format!("larp-ziplogs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).expect("the log written");
+        let mut entries = Vec::new();
+        add_text_file(&mut entries, "logs/play.log".to_owned(), &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1, "the log is in the zip");
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert_eq!(
+            got,
+            r"INFO mods: C:\Users\<user>\Larp\bin\larp.exe".to_owned()
+                + "\r\nERROR device removed\r\n"
+        );
+    }
+
+    #[test]
+    fn every_encoding_decodes() {
+        let be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("é ok".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(decode_text(&be), "é ok", "UTF-16 BE");
+        // Cut off after an odd byte, and a lone surrogate: each a U+FFFD.
+        assert_eq!(
+            decode_text(&[0xFF, 0xFE, b'o', 0, b'k', 0, b'!']),
+            "ok\u{FFFD}"
+        );
+        assert_eq!(decode_text(&[0xFF, 0xFE, 0x00, 0xD8, b'a', 0]), "\u{FFFD}a");
+        assert_eq!(
+            decode_text(b"\xEF\xBB\xBFkey = 1"),
+            "key = 1",
+            "UTF-8 without its mark"
+        );
+        assert_eq!(decode_text("plain é".as_bytes()), "plain é");
+        // A code-page byte (0xE9, é in Windows-1252) is replaced, the rest kept.
+        assert_eq!(
+            decode_text(b"caf\xE9 crash at +0x19f4f58"),
+            "caf\u{FFFD} crash at +0x19f4f58"
+        );
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::{controls_file, data_dirs};
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-ziplogs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        dir
+    }
+
+    /// The controls file larp loads, in larp's order: `LARP_CONTROLS_INI`,
+    /// beside the folder of `bin`, the title's data folder there, then `bin`.
+    #[test]
+    fn the_controls_file_is_the_one_larp_reads() {
+        let root = scratch("controls");
+        let bin = root.join("bin");
+        let title = root.join("data").join("7952987A");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&title).unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None), None);
+        // The working folder comes last, as in the game's loader.
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("controls.ini"), "w").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(cwd.join("controls.ini")));
+        std::fs::write(bin.join("controls.ini"), "a").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(bin.join("controls.ini")));
+        std::fs::write(title.join("controls.ini"), "b").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None), Some(title.join("controls.ini")));
+        std::fs::write(root.join("controls.ini"), "c").unwrap();
+        assert_eq!(controls_file(None, &root, &bin, None), Some(root.join("controls.ini")));
+        let elsewhere = root.join("mine.ini");
+        std::fs::write(&elsewhere, "d").unwrap();
+        let given = format!(" {} ", elsewhere.display());
+        assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
+        // A path given that is not there: larp goes on to its own places.
+        let missing = root.join("missing.ini").display().to_string();
+        assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Without `LARP_DATA_DIR` larp keeps its data in the user's folder
+    /// (`larp_core::Config`): that one is taken, and the folder beside larp
+    /// too, as the launchers use it. With the variable, that folder only.
+    #[test]
+    fn the_data_folders_are_the_ones_larp_writes() {
+        let root = Path::new("L:/Larp");
+        let user = PathBuf::from("U:/AppData/Local/larp/data");
+        assert_eq!(
+            data_dirs(Some(user.clone()), false, root),
+            vec![("data", user.clone()), ("data-beside-larp", root.join("data"))]
+        );
+        let set = PathBuf::from("D:/saves");
+        assert_eq!(data_dirs(Some(set.clone()), true, root), vec![("data", set)]);
+        // The launchers point the variable beside larp: one folder, once.
+        assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
+        assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
+    }
 }

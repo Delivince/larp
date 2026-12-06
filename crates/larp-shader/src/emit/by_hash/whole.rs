@@ -2,6 +2,18 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // CS_ShadowRenderTiledMiscCB (8 x 16 threads: one 16 x 16-pixel tile of checkerboarded
+    // local-light shadows per group, two console waves). Its stripped form (deep
+    // `without_skips`, the two host waves exchanging) translates but stands on an RTX 5070 Ti
+    // (driver 621.24) as 16 x 16-pixel blocks in every local-light shadow (issue #391: the
+    // "staircase" tiles); leaving the program out of the run (LARP_LEAVE_OUT) removes them,
+    // and the plain, PPPC and CBPPPC variants left out change nothing in the same scene.
+    // As the console runs it, with each thread carrying two console lanes, the wave-wide
+    // values (the first lane's tile word at 0x70-0xfc, `s_bcnt1` of VCC at 0x2adc and 0x4cf8
+    // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
+    // whole console wave's with no exchange.
+    (0x804b342cb4b9d1e9, Rule::LanePairs),
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP

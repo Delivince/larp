@@ -33,9 +33,22 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-pub(crate) fn active() -> bool {
+/// `LARP_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
+/// once for the run. Every reader of the switch asks here, so all agree.
+pub fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !*VIRTUAL.get_or_init(|| std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1"))
+    *VIRTUAL.get_or_init(|| {
+        let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
+        virtual_hud_said(value.as_deref())
+    })
+}
+
+fn virtual_hud_said(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+pub(crate) fn active() -> bool {
+    !virtual_hud()
         && larp_core::NATIVE_OUTPUT.get().is_some()
         && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
 }
@@ -99,7 +112,19 @@ pub(crate) fn viewport(
 
 #[cfg(test)]
 mod tests {
-    use super::virtual_size;
+    use super::{virtual_hud_said, virtual_size};
+
+    /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
+    #[test]
+    fn the_virtual_hud_switch_ignores_surrounding_whitespace() {
+        for on in ["1", "1 ", " 1", "1\r\n"] {
+            assert!(virtual_hud_said(Some(on)), "{on:?} turns it on");
+        }
+        for off in ["0", "", " ", "10", "on"] {
+            assert!(!virtual_hud_said(Some(off)), "{off:?} leaves it off");
+        }
+        assert!(!virtual_hud_said(None));
+    }
 
     #[test]
     fn virtual_dimensions_preserve_layout_across_aspects_and_scales() {
