@@ -619,7 +619,9 @@ impl Module {
                 self.learn(a, false, facts, depth - 1);
                 self.learn(b, false, facts, depth - 1);
             }
-            Op::Bin(Bin::Or, a, b) => facts.either(a, b),
+            // One term of an `or` that holds holds (the arm above takes
+            // one that does not).
+            Op::Bin(Bin::Or, a, b) if holds => facts.either(a, b),
             Op::Bin(Bin::Xor, a, b) => {
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
                     (None, Some((1, k))) => (a, k),
@@ -2196,6 +2198,41 @@ mod facts_tests {
                 .all(|v| *v != Stored::K(1) && *v != Stored::V(t))
         );
         assert_ne!(stored(&m, end), vec![Stored::K(1)]);
+    }
+
+    /// Below the side of a branch where an `or` did not hold, neither term
+    /// holds, and nothing says one of them does.
+    #[test]
+    fn an_or_that_did_not_hold_says_neither_term_holds() {
+        let (m, (yes, no)) = same(|k| {
+            let entry = k.m.new_block();
+            let (yes, no, end) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            let (a, b, t, u) = (
+                k.bit(entry, 0),
+                k.bit(entry, 1),
+                k.bit(entry, 2),
+                k.bit(entry, 3),
+            );
+            let ab = k.m.bin(entry, Bin::Or, a, b);
+            k.m.terminate(entry, Term::CondBr(ab, yes, no));
+            for blk in [yes, no] {
+                // b | a, a ? t : (t & b), b ? t : (a ? t : u)
+                let ba = k.m.bin(blk, Bin::Or, b, a);
+                k.store(blk, ba);
+                let tb = k.m.bin(blk, Bin::And, b, t);
+                let s = k.m.select(blk, a, t, tb);
+                k.store(blk, s);
+                let au = k.m.select(blk, a, t, u);
+                let s = k.m.select(blk, b, t, au);
+                k.store(blk, s);
+                k.m.terminate(blk, Term::Br(end));
+            }
+            k.m.terminate(end, Term::Ret);
+            (yes, no)
+        });
+        assert_eq!(stored(&m, yes)[0], Stored::K(1));
+        assert_eq!(stored(&m, no)[0], Stored::K(0));
+        assert!(stored(&m, no).iter().all(|v| *v != Stored::K(1)));
     }
 
     /// A select of bits with a constant side is an and or an or of its
