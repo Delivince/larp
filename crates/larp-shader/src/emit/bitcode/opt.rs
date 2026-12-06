@@ -2126,13 +2126,14 @@ impl Uniform<'_> {
                 .any(|p| name.starts_with(p))
                     || matches!(
                         name,
-                        "waveAnyTrue"
-                            | "waveAllTrue"
-                            | "waveActiveBallot"
-                            | "createHandleFromBinding"
+                        "waveAnyTrue" | "waveAllTrue" | "waveActiveBallot"
                     )
                 {
                     true
+                } else if name == "createHandleFromBinding" {
+                    // Its binding and its index in that binding's range,
+                    // which a lane may choose for itself.
+                    arg(1) && arg(2)
                 } else if name.starts_with("cbufferLoadLegacy.") {
                     arg(1) && arg(2)
                 } else if name == "createHandleFromHeap" || name == "annotateHandle" {
@@ -2340,6 +2341,40 @@ mod wave_tests {
             )
         }
 
+        /// A raw buffer handle from binding range `t0..t7` at `index`,
+        /// annotated with `kind`.
+        fn bound(&mut self, b: usize, index: V, kind: u32) -> V {
+            let (i32t, i8t) = (self.m.int(32), self.m.int(8));
+            let handle = self.m.named_struct("dx.types.Handle", vec![i32t]);
+            let bind_ty = self
+                .m
+                .named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+            let props_ty = self
+                .m
+                .named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let range = [self.m.i32(0), self.m.i32(7), self.m.i32(0), self.m.i8(0)];
+            let bind = self.m.aggregate(bind_ty, &range);
+            let no = self.m.bool(false);
+            let h = self.op(
+                b,
+                "createHandleFromBinding",
+                Attr::ReadNone,
+                handle,
+                217,
+                &[bind, index, no],
+            );
+            let p = [self.m.i32(kind), self.m.i32(0)];
+            let props = self.m.aggregate(props_ty, &p);
+            self.op(
+                b,
+                "annotateHandle",
+                Attr::ReadNone,
+                handle,
+                216,
+                &[h, props],
+            )
+        }
+
         fn load(&mut self, b: usize, h: V, at: V) -> V {
             let i32t = self.m.int(32);
             let ret = self.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
@@ -2409,6 +2444,30 @@ mod wave_tests {
         assert_eq!(calls(&k.m, "dx.op.waveReadLaneFirst"), 3);
         assert!(!read_of(&k.m, b, g1) && !read_of(&k.m, b, ro));
         assert!(read_of(&k.m, b, rw) && read_of(&k.m, b, tid) && read_of(&k.m, b, per));
+        k.m.write();
+    }
+
+    #[test]
+    fn handles_of_a_lane_chosen_binding_index_are_not_one_value() {
+        let mut k = kit();
+        let b = k.b;
+        let (tid, gid) = (k.thread(b), k.group(b));
+        let two = k.m.i32(2);
+        // A read-only raw buffer in a binding range, at the group's place,
+        // through the same view for every lane and through each lane's own.
+        let fixed = k.bound(b, two, 11);
+        let same = k.load(b, fixed, gid);
+        let lane = k.m.bin(b, Bin::And, tid, two);
+        let own = k.bound(b, lane, 11);
+        let per = k.load(b, own, gid);
+        for v in [same, per] {
+            let r = k.first(b, v);
+            k.store(b, r);
+        }
+        k.m.terminate(b, Term::Ret);
+        k.m.optimise(ALL);
+        assert!(!read_of(&k.m, b, same));
+        assert!(read_of(&k.m, b, per));
         k.m.write();
     }
 
