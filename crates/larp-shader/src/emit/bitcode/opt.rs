@@ -2722,6 +2722,92 @@ mod tests {
     }
 
     #[test]
+    fn guarded_demand_crossing_max_set_stays_sound_and_conservative() {
+        for true_arm in [true, false] {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+            } = kit();
+            let z = m.i32(0);
+            let preds: Vec<V> = (1..=10)
+                .map(|k| {
+                    let kk = m.i32(k);
+                    let r = m.call(b, reads, vec![z, kk]);
+                    m.cmp(b, pred::NE, r, z)
+                })
+                .collect();
+            let (k20, k21, k22, k23) = (m.i32(20), m.i32(21), m.i32(22), m.i32(23));
+            let a_hi = m.call(b, reads, vec![z, k20]);
+            let b_hi = m.call(b, reads, vec![z, k21]);
+            let c_hi = m.call(b, reads, vec![z, k22]);
+            let d_hi = m.call(b, reads, vec![z, k23]);
+            let olds: Vec<V> = (30..40)
+                .map(|k| {
+                    let kk = m.i32(k);
+                    m.call(b, reads, vec![z, kk])
+                })
+                .collect();
+
+            // `preds[0]` fits within `MAX_SET = 8`; `preds[9]` overflows it and must
+            // be conservatively dropped rather than folded unsoundly.
+            let inner_kept = if true_arm {
+                m.select(b, preds[0], a_hi, b_hi)
+            } else {
+                m.select(b, preds[0], b_hi, a_hi)
+            };
+            let inner_overflow = if true_arm {
+                m.select(b, preds[9], c_hi, d_hi)
+            } else {
+                m.select(b, preds[9], d_hi, c_hi)
+            };
+            let leaf = m.bin(b, Bin::Add, inner_kept, inner_overflow);
+
+            let mut cur = leaf;
+            for i in (0..10).rev() {
+                cur = if true_arm {
+                    m.select(b, preds[i], cur, olds[i])
+                } else {
+                    m.select(b, preds[i], olds[i], cur)
+                };
+            }
+            m.call(b, writes, vec![cur, z]);
+            m.terminate(b, Term::Ret);
+
+            m.optimise(FOLD | REUSE | DEAD);
+            let selects: Vec<V> = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+                .map(|&i| V::Inst(i))
+                .collect();
+            assert_eq!(
+                selects.len(),
+                11,
+                "true_arm={true_arm}: 10 outer selects + saturated inner_overflow must remain"
+            );
+            assert!(
+                !selects.contains(&inner_kept),
+                "true_arm={true_arm}: predicate within MAX_SET=8 must still unwrap"
+            );
+            assert!(
+                selects.contains(&inner_overflow),
+                "true_arm={true_arm}: predicate past MAX_SET=8 must stay conservatively guarded"
+            );
+            let V::Inst(leaf_id) = leaf else { panic!("leaf must be inst") };
+            assert!(
+                matches!(
+                    m.insts[leaf_id as usize].op,
+                    Op::Bin(Bin::Add, x, y) if x == a_hi && y == inner_overflow
+                ),
+                "true_arm={true_arm}: unwrapped arm must keep a_hi and preserve inner_overflow"
+            );
+            m.write();
+        }
+    }
+
+    #[test]
     fn simplify_cfg_coalesces_chains_dead_diamonds_and_unlocks_cross_block_loads() {
         // 1. Chain `entry -> b1 -> b2` with chained single-pred phis and duplicate
         //    shared loads after an LDS store: coalescing into `entry` unlocks
