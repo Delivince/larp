@@ -2808,6 +2808,463 @@ mod tests {
     }
 
     #[test]
+    fn guarded_demand_multiblock_phi_overflow_stays_sound() {
+        struct Probes {
+            phi1: V,
+            unwrapped: [V; 8],
+            overflow_kept: [V; 8],
+            required_kept: [V; 6],
+            over_t8_else: V,
+        }
+
+        fn eval_module(m: &Module, slots: &FxHashMap<u32, u32>) -> Vec<(u32, u32)> {
+            let mut vals = vec![0u32; m.insts.len()];
+            let mut outputs = Vec::new();
+            let val_of = |vals: &[u32], v: V| -> u32 {
+                match v {
+                    V::Const(c) => match m.consts[c as usize].1 {
+                        Const::Int(k) => k as u32,
+                        _ => panic!("unexpected non-int constant"),
+                    },
+                    V::Inst(i) => vals[i as usize],
+                    _ => panic!("unexpected value kind"),
+                }
+            };
+            let (mut prev, mut cur) = (usize::MAX, 0usize);
+            for _ in 0..64 {
+                let mut phi_updates = Vec::with_capacity(m.blocks[cur].phis.len());
+                for &p in &m.blocks[cur].phis {
+                    let Op::Phi(ref inc) = m.insts[p as usize].op else {
+                        panic!("expected phi");
+                    };
+                    let &(v, _) = inc
+                        .iter()
+                        .find(|&&(_, from)| from == prev)
+                        .expect("missing incoming phi edge");
+                    phi_updates.push((p, val_of(&vals, v)));
+                }
+                for (p, v) in phi_updates {
+                    vals[p as usize] = v;
+                }
+                for &i in &m.blocks[cur].body {
+                    vals[i as usize] = match &m.insts[i as usize].op {
+                        Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                            "dx.op.bufferLoad.i32" => {
+                                let slot = val_of(&vals, args[1]);
+                                slots.get(&slot).copied().unwrap_or(0)
+                            }
+                            "dx.op.bufferStore.i32" => {
+                                outputs.push((val_of(&vals, args[0]), val_of(&vals, args[1])));
+                                0
+                            }
+                            other => panic!("unexpected call {other}"),
+                        },
+                        Op::Cmp(p, a, b) => {
+                            let (va, vb) = (val_of(&vals, *a), val_of(&vals, *b));
+                            match *p {
+                                pred::EQ => u32::from(va == vb),
+                                pred::NE => u32::from(va != vb),
+                                _ => panic!("unexpected cmp {p}"),
+                            }
+                        }
+                        Op::Bin(op, a, b) => {
+                            let (va, vb) = (val_of(&vals, *a), val_of(&vals, *b));
+                            let raw = match op {
+                                Bin::Add => va.wrapping_add(vb),
+                                Bin::Xor => va ^ vb,
+                                Bin::And => va & vb,
+                                Bin::Or => va | vb,
+                                _ => panic!("unexpected bin {op:?}"),
+                            };
+                            if matches!(m.types[m.insts[i as usize].ty.0 as usize], TypeDef::Int(1))
+                            {
+                                raw & 1
+                            } else {
+                                raw
+                            }
+                        }
+                        Op::Select(c, t, f) => {
+                            if (val_of(&vals, *c) & 1) != 0 {
+                                val_of(&vals, *t)
+                            } else {
+                                val_of(&vals, *f)
+                            }
+                        }
+                        other => panic!("unexpected op {other:?}"),
+                    };
+                }
+                match m.blocks[cur].term.expect("missing block terminator") {
+                    Term::Ret => return outputs,
+                    Term::Br(dst) => {
+                        prev = cur;
+                        cur = dst;
+                    }
+                    Term::CondBr(c, t, f) => {
+                        let dst = if (val_of(&vals, c) & 1) != 0 { t } else { f };
+                        prev = cur;
+                        cur = dst;
+                    }
+                }
+            }
+            panic!("evaluation exceeded step bound");
+        }
+
+        let build = || -> (Module, Probes) {
+            let Kit {
+                mut m,
+                b: entry,
+                reads,
+                writes,
+            } = kit();
+            let i32t = m.int(32);
+            let z = m.i32(0);
+            let k1 = m.i32(1);
+
+            let load_slot = |m: &mut Module, blk: usize, slot: u32| -> V {
+                let s = m.i32(slot);
+                m.call(blk, reads, vec![z, s])
+            };
+            let load_pred = |m: &mut Module, blk: usize, slot: u32| -> V {
+                let v = load_slot(m, blk, slot);
+                m.cmp(blk, pred::NE, v, z)
+            };
+
+            let br0 = load_pred(&mut m, entry, 1);
+            let br1 = load_pred(&mut m, entry, 2);
+            let br2 = load_pred(&mut m, entry, 3);
+            let t: Vec<V> = (0..11).map(|i| load_pred(&mut m, entry, 10 + i)).collect();
+            let f: Vec<V> = (0..11).map(|i| load_pred(&mut m, entry, 30 + i)).collect();
+            let t_only_then = load_pred(&mut m, entry, 50);
+            let t_only_else = load_pred(&mut m, entry, 51);
+            let f_only_then = load_pred(&mut m, entry, 52);
+            let f_only_else = load_pred(&mut m, entry, 53);
+            let t_req = load_pred(&mut m, entry, 54);
+            let f_req = load_pred(&mut m, entry, 55);
+
+            let arms: Vec<(V, V)> = (0..22)
+                .map(|i| {
+                    let a = load_slot(&mut m, entry, 60 + 2 * i);
+                    let b = load_slot(&mut m, entry, 61 + 2 * i);
+                    (a, b)
+                })
+                .collect();
+            let tag_b2_then = load_slot(&mut m, entry, 110);
+            let tag_b2_else = load_slot(&mut m, entry, 111);
+            let tag_b3_then = load_slot(&mut m, entry, 112);
+            let tag_b3_else = load_slot(&mut m, entry, 113);
+            let base_fb = load_slot(&mut m, entry, 114);
+            let mut fb_seq = 0u32;
+            let mut next_fb = |m: &mut Module| -> V {
+                fb_seq += 1;
+                let c = m.i32(fb_seq);
+                m.bin(entry, Bin::Add, base_fb, c)
+            };
+
+            let b1_then = m.new_block();
+            let b1_else = m.new_block();
+            let join1 = m.new_block();
+            let b2_then = m.new_block();
+            let b2_else = m.new_block();
+            let join2 = m.new_block();
+            let b3_then = m.new_block();
+            let b3_else = m.new_block();
+            let exit = m.new_block();
+            m.terminate(entry, Term::CondBr(br0, b1_then, b1_else));
+
+            // Diamond 1 (`b1_then` / `b1_else` -> `join1`):
+            // `t[0..=6]` and `f[0..=6]` fit within `MAX_SET = 8` on every path through
+            // `phi3 -> phi2 -> phi1` and unwrap. `t[7..=10]` and `f[7..=10]` overflow
+            // `MAX_SET = 8` (directly in `b3` or via DFS Visit-1 saturation before `phi2`
+            // shrinks from 8 to 7) and stay conservatively guarded.
+            let kept_t0_then = m.select(b1_then, t[0], arms[0].0, arms[0].1);
+            let kept_t4_then = m.select(b1_then, t[4], arms[20].0, arms[20].1);
+            let kept_f0_then = m.select(b1_then, f[0], arms[2].1, arms[2].0);
+            let kept_f4_then = m.select(b1_then, f[4], arms[21].1, arms[21].0);
+            let over_t7_then = m.select(b1_then, t[7], arms[4].0, arms[4].1);
+            let over_t9_then = m.select(b1_then, t[9], arms[1].0, arms[1].1);
+            let over_t10_then = m.select(b1_then, t[10], arms[5].0, arms[5].1);
+            let over_f7_then = m.select(b1_then, f[7], arms[6].1, arms[6].0);
+            let over_f9_then = m.select(b1_then, f[9], arms[3].1, arms[3].0);
+            let over_f10_then = m.select(b1_then, f[10], arms[7].1, arms[7].0);
+            let req_path_t = m.select(b1_then, t_only_then, arms[8].0, arms[8].1);
+            let req_path_f = m.select(b1_then, f_only_then, arms[9].1, arms[9].0);
+            let v1_then = [
+                kept_t0_then,
+                kept_t4_then,
+                kept_f0_then,
+                kept_f4_then,
+                over_t7_then,
+                over_t9_then,
+                over_t10_then,
+                over_f7_then,
+                over_f9_then,
+                over_f10_then,
+                req_path_t,
+                req_path_f,
+            ]
+            .into_iter()
+            .reduce(|acc, x| m.bin(b1_then, Bin::Add, acc, x))
+            .unwrap();
+
+            // `phi_shared` merges a saturated 8-guard consumer (`b3_then`) with a narrow
+            // 3-guard consumer (`exit`), so `t[5]` / `f[5]` must stay guarded.
+            let sh_kept_t0 = m.select(b1_then, t[0], arms[16].0, arms[16].1);
+            let sh_kept_f0 = m.select(b1_then, f[0], arms[17].1, arms[17].0);
+            let sh_req_t5 = m.select(b1_then, t[5], arms[18].0, arms[18].1);
+            let sh_req_f5 = m.select(b1_then, f[5], arms[19].1, arms[19].0);
+            let sh_then = [sh_kept_t0, sh_kept_f0, sh_req_t5, sh_req_f5]
+                .into_iter()
+                .reduce(|acc, x| m.bin(b1_then, Bin::Add, acc, x))
+                .unwrap();
+            m.terminate(b1_then, Term::Br(join1));
+
+            // Direct select chain on `b1_else` incoming edge exercises PHI-operand rewriting.
+            let req_unheld_t = m.select(b1_else, t_req, arms[10].0, arms[10].1);
+            let req_unheld_f = m.select(b1_else, f_req, arms[11].1, arms[11].0);
+            let core_else = m.bin(b1_else, Bin::Add, req_unheld_t, req_unheld_f);
+            let over_f8_else = m.select(b1_else, f[8], arms[12].1, core_else);
+            let over_t8_else = m.select(b1_else, t[8], over_f8_else, arms[13].1);
+            let kept_f6_else = m.select(b1_else, f[6], arms[14].1, over_t8_else);
+            let kept_t6_else = m.select(b1_else, t[6], kept_f6_else, arms[15].1);
+            let sh_else = m.bin(b1_else, Bin::Xor, arms[0].0, arms[19].0);
+            m.terminate(b1_else, Term::Br(join1));
+
+            let phi1 = m.phi(join1, i32t);
+            m.set_phi(phi1, vec![(v1_then, b1_then), (kept_t6_else, b1_else)]);
+            let phi_shared = m.phi(join1, i32t);
+            m.set_phi(phi_shared, vec![(sh_then, b1_then), (sh_else, b1_else)]);
+            m.terminate(join1, Term::CondBr(br1, b2_then, b2_else));
+
+            let mut wrap_guards =
+                |m: &mut Module, blk: usize, inner: V, t_gs: &[V], f_gs: &[V]| -> V {
+                    let mut cur = inner;
+                    for &fg in f_gs.iter().rev() {
+                        let fb = next_fb(m);
+                        cur = m.select(blk, fg, fb, cur);
+                    }
+                    for &tg in t_gs.iter().rev() {
+                        let fb = next_fb(m);
+                        cur = m.select(blk, tg, cur, fb);
+                    }
+                    cur
+                };
+
+            // Diamond 2 (`b2_then` / `b2_else` -> `join2`): refills slot 8 with `t[9]` / `f[9]`
+            // and overflows again on `t[10]` / `f[10]`.
+            let s2_then_in = m.bin(b2_then, Bin::Add, phi1, tag_b2_then);
+            let s2_then = wrap_guards(&mut m, b2_then, s2_then_in, &[t[9], t[10]], &[f[9], f[10]]);
+            m.terminate(b2_then, Term::Br(join2));
+
+            let s2_else_in = m.bin(b2_else, Bin::Xor, phi1, tag_b2_else);
+            let s2_else = wrap_guards(&mut m, b2_else, s2_else_in, &[t[9], t[10]], &[f[9], f[10]]);
+            m.terminate(b2_else, Term::Br(join2));
+
+            let phi2 = m.phi(join2, i32t);
+            m.set_phi(phi2, vec![(s2_then, b2_then), (s2_else, b2_else)]);
+            m.terminate(join2, Term::CondBr(br2, b3_then, b3_else));
+
+            // Diamond 3 (`b3_then` / `b3_else` -> `exit`): each arm saturates `MAX_SET = 8`
+            // with 4 exit guards + 4 arm guards, dropping `t[7..=8]` and `f[7..=8]`, before
+            // `phi2` intersects away `t_only_*` / `f_only_*` down to 7 shared guards.
+            let b3_then_sum = m.bin(b3_then, Bin::Add, phi2, phi_shared);
+            let b3_then_in = m.bin(b3_then, Bin::Add, b3_then_sum, tag_b3_then);
+            let s3_then = wrap_guards(
+                &mut m,
+                b3_then,
+                b3_then_in,
+                &[t[4], t[5], t[6], t_only_then, t[7], t[8]],
+                &[f[4], f[5], f[6], f_only_then, f[7], f[8]],
+            );
+            m.terminate(b3_then, Term::Br(exit));
+
+            let b3_else_in = m.bin(b3_else, Bin::Xor, phi2, tag_b3_else);
+            let s3_else = wrap_guards(
+                &mut m,
+                b3_else,
+                b3_else_in,
+                &[t[4], t[5], t[6], t_only_else, t[7], t[8]],
+                &[f[4], f[5], f[6], f_only_else, f[7], f[8]],
+            );
+            m.terminate(b3_else, Term::Br(exit));
+
+            let phi3 = m.phi(exit, i32t);
+            m.set_phi(phi3, vec![(s3_then, b3_then), (s3_else, b3_else)]);
+            let out_main = wrap_guards(&mut m, exit, phi3, &t[0..4], &f[0..4]);
+            m.call(exit, writes, vec![out_main, z]);
+
+            let narrow_hop = m.bin(exit, Bin::Add, phi_shared, tag_b2_then);
+            let out_narrow = wrap_guards(&mut m, exit, narrow_hop, &t[0..3], &f[0..3]);
+            m.call(exit, writes, vec![out_narrow, k1]);
+            m.terminate(exit, Term::Ret);
+
+            let probes = Probes {
+                phi1,
+                unwrapped: [
+                    kept_t0_then,
+                    kept_t4_then,
+                    kept_f0_then,
+                    kept_f4_then,
+                    kept_t6_else,
+                    kept_f6_else,
+                    sh_kept_t0,
+                    sh_kept_f0,
+                ],
+                overflow_kept: [
+                    over_t7_then,
+                    over_t9_then,
+                    over_t10_then,
+                    over_f7_then,
+                    over_f9_then,
+                    over_f10_then,
+                    over_t8_else,
+                    over_f8_else,
+                ],
+                required_kept: [
+                    req_path_t,
+                    req_path_f,
+                    req_unheld_t,
+                    req_unheld_f,
+                    sh_req_t5,
+                    sh_req_f5,
+                ],
+                over_t8_else,
+            };
+            (m, probes)
+        };
+
+        let (m_ref, _) = build();
+        m_ref.write();
+
+        for passes in [FOLD | REUSE | DEAD, ALL] {
+            let (mut m_opt, probes) = build();
+            m_opt.optimise(passes);
+            m_opt.write();
+
+            assert_eq!(
+                m_opt.reached().iter().filter(|&&r| r).count(),
+                10,
+                "passes={passes}: all 10 multi-diamond blocks must remain reachable"
+            );
+            let live_selects: Vec<V> = m_opt
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.body)
+                .filter(|&&i| matches!(m_opt.insts[i as usize].op, Op::Select(..)))
+                .map(|&i| V::Inst(i))
+                .collect();
+
+            for v in probes.unwrapped {
+                assert!(
+                    !live_selects.contains(&v),
+                    "passes={passes}: within-cap select {v:?} must unwrap across PHIs"
+                );
+            }
+            for v in probes.overflow_kept {
+                assert!(
+                    live_selects.contains(&v),
+                    "passes={passes}: overflow select {v:?} past MAX_SET=8 must stay guarded"
+                );
+            }
+            for v in probes.required_kept {
+                assert!(
+                    live_selects.contains(&v),
+                    "passes={passes}: semantically required select {v:?} must never be removed"
+                );
+            }
+            let V::Inst(phi1_id) = probes.phi1 else {
+                panic!("phi1 must be inst");
+            };
+            let Op::Phi(ref phi1_inc) = m_opt.insts[phi1_id as usize].op else {
+                panic!("phi1 must remain a phi");
+            };
+            assert!(
+                phi1_inc.iter().any(|&(v, _)| v == probes.over_t8_else),
+                "passes={passes}: phi1 else-edge must unwrap within-cap guards and stop at overflow select"
+            );
+
+            let base_env = |br_mask: u32| -> FxHashMap<u32, u32> {
+                let mut env = FxHashMap::default();
+                for bit in 0..3u32 {
+                    env.insert(1 + bit, (br_mask >> bit) & 1);
+                }
+                for i in 0..11u32 {
+                    env.insert(10 + i, 1);
+                    env.insert(30 + i, 0);
+                }
+                env.insert(50, 1);
+                env.insert(51, 1);
+                env.insert(52, 0);
+                env.insert(53, 0);
+                env.insert(54, 1);
+                env.insert(55, 0);
+                for slot in 60..=114u32 {
+                    env.insert(slot, slot.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A);
+                }
+                env
+            };
+
+            // Verify every required select is observable and preserved across flips.
+            for (br_mask, slot, flipped, out_idx) in [
+                (0b011u32, 50u32, 0u32, 0usize),
+                (0b011, 52, 1, 0),
+                (0b010, 54, 0, 0),
+                (0b010, 55, 1, 0),
+                (0b111, 15, 0, 1),
+                (0b111, 35, 1, 1),
+            ] {
+                let env_base = base_env(br_mask);
+                let mut env_flip = env_base.clone();
+                env_flip.insert(slot, flipped);
+                let ref_base = eval_module(&m_ref, &env_base);
+                let ref_flip = eval_module(&m_ref, &env_flip);
+                assert_ne!(
+                    ref_base[out_idx], ref_flip[out_idx],
+                    "slot {slot} must be semantically observable in output {out_idx}"
+                );
+                assert_eq!(eval_module(&m_opt, &env_base), ref_base);
+                assert_eq!(eval_module(&m_opt, &env_flip), ref_flip);
+            }
+
+            // All 8 CFG branch paths and single-predicate perturbations across all 28 predicates.
+            let all_pred_slots: Vec<u32> = (10..21).chain(30..41).chain(50..=55).collect();
+            for br_mask in 0..8u32 {
+                let env = base_env(br_mask);
+                assert_eq!(eval_module(&m_opt, &env), eval_module(&m_ref, &env));
+                for &slot in &all_pred_slots {
+                    let mut tweaked = env.clone();
+                    tweaked.insert(slot, tweaked[&slot] ^ 1);
+                    assert_eq!(
+                        eval_module(&m_opt, &tweaked),
+                        eval_module(&m_ref, &tweaked),
+                        "passes={passes}, br_mask={br_mask:#b}, flipped slot={slot}"
+                    );
+                }
+            }
+
+            // Pseudo-random truth assignments mixing true/false guards and branch paths.
+            let mut rng = 0xD1B5_4A32_D192_ED03u64;
+            for seed in 0..256u32 {
+                let mut env = FxHashMap::default();
+                for slot in (1..=3).chain(10..21).chain(30..41).chain(50..=55) {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    env.insert(slot, (rng & 1) as u32);
+                }
+                for slot in 60..=114u32 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    env.insert(slot, (rng >> 32) as u32 ^ seed);
+                }
+                assert_eq!(
+                    eval_module(&m_opt, &env),
+                    eval_module(&m_ref, &env),
+                    "passes={passes}: mismatch on random assignment {seed}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn simplify_cfg_coalesces_chains_dead_diamonds_and_unlocks_cross_block_loads() {
         // 1. Chain `entry -> b1 -> b2` with chained single-pred phis and duplicate
         //    shared loads after an LDS store: coalescing into `entry` unlocks
