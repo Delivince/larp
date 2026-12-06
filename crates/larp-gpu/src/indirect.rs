@@ -1117,8 +1117,10 @@ mod tests {
 
     #[test]
     fn parts_hold_the_final_gather_at_every_render_size() {
-        // 8 groups for each 16x16 tile: 115,200, 153,920 and 259,200.
-        for (width, height) in [(2560, 1440), (2960, 1664), (3840, 2160)] {
+        // 8 groups for each 16x16 tile: 115,200, 153,920 and 259,200, and
+        // at the ultrawide outputs the title renders whole, 154,800 and
+        // 230,400.
+        for (width, height) in [(2560, 1440), (2960, 1664), (3840, 2160), (3440, 1440), (5120, 1440)] {
             let groups = (width / 16) * (height / 16) * 8;
             assert!(groups <= SPLIT * PART, "{width}x{height}: {groups} groups");
         }
