@@ -6,15 +6,15 @@
 //!   without patching any NVIDIA binary.
 //! - On RTX 40 (`Ada`) when `LARP_MFG_UNLOCKER` is enabled (`1`/`true`/`on`) and no external
 //!   `mfg\winmm.dll` / `MFGUnlocker.dll` is loaded, inspects loaded `nvngx_dlssg*.dll`
-//!   modules for the 13-byte `ngx_mfg_gate` check (DLSS-G `310.7+`), validates exact
-//!   uniqueness, 2-byte alignment, branch target `cmp r8d, 1`, shared SEH unwind entry,
-//!   and `PAGE_EXECUTE_READ` protection, and atomically patches the 2-byte conditional
+//!   and NVIDIA OTA DLSS-G `.bin` modules for the 13-byte `ngx_mfg_gate` check, validates exact
+//!   uniqueness, forward `disp32` (`0x10..=0x400`), branch target `cmp r8d, 1`, valid SEH unwind
+//!   entries in the image, and `PAGE_EXECUTE_READ` protection, and patches the 2-byte conditional
 //!   branch `[0x0f, 0x84]` to short jump `[0xeb, 0x04]`.
-//! - If a loaded `nvngx_dlssg*.dll` on `Ada` lacks the gate check (`310.1–310.6`), holds the
-//!   safe maximum at `1` (`2x`) so NGX does not freeze, and exposes a status note for the UI.
+//! - If a loaded `nvngx_dlssg*.dll` / OTA `.bin` on `Ada` lacks the gate check or validation rejects
+//!   the patch, holds the safe maximum at `1` (`2x`) so NGX does not freeze, and exposes a status
+//!   note for the UI.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// NVIDIA GPU architecture class used for MFG unlocker policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,24 +25,49 @@ pub enum Arch {
     Other,
 }
 
+impl Arch {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Arch::Blackwell => 0,
+            Arch::Ada => 1,
+            Arch::AmpereTuring => 2,
+            Arch::Other => 3,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Arch::Blackwell),
+            1 => Some(Arch::Ada),
+            2 => Some(Arch::AmpereTuring),
+            3 => Some(Arch::Other),
+            _ => None,
+        }
+    }
+}
+
+const ARCH_UNSET: u8 = u8::MAX;
 const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
 const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
-/// 13-byte `ngx_mfg_gate` signature in `nvngx_dlssg.dll` (310.7+):
-/// `test dl, dl; jz +0x103; mov esi, 5`.
+/// 13-byte `ngx_mfg_gate` signature in `nvngx_dlssg.dll` (310.1+):
+/// `test dl, dl; jz +disp32; mov esi, <3|5>`.
 const GATE_SIG_HEAD: [u8; 2] = [0x84, 0xd2];
 const GATE_ORIG_JCC: [u8; 2] = [0x0f, 0x84];
 const GATE_PATCHED_JMP: [u8; 2] = [0xeb, 0x04];
-const GATE_SIG_TAIL: [u8; 9] = [0x03, 0x01, 0x00, 0x00, 0xbe, 0x05, 0x00, 0x00, 0x00];
 const GATE_TARGET_CMP_R8D_1: [u8; 4] = [0x41, 0x83, 0xf8, 0x01];
+const GATE_DISP32_MIN: i32 = 0x10;
+const GATE_DISP32_MAX: i32 = 0x400;
 
-static ARCH: OnceLock<Arch> = OnceLock::new();
+static ARCH: AtomicU8 = AtomicU8::new(ARCH_UNSET);
 static EXTERNAL_LOADED: AtomicBool = AtomicBool::new(false);
 static GATE_PATCHED: AtomicBool = AtomicBool::new(false);
 static GATE_MISSING: AtomicBool = AtomicBool::new(false);
+static GATE_REJECTED: AtomicBool = AtomicBool::new(false);
+static GATE_MAX_GENERATED: AtomicU32 = AtomicU32::new(5);
 
 pub(crate) fn parse_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
@@ -70,10 +95,13 @@ pub fn gate_patched() -> bool {
 
 pub(crate) fn classify_adapter_description(description: &str) -> Arch {
     let upper = description.to_ascii_uppercase();
-    if upper.contains("RTX 50") {
-        Arch::Blackwell
-    } else if upper.contains("RTX 40") {
+    let has_ada = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "ADA");
+    if has_ada || upper.contains("L40") || (upper.contains("RTX 40") && !upper.contains("QUADRO")) {
         Arch::Ada
+    } else if (upper.contains("RTX 50") && !upper.contains("QUADRO")) || upper.contains("BLACKWELL") {
+        Arch::Blackwell
     } else if upper.contains("RTX 30")
         || upper.contains("RTX 20")
         || upper.contains("RTX A")
@@ -86,17 +114,64 @@ pub(crate) fn classify_adapter_description(description: &str) -> Arch {
     }
 }
 
+fn arch_from_desc(
+    desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1,
+    skip_flags: u32,
+) -> Option<Arch> {
+    if (desc.Flags & skip_flags) != 0 || desc.VendorId != 0x10DE {
+        return None;
+    }
+    let len = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..len]);
+    Some(classify_adapter_description(&name))
+}
+
 fn detect_arch_dxgi() -> Arch {
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+        CreateDXGIFactory1, CreateDXGIFactory2, DXGI_ADAPTER_FLAG_REMOTE,
+        DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
     };
+
+    let skip_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    let mut fallback: Option<Arch> = None;
+
+    // SAFETY: standard DXGI factory creation and high-performance GPU enumeration.
+    if let Ok(factory6) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+        for index in 0..32 {
+            // SAFETY: enumerating adapter indices sequentially on a live factory.
+            let Ok(adapter) = (unsafe {
+                factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    index,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                )
+            }) else {
+                break;
+            };
+            // SAFETY: querying the adapter descriptor on a live adapter.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if let Some(detected) = arch_from_desc(&desc, skip_flags) {
+                if detected != Arch::Other {
+                    return detected;
+                }
+                fallback.get_or_insert(detected);
+            }
+        }
+        if let Some(arch) = fallback {
+            return arch;
+        }
+    }
 
     // SAFETY: standard DXGI factory creation and adapter enumeration.
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return Arch::Other;
     };
-    let skip_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
-    let mut fallback: Option<Arch> = None;
     for index in 0..32 {
         // SAFETY: enumerating adapter indices sequentially on a live factory.
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
@@ -106,27 +181,75 @@ fn detect_arch_dxgi() -> Arch {
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
             continue;
         };
-        if (desc.Flags & skip_flags) != 0 || desc.VendorId != 0x10DE {
-            continue;
+        if let Some(detected) = arch_from_desc(&desc, skip_flags) {
+            if detected != Arch::Other {
+                return detected;
+            }
+            fallback.get_or_insert(detected);
         }
+    }
+    fallback.unwrap_or(Arch::Other)
+}
+
+/// Records the host D3D12 device adapter's architecture, overriding earlier DXGI enumeration.
+pub fn set_device_adapter(luid: windows::Win32::Foundation::LUID) {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1,
+        IDXGIFactory1, IDXGIFactory4,
+    };
+
+    // SAFETY: looking up the DXGI adapter matching `luid`.
+    let adapter = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .ok()
+    }
+    .or_else(|| {
+        // SAFETY: fallback enumeration over DXGI adapters comparing LUID.
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+        for index in 0..32 {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                break;
+            };
+            if let Ok(desc) = unsafe { adapter.GetDesc1() }
+                && desc.AdapterLuid.LowPart == luid.LowPart
+                && desc.AdapterLuid.HighPart == luid.HighPart
+            {
+                return Some(adapter);
+            }
+        }
+        None
+    });
+
+    let Some(adapter) = adapter else {
+        return;
+    };
+    // SAFETY: querying the adapter descriptor on a live adapter.
+    let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+        return;
+    };
+    let detected = if desc.VendorId == 0x10DE {
         let len = desc
             .Description
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..len]);
-        let detected = classify_adapter_description(&name);
-        if detected != Arch::Other {
-            return detected;
-        }
-        fallback.get_or_insert(detected);
-    }
-    fallback.unwrap_or(Arch::Other)
+        classify_adapter_description(&name)
+    } else {
+        Arch::Other
+    };
+    ARCH.store(detected.to_u8(), Ordering::Release);
 }
 
-/// Detected NVIDIA GPU architecture, cached once via DXGI adapter enumeration.
+/// Detected NVIDIA GPU architecture, cached in an overridable atomic via DXGI enumeration.
 pub fn arch() -> Arch {
-    *ARCH.get_or_init(detect_arch_dxgi)
+    if let Some(cached) = Arch::from_u8(ARCH.load(Ordering::Acquire)) {
+        return cached;
+    }
+    let detected = detect_arch_dxgi();
+    let _ = ARCH.compare_exchange(ARCH_UNSET, detected.to_u8(), Ordering::AcqRel, Ordering::Acquire);
+    Arch::from_u8(ARCH.load(Ordering::Acquire)).unwrap_or(detected)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +343,7 @@ struct GateCandidate {
     disp32: i32,
     target_rva: u32,
     kind: GateKind,
+    max_gen: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,17 +359,25 @@ struct ExecSlice<'a> {
     bytes: &'a [u8],
 }
 
-fn match_gate_window(win: &[u8]) -> Option<GateKind> {
-    if win.len() < 13 || win[0..2] != GATE_SIG_HEAD || win[4..13] != GATE_SIG_TAIL {
+fn match_gate_window(win: &[u8]) -> Option<(GateKind, i32, u32)> {
+    if win.len() < 13 || win[0..2] != GATE_SIG_HEAD {
         return None;
     }
-    if win[2..4] == GATE_ORIG_JCC {
-        Some(GateKind::Unpatched)
+    let kind = if win[2..4] == GATE_ORIG_JCC {
+        GateKind::Unpatched
     } else if win[2..4] == GATE_PATCHED_JMP {
-        Some(GateKind::AlreadyPatched)
+        GateKind::AlreadyPatched
     } else {
-        None
+        return None;
+    };
+    let disp32 = i32::from_le_bytes([win[4], win[5], win[6], win[7]]);
+    if !(GATE_DISP32_MIN..=GATE_DISP32_MAX).contains(&disp32) {
+        return None;
     }
+    if win[8] != 0xbe || !matches!(win[9], 3 | 5) || win[10..13] != [0x00, 0x00, 0x00] {
+        return None;
+    }
+    Some((kind, disp32, u32::from(win[9])))
 }
 
 fn scan_and_validate_gate(
@@ -254,15 +386,14 @@ fn scan_and_validate_gate(
     read_target_4: impl Fn(u32) -> Option<[u8; 4]>,
     verify_seh: impl Fn(u32, u32) -> bool,
 ) -> GateScanResult {
-    let mut matches: Vec<(u32, GateKind, i32)> = Vec::new();
+    let mut matches: Vec<(u32, GateKind, i32, u32)> = Vec::new();
     for sec in sections {
         for (offset, win) in sec.bytes.windows(13).enumerate() {
-            if let Some(kind) = match_gate_window(win) {
+            if let Some((kind, disp32, max_gen)) = match_gate_window(win) {
                 let Some(rva) = u32::try_from(offset).ok().and_then(|o| sec.rva.checked_add(o)) else {
                     continue;
                 };
-                let disp32 = i32::from_le_bytes([win[4], win[5], win[6], win[7]]);
-                matches.push((rva, kind, disp32));
+                matches.push((rva, kind, disp32, max_gen));
             }
         }
     }
@@ -273,13 +404,10 @@ fn scan_and_validate_gate(
         return GateScanResult::Ambiguous(matches.len());
     }
 
-    let (rva, kind, disp32) = matches[0];
+    let (rva, kind, disp32, max_gen) = matches[0];
     let Some(patch_rva) = rva.checked_add(2) else {
         return GateScanResult::Invalid("patch RVA overflow");
     };
-    if !patch_rva.is_multiple_of(2) {
-        return GateScanResult::Invalid("gate branch is not 2-byte aligned");
-    }
     let target = i64::from(rva) + 8 + i64::from(disp32);
     if target < 0 || target + 4 > i64::from(size_of_image) {
         return GateScanResult::Invalid("gate branch target is outside module bounds");
@@ -288,11 +416,11 @@ fn scan_and_validate_gate(
     if read_target_4(target_rva) != Some(GATE_TARGET_CMP_R8D_1) {
         return GateScanResult::Invalid("gate branch target does not start with cmp r8d, 1");
     }
-    let Some(seh_end_rva) = target_rva.checked_add(4) else {
+    let Some(seh_end_rva) = target_rva.checked_add(3) else {
         return GateScanResult::Invalid("SEH target RVA overflow");
     };
     if !verify_seh(rva, seh_end_rva) {
-        return GateScanResult::Invalid("gate site and branch target do not share an SEH function");
+        return GateScanResult::Invalid("gate site and branch target do not share valid SEH entries in this image");
     }
     GateScanResult::Found(GateCandidate {
         rva,
@@ -300,6 +428,7 @@ fn scan_and_validate_gate(
         disp32,
         target_rva,
         kind,
+        max_gen,
     })
 }
 
@@ -351,8 +480,8 @@ fn range_is_readable(start: *const u8, len: usize) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 enum PatchOutcome {
-    Patched(u32),
-    AlreadyPatched,
+    Patched { rva: u32, max_gen: u32 },
+    AlreadyPatched { max_gen: u32 },
     GateMissing,
     Rejected(&'static str),
 }
@@ -428,11 +557,7 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
             let fn_a = unsafe { RtlLookupFunctionEntry(base_u64 + u64::from(rva), &mut img_a, std::ptr::null_mut()) };
             // SAFETY: querying SEH unwind metadata for addresses within the loaded module.
             let fn_b = unsafe { RtlLookupFunctionEntry(base_u64 + u64::from(seh_end_rva), &mut img_b, std::ptr::null_mut()) };
-            if fn_a.is_null() || fn_b.is_null() || img_a != base_u64 || img_b != base_u64 {
-                return false;
-            }
-            // SAFETY: non-null pointers returned by `RtlLookupFunctionEntry` for `base_u64`.
-            unsafe { (*fn_a).BeginAddress == (*fn_b).BeginAddress && (*fn_a).EndAddress == (*fn_b).EndAddress }
+            !fn_a.is_null() && !fn_b.is_null() && img_a == base_u64 && img_b == base_u64
         },
     );
 
@@ -445,9 +570,6 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
 
     // SAFETY: `cand.patch_rva` lies inside a validated executable section of `module`.
     let patch_ptr = unsafe { base.add(cand.patch_rva as usize) };
-    if !(patch_ptr as usize).is_multiple_of(2) {
-        return PatchOutcome::Rejected("patch address is not 2-byte aligned");
-    }
 
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: `mbi` is valid stack storage for `VirtualQuery`.
@@ -466,7 +588,7 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         if (mbi.Protect & PAGE_GUARD) == 0
             && matches!(base_prot, PAGE_EXECUTE_READ | PAGE_EXECUTE_WRITECOPY | PAGE_EXECUTE_READWRITE)
         {
-            return PatchOutcome::AlreadyPatched;
+            return PatchOutcome::AlreadyPatched { max_gen: cand.max_gen };
         }
         return PatchOutcome::Rejected("unexpected page protection on already-patched gate");
     }
@@ -481,24 +603,44 @@ fn inspect_and_patch_module(module: windows_sys::Win32::Foundation::HMODULE) -> 
         return PatchOutcome::Rejected("VirtualProtect(PAGE_EXECUTE_WRITECOPY) failed");
     }
 
-    // SAFETY: `patch_ptr` is 2-byte aligned, committed, and writable under `PAGE_EXECUTE_WRITECOPY`.
+    // SAFETY: `patch_ptr` is committed and writable for 2 bytes under `PAGE_EXECUTE_WRITECOPY`.
     unsafe {
-        (*(patch_ptr as *const AtomicU16)).store(u16::from_le_bytes(GATE_PATCHED_JMP), Ordering::SeqCst);
+        if (patch_ptr as usize).is_multiple_of(2) {
+            (*(patch_ptr as *const AtomicU16)).store(u16::from_le_bytes(GATE_PATCHED_JMP), Ordering::SeqCst);
+        } else {
+            std::ptr::write_unaligned(
+                patch_ptr.cast::<u16>().cast_mut(),
+                u16::from_le_bytes(GATE_PATCHED_JMP),
+            );
+        }
         FlushInstructionCache(GetCurrentProcess(), patch_ptr.cast(), 2);
     }
 
     let mut restored = 0u32;
-    // SAFETY: restores `PAGE_EXECUTE_READ` on the patched 2-byte range.
+    // SAFETY: restores `old_protect` on the patched 2-byte range.
     unsafe {
-        VirtualProtect(patch_ptr.cast(), 2, PAGE_EXECUTE_READ, &mut restored);
+        VirtualProtect(patch_ptr.cast(), 2, old_protect, &mut restored);
     }
 
-    PatchOutcome::Patched(cand.rva)
+    PatchOutcome::Patched {
+        rva: cand.rva,
+        max_gen: cand.max_gen,
+    }
 }
 
-/// Inspects loaded `nvngx_dlssg*.dll` modules and patches the Ada `ngx_mfg_gate` check
-/// when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell` or when an
-/// external unlocker DLL is loaded).
+pub(crate) fn is_dlssg_provider_path(full_path: &str, file_name: &str) -> bool {
+    let file_name_lower = file_name.to_ascii_lowercase();
+    if file_name_lower.contains("nvngx_dlssg") {
+        return true;
+    }
+    let full_path_lower = full_path.to_ascii_lowercase();
+    (full_path_lower.contains("\\models\\dlssg\\") || full_path_lower.contains("/models/dlssg/"))
+        && file_name_lower.ends_with(".bin")
+}
+
+/// Inspects loaded `nvngx_dlssg*.dll` and NVIDIA OTA DLSS-G `.bin` modules and patches the Ada
+/// `ngx_mfg_gate` check when `enabled() && arch() == Arch::Ada` (never patches on `Blackwell` or
+/// when an external unlocker DLL is loaded).
 pub fn try_unlock_loaded_providers() {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -530,6 +672,8 @@ pub fn try_unlock_loaded_providers() {
     let mut path_buf = [0u16; 1024];
     let mut any_patched = false;
     let mut any_missing = false;
+    let mut any_rejected = false;
+    let mut discovered_max_gen: Option<u32> = None;
 
     for module in modules {
         if module.is_null() {
@@ -545,23 +689,27 @@ pub fn try_unlock_loaded_providers() {
             .rsplit(['\\', '/'])
             .next()
             .unwrap_or(full_path.as_str());
-        if !file_name.to_ascii_lowercase().contains("nvngx_dlssg") {
+        if !is_dlssg_provider_path(&full_path, file_name) {
             continue;
         }
 
         match inspect_and_patch_module(module) {
-            PatchOutcome::Patched(rva) => {
+            PatchOutcome::Patched { rva, max_gen } => {
                 any_patched = true;
+                discovered_max_gen = Some(max_gen);
                 tracing::info!(
                     module = %file_name,
                     rva = format_args!("{rva:#x}"),
-                    "MFG Unlocker: Ada ngx_mfg_gate patched (3x-6x unlocked)"
+                    max_x = max_gen + 1,
+                    "MFG Unlocker: Ada ngx_mfg_gate patched"
                 );
             }
-            PatchOutcome::AlreadyPatched => {
+            PatchOutcome::AlreadyPatched { max_gen } => {
                 any_patched = true;
+                discovered_max_gen = Some(max_gen);
                 tracing::debug!(
                     module = %file_name,
+                    max_x = max_gen + 1,
                     "MFG Unlocker: Ada ngx_mfg_gate already patched"
                 );
             }
@@ -569,10 +717,11 @@ pub fn try_unlock_loaded_providers() {
                 any_missing = true;
                 tracing::warn!(
                     module = %file_name,
-                    "MFG Unlocker: nvngx_dlssg.dll lacks multi-frame gate (update DLSS-G to 310.7+); holding Ada at 2x"
+                    "MFG Unlocker: nvngx_dlssg lacks multi-frame gate; holding Ada at 2x"
                 );
             }
             PatchOutcome::Rejected(why) => {
+                any_rejected = true;
                 tracing::warn!(
                     module = %file_name,
                     reason = why,
@@ -583,13 +732,23 @@ pub fn try_unlock_loaded_providers() {
     }
 
     if any_patched {
+        if let Some(max_gen) = discovered_max_gen {
+            GATE_MAX_GENERATED.store(max_gen.clamp(1, 5), Ordering::Release);
+        }
         GATE_PATCHED.store(true, Ordering::Release);
         GATE_MISSING.store(false, Ordering::Release);
-    } else if any_missing && !GATE_PATCHED.load(Ordering::Acquire) {
-        GATE_MISSING.store(true, Ordering::Release);
+        GATE_REJECTED.store(false, Ordering::Release);
+    } else if !GATE_PATCHED.load(Ordering::Acquire) {
+        if any_missing {
+            GATE_MISSING.store(true, Ordering::Release);
+        }
+        if any_rejected {
+            GATE_REJECTED.store(true, Ordering::Release);
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn effective_max_generated_with(
     native_most: u32,
     arch: Arch,
@@ -597,23 +756,25 @@ pub(crate) fn effective_max_generated_with(
     external: bool,
     gate_patched: bool,
     gate_missing: bool,
+    gate_rejected: bool,
+    gate_max: u32,
 ) -> u32 {
     if !enabled && !external {
-        return native_most.clamp(1, 3);
+        return native_most.clamp(1, 5);
     }
     match arch {
         Arch::Ada => {
-            if gate_patched {
+            if external {
                 5
-            } else if gate_missing && !external {
+            } else if gate_patched {
+                gate_max.clamp(1, 5)
+            } else if gate_missing || gate_rejected {
                 1
-            } else if external {
-                5
             } else {
-                native_most.max(1).clamp(1, 5)
+                native_most.clamp(1, 5)
             }
         }
-        Arch::Blackwell => 5,
+        Arch::Blackwell => native_most.clamp(1, 5),
         Arch::AmpereTuring | Arch::Other => {
             if external {
                 5
@@ -633,6 +794,8 @@ pub fn effective_max_generated(native_most: u32) -> u32 {
         external_loaded(),
         GATE_PATCHED.load(Ordering::Acquire),
         GATE_MISSING.load(Ordering::Acquire),
+        GATE_REJECTED.load(Ordering::Acquire),
+        GATE_MAX_GENERATED.load(Ordering::Acquire),
     )
 }
 
@@ -642,6 +805,8 @@ pub(crate) fn status_note_with(
     external: bool,
     gate_patched: bool,
     gate_missing: bool,
+    gate_rejected: bool,
+    gate_max: u32,
 ) -> Option<String> {
     if !enabled && !external {
         return None;
@@ -652,7 +817,13 @@ pub(crate) fn status_note_with(
     match arch {
         Arch::Ada => {
             if gate_patched {
-                Some("Built-in MFG Unlocker active (Ada gate patched, up to 6x).".to_owned())
+                let max_x = gate_max.clamp(1, 5) + 1;
+                Some(format!("Built-in MFG Unlocker active (Ada gate patched, up to {max_x}x)."))
+            } else if gate_rejected {
+                Some(
+                    "MFG Unlocker: Ada gate validation rejected patch (see log); held at safe cap"
+                        .to_owned(),
+                )
             } else if gate_missing {
                 Some(
                     "MFG Unlocker: nvngx_dlssg.dll lacks multi-frame gate (update DLSS-G to 310.7+); held at 2x"
@@ -670,7 +841,7 @@ pub(crate) fn status_note_with(
     }
 }
 
-/// Optional status note for the overlay menu explaining Ada 2x hold or active unlocker state.
+/// Optional status note for the overlay menu explaining Ada hold, rejection, or active unlocker state.
 pub fn status_note() -> Option<String> {
     status_note_with(
         arch(),
@@ -678,6 +849,8 @@ pub fn status_note() -> Option<String> {
         external_loaded(),
         GATE_PATCHED.load(Ordering::Acquire),
         GATE_MISSING.load(Ordering::Acquire),
+        GATE_REJECTED.load(Ordering::Acquire),
+        GATE_MAX_GENERATED.load(Ordering::Acquire),
     )
 }
 
@@ -737,14 +910,19 @@ mod tests {
         )
     }
 
-    fn gate_bytes(patched: bool) -> [u8; 13] {
+    fn gate_bytes_with(patched: bool, disp32: i32, max_gen: u8) -> [u8; 13] {
         let jcc = if patched { GATE_PATCHED_JMP } else { GATE_ORIG_JCC };
+        let d = disp32.to_le_bytes();
         [
             0x84, 0xd2,
             jcc[0], jcc[1],
-            0x03, 0x01, 0x00, 0x00,
-            0xbe, 0x05, 0x00, 0x00, 0x00,
+            d[0], d[1], d[2], d[3],
+            0xbe, max_gen, 0x00, 0x00, 0x00,
         ]
+    }
+
+    fn gate_bytes(patched: bool) -> [u8; 13] {
+        gate_bytes_with(patched, 0x0103, 5)
     }
 
     #[test]
@@ -764,6 +942,7 @@ mod tests {
                 disp32: 0x0103,
                 target_rva: 0x1040 + 8 + 0x0103,
                 kind: GateKind::Unpatched,
+                max_gen: 5,
             })
         );
 
@@ -779,12 +958,70 @@ mod tests {
                 disp32: 0x0103,
                 target_rva: 0x1040 + 8 + 0x0103,
                 kind: GateKind::AlreadyPatched,
+                max_gen: 5,
             })
         );
     }
 
     #[test]
-    fn pe_gate_finder_rejects_duplicates_bad_target_alignment_and_seh() {
+    fn pe_gate_finder_supports_4x_310_1_variants_custom_disp32_unaligned_and_seh_end_byte() {
+        // 1) DLSS-G 310.1-310.6 (max_gen = 3), custom disp32 = 0x240, odd (unaligned) RVA!
+        let mut text = vec![0x90u8; 0x500];
+        let gate_off = 0x41usize; // patch_rva = 0x1043 (odd)
+        let disp32 = 0x0240i32;
+        text[gate_off..gate_off + 13].copy_from_slice(&gate_bytes_with(false, disp32, 3));
+        let target_off = gate_off + 8 + disp32 as usize;
+        text[target_off..target_off + 4].copy_from_slice(&GATE_TARGET_CMP_R8D_1);
+        let pe = build_test_pe(&[(0x1000, IMAGE_SCN_MEM_EXECUTE, &text)], 0x2000);
+
+        let layout = parse_pe_layout(&pe).unwrap();
+        let slices: Vec<ExecSlice<'_>> = layout
+            .exec_sections
+            .iter()
+            .map(|sec| ExecSlice {
+                rva: sec.rva,
+                bytes: &pe[sec.rva as usize..sec.rva as usize + sec.size as usize],
+            })
+            .collect();
+        let observed_seh_end = std::cell::Cell::new(0u32);
+        let res = scan_and_validate_gate(
+            &slices,
+            layout.size_of_image,
+            |target_rva| {
+                let s = pe.get(target_rva as usize..target_rva as usize + 4)?;
+                Some([s[0], s[1], s[2], s[3]])
+            },
+            |rva, seh_end| {
+                assert_eq!(rva, 0x1041);
+                observed_seh_end.set(seh_end);
+                true
+            },
+        );
+        let expected_target = 0x1041 + 8 + disp32 as u32;
+        assert_eq!(observed_seh_end.get(), expected_target + 3);
+        assert_eq!(
+            res,
+            GateScanResult::Found(GateCandidate {
+                rva: 0x1041,
+                patch_rva: 0x1043,
+                disp32,
+                target_rva: expected_target,
+                kind: GateKind::Unpatched,
+                max_gen: 3,
+            })
+        );
+
+        // 2) Reject disp32 outside 0x10..=0x400 or unsupported max_gen (e.g. 7)
+        let mut out_of_range = vec![0x90u8; 0x600];
+        out_of_range[0x40..0x40 + 13].copy_from_slice(&gate_bytes_with(false, 0x0401, 5));
+        out_of_range[0x100..0x100 + 13].copy_from_slice(&gate_bytes_with(false, 0x0008, 5));
+        out_of_range[0x200..0x200 + 13].copy_from_slice(&gate_bytes_with(false, 0x0103, 7));
+        let pe_bad = build_test_pe(&[(0x1000, IMAGE_SCN_MEM_EXECUTE, &out_of_range)], 0x2000);
+        assert_eq!(scan_pe_bytes(&pe_bad, true), GateScanResult::NotFound);
+    }
+
+    #[test]
+    fn pe_gate_finder_rejects_duplicates_bad_target_and_seh() {
         // 1) Missing gate -> NotFound (also verify non-executable section is ignored)
         let mut rdata = vec![0u8; 0x300];
         rdata[0x20..0x20 + 13].copy_from_slice(&gate_bytes(false));
@@ -812,14 +1049,7 @@ mod tests {
         let pe_bad_target = build_test_pe(&[(0x1000, IMAGE_SCN_MEM_EXECUTE, &bad_target)], 0x2000);
         assert!(matches!(scan_pe_bytes(&pe_bad_target, true), GateScanResult::Invalid(_)));
 
-        // 4) Unaligned patch address (rva + 2 odd) -> Invalid
-        let mut unaligned = vec![0x90u8; 0x400];
-        unaligned[0x41..0x41 + 13].copy_from_slice(&gate_bytes(false));
-        unaligned[0x41 + 8 + 0x103..0x41 + 8 + 0x103 + 4].copy_from_slice(&GATE_TARGET_CMP_R8D_1);
-        let pe_unaligned = build_test_pe(&[(0x1000, IMAGE_SCN_MEM_EXECUTE, &unaligned)], 0x2000);
-        assert!(matches!(scan_pe_bytes(&pe_unaligned, true), GateScanResult::Invalid(_)));
-
-        // 5) SEH unwind mismatch -> Invalid
+        // 4) SEH unwind mismatch -> Invalid
         let mut valid_text = vec![0x90u8; 0x400];
         valid_text[0x40..0x40 + 13].copy_from_slice(&gate_bytes(false));
         valid_text[0x40 + 8 + 0x103..0x40 + 8 + 0x103 + 4].copy_from_slice(&GATE_TARGET_CMP_R8D_1);
@@ -828,43 +1058,72 @@ mod tests {
     }
 
     #[test]
+    fn dlssg_provider_path_matches_dll_and_ota_bin() {
+        assert!(is_dlssg_provider_path(
+            r"C:\Larp\bin\dlss\nvngx_dlssg.dll",
+            "nvngx_dlssg.dll"
+        ));
+        assert!(is_dlssg_provider_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlssg\versions\190_E658703.bin",
+            "190_E658703.bin"
+        ));
+        assert!(!is_dlssg_provider_path(
+            r"C:\ProgramData\NVIDIA\NGX\models\dlss\versions\190_E658703.bin",
+            "190_E658703.bin"
+        ));
+        assert!(!is_dlssg_provider_path(r"C:\Larp\bin\dlss\nvngx_dlss.dll", "nvngx_dlss.dll"));
+    }
+
+    #[test]
     fn gpu_architecture_classification() {
         assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 5090"), Arch::Blackwell);
         assert_eq!(classify_adapter_description("nvidia geforce rtx 5070 ti"), Arch::Blackwell);
+        assert_eq!(classify_adapter_description("NVIDIA RTX PRO 6000 Blackwell"), Arch::Blackwell);
         assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 4090"), Arch::Ada);
         assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 4060 Laptop GPU"), Arch::Ada);
+        assert_eq!(classify_adapter_description("NVIDIA RTX 5000 Ada Generation"), Arch::Ada);
+        assert_eq!(classify_adapter_description("NVIDIA RTX 6000 Ada"), Arch::Ada);
+        assert_eq!(classify_adapter_description("NVIDIA RTX 2000 Ada Generation"), Arch::Ada);
+        assert_eq!(classify_adapter_description("NVIDIA L40S"), Arch::Ada);
+        assert_eq!(classify_adapter_description("NVIDIA L40"), Arch::Ada);
         assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 3080"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("NVIDIA GeForce RTX 2080 Ti"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("NVIDIA RTX A5000"), Arch::AmpereTuring);
+        assert_eq!(classify_adapter_description("Quadro RTX 4000"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("Quadro RTX 6000"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("NVIDIA TITAN RTX"), Arch::AmpereTuring);
         assert_eq!(classify_adapter_description("AMD Radeon RX 7900 XTX"), Arch::Other);
+        assert_eq!(classify_adapter_description("Microsoft Basic Display Adapter"), Arch::Other);
     }
 
     #[test]
     fn effective_max_generated_policy_states() {
-        // Off: preserves vanilla default behavior up to 4x (3 generated)
-        assert_eq!(effective_max_generated_with(0, Arch::Blackwell, false, false, false, false), 1);
-        assert_eq!(effective_max_generated_with(1, Arch::Ada, false, false, false, false), 1);
-        assert_eq!(effective_max_generated_with(3, Arch::Blackwell, false, false, false, false), 3);
-        assert_eq!(effective_max_generated_with(5, Arch::Blackwell, false, false, false, false), 3);
+        // Off: preserves native limit up to 6x (5 generated), including Blackwell native 6x
+        assert_eq!(effective_max_generated_with(0, Arch::Blackwell, false, false, false, false, false, 5), 1);
+        assert_eq!(effective_max_generated_with(1, Arch::Ada, false, false, false, false, false, 5), 1);
+        assert_eq!(effective_max_generated_with(3, Arch::Blackwell, false, false, false, false, false, 5), 3);
+        assert_eq!(effective_max_generated_with(5, Arch::Blackwell, false, false, false, false, false, 5), 5);
 
-        // Blackwell enabled: native up to 6x (5 generated)
-        assert_eq!(effective_max_generated_with(1, Arch::Blackwell, true, false, false, false), 5);
-        assert_eq!(effective_max_generated_with(3, Arch::Blackwell, true, false, false, false), 5);
+        // Blackwell enabled: respects native driver/DLL limit (4x DLL -> 3, 6x DLL -> 5)
+        assert_eq!(effective_max_generated_with(1, Arch::Blackwell, true, false, false, false, false, 5), 1);
+        assert_eq!(effective_max_generated_with(3, Arch::Blackwell, true, false, false, false, false, 5), 3);
+        assert_eq!(effective_max_generated_with(5, Arch::Blackwell, true, false, false, false, false, 5), 5);
 
-        // Ada enabled: gate patched -> 5 (6x); missing gate -> safe hold at 1 (2x)
-        assert_eq!(effective_max_generated_with(1, Arch::Ada, true, false, true, false), 5);
-        assert_eq!(effective_max_generated_with(3, Arch::Ada, true, false, false, true), 1);
-        assert_eq!(effective_max_generated_with(1, Arch::Ada, true, false, false, false), 1);
-        assert_eq!(effective_max_generated_with(3, Arch::Ada, true, false, false, false), 3);
+        // Ada enabled: gate patched -> discovered gate_max (3 or 5); missing/rejected -> safe hold at 1 (2x)
+        assert_eq!(effective_max_generated_with(1, Arch::Ada, true, false, true, false, false, 5), 5);
+        assert_eq!(effective_max_generated_with(1, Arch::Ada, true, false, true, false, false, 3), 3);
+        assert_eq!(effective_max_generated_with(3, Arch::Ada, true, false, false, true, false, 5), 1);
+        assert_eq!(effective_max_generated_with(3, Arch::Ada, true, false, false, false, true, 5), 1);
+        assert_eq!(effective_max_generated_with(1, Arch::Ada, true, false, false, false, false, 5), 1);
+        assert_eq!(effective_max_generated_with(3, Arch::Ada, true, false, false, false, false, 5), 3);
 
-        // External DLL loaded (Ampere/Turing, Ada even if missing gate, Other) -> 5 (6x)
-        assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, true, true, false, false), 5);
-        assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, false, true, false, false), 5);
-        assert_eq!(effective_max_generated_with(1, Arch::Ada, true, true, false, true), 5);
-        assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, true, false, false, false), 1);
-        assert_eq!(effective_max_generated_with(5, Arch::AmpereTuring, true, false, false, false), 5);
+        // External DLL loaded (Ampere/Turing, Ada even if missing/rejected gate, Other) -> 5 (6x)
+        assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, true, true, false, false, false, 5), 5);
+        assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, false, true, false, false, false, 5), 5);
+        assert_eq!(effective_max_generated_with(1, Arch::Ada, true, true, false, true, false, 5), 5);
+        assert_eq!(effective_max_generated_with(1, Arch::Ada, true, true, false, false, true, 5), 5);
+        assert_eq!(effective_max_generated_with(1, Arch::AmpereTuring, true, false, false, false, false, 5), 1);
+        assert_eq!(effective_max_generated_with(5, Arch::AmpereTuring, true, false, false, false, false, 5), 5);
     }
 
     #[test]
@@ -876,13 +1135,25 @@ mod tests {
         assert!(!parse_enabled(Some("false")));
         assert!(!parse_enabled(None));
 
-        assert_eq!(status_note_with(Arch::Blackwell, false, false, false, false), None);
+        assert_eq!(status_note_with(Arch::Blackwell, false, false, false, false, false, 5), None);
         assert_eq!(
-            status_note_with(Arch::Ada, true, false, false, true).as_deref(),
+            status_note_with(Arch::Ada, true, false, false, true, false, 5).as_deref(),
             Some("MFG Unlocker: nvngx_dlssg.dll lacks multi-frame gate (update DLSS-G to 310.7+); held at 2x")
         );
-        assert!(status_note_with(Arch::Ada, true, false, true, false).is_some());
-        assert!(status_note_with(Arch::Blackwell, true, false, false, false).is_some());
-        assert!(status_note_with(Arch::AmpereTuring, false, true, false, false).is_some());
+        assert!(
+            status_note_with(Arch::Ada, true, false, false, false, true, 5)
+                .as_deref()
+                .is_some_and(|s| s.contains("rejected"))
+        );
+        assert_eq!(
+            status_note_with(Arch::Ada, true, false, true, false, false, 5).as_deref(),
+            Some("Built-in MFG Unlocker active (Ada gate patched, up to 6x).")
+        );
+        assert_eq!(
+            status_note_with(Arch::Ada, true, false, true, false, false, 3).as_deref(),
+            Some("Built-in MFG Unlocker active (Ada gate patched, up to 4x).")
+        );
+        assert!(status_note_with(Arch::Blackwell, true, false, false, false, false, 5).is_some());
+        assert!(status_note_with(Arch::AmpereTuring, false, true, false, false, false, 5).is_some());
     }
 }

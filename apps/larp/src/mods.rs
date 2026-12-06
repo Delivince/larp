@@ -3,9 +3,8 @@
 //! - `LARP_MFG_UNLOCKER=1` (or `true`/`on`) or `LARP_MFG_UNLOCKER_DLL=<path>`: enables the
 //!   built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada / RTX 50 Blackwell) and also loads
 //!   an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) before the D3D12 device or
-//!   Streamline initializes when present (for RTX 30/20-series GPUs). When an external unlocker
-//!   is used and `LARP_FG_BACKEND` is unset, the Streamline backend is picked automatically when
-//!   its files are present (`fg_choice`).
+//!   Streamline initializes when present (picking Streamline automatically if external proxy +
+//!   Streamline files exist on RTX 30/20-series GPUs via `fg_choice`).
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<larp-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\larp\mods` (deduplicated by filename). Set `LARP_NO_MODS=1` to disable.
 //! - A `winmm.dll` proxy beside `larp.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -16,6 +15,10 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
+static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
@@ -39,6 +42,7 @@ fn load_library(_path: &Path) -> Result<(), u32> {
 }
 
 /// Whether an external MFG Unlocker DLL was loaded.
+#[allow(dead_code)]
 pub fn mfg_loaded() -> bool {
     larp_hle::mfg::external_loaded()
 }
@@ -52,7 +56,7 @@ fn mfg_asked() -> bool {
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is
 /// looked for, in order: `LARP_MFG_UNLOCKER_DLL` alone when set, else the
-/// `mfg` folders.
+/// `mfg` folders, falling back to a `winmm.dll` proxy beside `larp.exe`.
 fn mfg_candidates() -> Vec<PathBuf> {
     if let Some(explicit) = std::env::var_os("LARP_MFG_UNLOCKER_DLL")
         .filter(|v| !v.is_empty())
@@ -61,21 +65,31 @@ fn mfg_candidates() -> Vec<PathBuf> {
         return vec![explicit];
     }
     let mut dirs = Vec::new();
+    let mut bin_winmm = None;
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
             dirs.push(bin_dir.join("mfg"));
             if let Some(root) = bin_dir.parent() {
                 dirs.push(root.join("mfg"));
             }
+            bin_winmm = Some(bin_dir.join("winmm.dll"));
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         dirs.push(local.join("larp").join("mfg"));
+        dirs.push(local.join("larp").join("mfg-unlocker"));
         dirs.push(local.join("darner").join("mfg"));
+        // Darner's packaged layout uses `mfg-unlocker\` (not only `mfg\`).
+        dirs.push(local.join("darner").join("mfg-unlocker"));
     }
-    dirs.into_iter()
+    let mut candidates: Vec<PathBuf> = dirs
+        .into_iter()
         .flat_map(|dir| [dir.join("winmm.dll"), dir.join("MFGUnlocker.dll")])
-        .collect()
+        .collect();
+    if let Some(beside) = bin_winmm {
+        candidates.push(beside);
+    }
+    candidates
 }
 
 /// What MFG Unlocker needs that is not there.
@@ -158,52 +172,107 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
     lines.join("\n  ")
 }
 
-/// Loads external MFG Unlocker before D3D12 / Streamline initialization when
-/// present (and picks the Streamline backend for it via [`fg_choice`]), or
-/// logs that the built-in native MFG unlocker is active on RTX 40/50.
+fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle::mfg::Arch) -> bool {
+    !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
+}
+
+/// Loads MFG Unlocker before D3D12 / Streamline initialization when
+/// requested, and picks the frame generation backend it works with
+/// ([`fg_choice`]).
 pub fn load_mfg() {
     if !mfg_asked() {
         return;
     }
+    let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
     let searched = mfg_candidates();
     let dll = searched.iter().find(|p| p.is_file()).cloned();
-    let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
-    if dll.is_none()
-        && !explicit_dll
-        && matches!(larp_hle::mfg::arch(), larp_hle::mfg::Arch::Ada | larp_hle::mfg::Arch::Blackwell)
-    {
+    let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
+    let arch = larp_hle::mfg::arch();
+    if should_use_builtin_unlocker(dll.is_some() || beside_proxy.is_some(), explicit_dll, arch) {
         tracing::info!(
+            ?arch,
             "LARP_MFG_UNLOCKER=1: built-in native MFG unlocker active (no external mfg\\winmm.dll needed on RTX 40/50)"
         );
         return;
     }
     let backend_named = std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let streamline = larp_hle::slfg::find_runtime();
-    let choice = fg_choice(true, backend_named, streamline.is_ok(), dll.is_some());
-    if choice.streamline
-        && let Ok(dir) = &streamline
-    {
-        larp_hle::slfg::prefer();
-        tracing::info!(
-            streamline = %dir.display(),
-            "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
-        );
-    }
+    let has_proxy = dll.is_some() || beside_proxy.is_some();
+    let choice = fg_choice(true, backend_named, streamline.is_ok(), has_proxy);
     if let Some(missing) = choice.warn {
         tracing::warn!("{}", fg_warning(missing, streamline.as_ref().err(), &searched));
     }
+    let already_loaded_beside = beside_proxy.as_ref().is_some_and(|proxy| {
+        dll.as_ref().is_none_or(|d| {
+            d.to_string_lossy()
+                .eq_ignore_ascii_case(&proxy.to_string_lossy())
+        })
+    });
+    if already_loaded_beside
+        && let Some(proxy) = beside_proxy
+    {
+        larp_hle::mfg::set_external_loaded(true);
+        if choice.streamline
+            && let Ok(dir) = &streamline
+        {
+            larp_hle::slfg::prefer();
+            tracing::info!(
+                streamline = %dir.display(),
+                "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
+            );
+        }
+        tracing::info!(
+            path = %proxy.display(),
+            "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
+        );
+        eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
+        warn_ampere_external_unlocker_dlss();
+        return;
+    }
     let Some(dll) = dll else { return };
+    if streamline.is_err() && !backend_named {
+        tracing::warn!(
+            path = %dll.display(),
+            "MFG Unlocker DLL not loaded because Streamline runtime is missing (avoids 0xBAD00001 on NGX)"
+        );
+        return;
+    }
     match load_library(&dll) {
         Ok(()) => {
             larp_hle::mfg::set_external_loaded(true);
+            if choice.streamline
+                && let Ok(dir) = &streamline
+            {
+                larp_hle::slfg::prefer();
+                tracing::info!(
+                    streamline = %dir.display(),
+                    "frame generation: Streamline backend picked for MFG Unlocker (LARP_FG_BACKEND is not set)"
+                );
+            }
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
             eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            warn_ampere_external_unlocker_dlss();
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
             eprintln!("MFG Unlocker did not load (Windows error {code}): running without it.");
         }
     }
+}
+
+/// External MFG Unlocker detours NGX; on Ampere/Turing that often breaks larp's
+/// direct DLSS SuperSampling init (`0xBAD00004`) while Streamline FG still works
+/// (#818, #1080). Ada/Blackwell use the built-in unlocker path above and skip this.
+fn warn_ampere_external_unlocker_dlss() {
+    if !matches!(larp_hle::mfg::arch(), larp_hle::mfg::Arch::AmpereTuring) {
+        return;
+    }
+    tracing::warn!(
+        "MFG Unlocker (external): on RTX 20/30 the unlocker's NGX detours often make larp's DLSS \
+         upscaler fail with 0xBAD00004; Streamline frame generation still works. For DLSS \
+         SuperSampling without that error, unset LARP_MFG_UNLOCKER or remove the unlocker DLL \
+         (see #818 / #1080)."
+    );
 }
 
 /// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\larp\mods`.
@@ -269,25 +338,43 @@ pub fn load_mods() {
     }
 }
 
-/// Loads `winmm.dll` (a proxy beside `larp.exe`, else Windows' own), MFG
-/// Unlocker and `mods\`, in that order. `host` (from `host_name::apply`,
+/// Loads MFG Unlocker, `winmm.dll` (a proxy beside `larp.exe`, else Windows'
+/// own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
-    load_winmm(host.shown_as());
     load_mfg();
+    load_winmm(host.shown_as());
     load_mods();
     drop(host);
 }
 
 /// Loads (or finds) `winmm.dll` and says which one it is: the proxy beside
-/// `larp.exe`, loaded by its full path, or Windows' own. A library loaded
-/// earlier (NVIDIA's, for one) may already have pulled the proxy in.
+/// `larp.exe`, loaded by its full path, or Windows' own. Skips loading if
+/// an external MFG Unlocker already loaded.
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    if larp_hle::mfg::external_loaded() {
+        let name: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated name.
+        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+        if !module.is_null() {
+            let mut path = [0u16; 520];
+            // SAFETY: our own buffer and its length.
+            let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+            let path = String::from_utf16_lossy(&path[..n as usize]);
+            let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
+            tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
+            println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
+        } else {
+            tracing::debug!("mods: skipping load_winmm (external MFG Unlocker already active)");
+        }
+        return;
+    }
 
     fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
@@ -319,11 +406,19 @@ fn load_winmm(host_name: Option<&str>) {
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
     let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
     let is_system = path.to_ascii_lowercase().starts_with(&system);
+    if !is_system {
+        let _ = WINMM_PROXY.set(PathBuf::from(&path));
+    }
     let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
+    if !is_system && !mfg_asked() {
+        tracing::info!(
+            "if this winmm.dll is MFG Unlocker, enable F10 -> Start -> MFG Unlocker (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
+        );
+    }
     if is_system && beside.is_some() {
         tracing::warn!("a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");
         println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
@@ -432,5 +527,29 @@ mod fg_choice_tests {
         assert_eq!(lines.len(), 4, "{text}");
         assert!(lines[0].contains("winmm.dll") && lines[2].contains("Streamline's sl.interposer.dll"), "{text}");
         assert!(!lines[0].starts_with(' ') && lines[1..].iter().all(|l| l.starts_with("  ")), "{text}");
+    }
+
+    #[test]
+    fn builtin_short_circuit_respects_explicit_dll_and_ampere_turing() {
+        use larp_hle::mfg::Arch;
+        assert!(should_use_builtin_unlocker(false, false, Arch::Ada));
+        assert!(should_use_builtin_unlocker(false, false, Arch::Blackwell));
+        assert!(!should_use_builtin_unlocker(false, false, Arch::AmpereTuring));
+        assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
+        assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
+        assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
+    }
+
+    #[test]
+    fn mfg_candidates_falls_back_to_winmm_beside_exe() {
+        if std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let cands = mfg_candidates();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(bin_dir) = exe.parent()
+        {
+            assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
+        }
     }
 }

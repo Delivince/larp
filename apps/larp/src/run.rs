@@ -181,6 +181,15 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
+    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
+    // normally or unwinds after startup.
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            larp_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
@@ -188,7 +197,7 @@ pub fn run(
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
+            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -233,7 +242,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1")
+    if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
@@ -277,9 +286,6 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    if larp_hle::modules::gameinput::stop_playstation_rumble() {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
     println!("title exited with {code}");
     Ok(())
 }
@@ -694,7 +700,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 9] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -706,13 +712,60 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "keys" => Some("keys"),
             _ => None,
         }),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
+        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
+        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
+            "mini" => Some("mini"),
+            "1" | "medium" => Some("medium"),
+            _ => None,
+        }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
+            "top-right" => Some("top-right"),
+            "bottom-left" => Some("bottom-left"),
+            "bottom-right" => Some("bottom-right"),
+            _ => None,
+        }),
+        ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
+            "0" => Some("0"),
+            "25" => Some("25"),
+            "75" => Some("75"),
+            "100" => Some("100"),
+            _ => None,
+        }),
+        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
+            "50" => Some("50"),
+            "60" => Some("60"),
+            "70" => Some("70"),
+            "80" => Some("80"),
+            "90" => Some("90"),
+            "110" => Some("110"),
+            "120" => Some("120"),
+            "130" => Some("130"),
+            "140" => Some("140"),
+            "150" => Some("150"),
+            _ => None,
+        }),
+        ("panel_color", "LARP_PANEL_COLOR", |v| match v {
+            "plum" => Some("plum"),
+            "graphite" => Some("graphite"),
+            "navy" => Some("navy"),
+            "petrol" => Some("petrol"),
+            "forest" => Some("forest"),
+            "wine" => Some("wine"),
+            "violet" => Some("violet"),
+            "brown" => Some("brown"),
+            "midnight" => Some("midnight"),
+            _ => None,
+        }),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {

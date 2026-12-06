@@ -1,12 +1,12 @@
 @echo off
 setlocal
-title GTA VI - Larp Series X (PlayStation DualSense/DS4)
+title Larp - Series X (PlayStation DualSense/DS4)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 
 if not exist "%LARP_ROOT%\game-dir.txt" (
     echo ERROR: game-dir.txt not found!
-    echo Please run 1-Select-Game-Folder.bat first to choose your GTA VI folder.
+    echo Please run 1-Select-Game-Folder.bat first to choose your game folder.
     pause
     exit /b 1
 )
@@ -41,7 +41,7 @@ set "LARP_KEYBOARD_DRIVING=0"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
 
-echo Starting GTA VI - Larp (Series X, PlayStation DualSense/DS4)...
+echo Starting Larp (Series X, PlayStation DualSense/DS4)...
 echo Game:     %LARP_GAME_DIR%
 echo Mode:     PlayStation Gamepad (Cross/Circle/Square/Triangle + DualSense triggers)
 echo Data:     %LARP_DATA_DIR%

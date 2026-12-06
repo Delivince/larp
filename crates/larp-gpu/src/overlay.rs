@@ -16,6 +16,8 @@
 
 mod font;
 pub mod perf;
+mod painted;
+pub mod panels;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +87,59 @@ pub struct Row {
 pub struct Panel {
     pub columns: u16,
     pub rows: Vec<Row>,
+}
+
+/// The columns kept clear between a row's left text and a value held
+/// against its right edge, by [`Panel::fit`].
+const FIT_GAP: u16 = 2;
+
+impl Panel {
+    /// Widens the panel to what its rows need, at least `least` columns, and
+    /// moves every span held against the right edge (its last column the
+    /// edge's) out with it. A row needs a span that ends past the edge, and
+    /// a value at the edge [`FIT_GAP`] columns clear of the text before it.
+    /// The panels lay their values against a width their English labels fit
+    /// in; translated labels run longer ("não nomeada por nenhum pool" is 27
+    /// columns of a 30-column panel), and a fixed width drew them under their
+    /// values. A head row's first span takes two columns a character.
+    pub fn fit(mut self, least: u16) -> Self {
+        let edge = self.columns;
+        let width = |row: &Row, i: usize| {
+            let big = if row.band == Band::Head && i == 0 { 2 } else { 1 };
+            larp_core::i18n::display_width(&row.spans[i].text) as u16 * big
+        };
+        let mut wanted = edge.max(least);
+        for row in &self.rows {
+            if matches!(row.band, Band::Bars(_) | Band::Meter { .. } | Band::Rule) {
+                continue;
+            }
+            let mut spans: Vec<(u16, u16)> =
+                (0..row.spans.len()).map(|i| (row.spans[i].column, row.spans[i].column + width(row, i))).collect();
+            spans.sort_unstable();
+            let mut reach = 0u16;
+            for (start, end) in spans {
+                if end == edge && start > 0 && reach > 0 {
+                    // Moved out by what it lacks, it ends that far past the edge.
+                    wanted = wanted.max(edge + (reach + FIT_GAP).saturating_sub(start));
+                } else {
+                    wanted = wanted.max(end);
+                }
+                reach = reach.max(end);
+            }
+        }
+        let moved = wanted - edge;
+        if moved > 0 {
+            for row in &mut self.rows {
+                for i in 0..row.spans.len() {
+                    if row.spans[i].column + width(row, i) == edge && row.spans[i].column > 0 {
+                        row.spans[i].column += moved;
+                    }
+                }
+            }
+        }
+        self.columns = wanted;
+        self
+    }
 }
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
@@ -160,6 +215,11 @@ pub fn show_painted(painter: Painter) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+}
+
+/// Shows in the corner, from the next present on, the picture `painter` paints.
+pub(crate) fn show_painted_in_corner(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -975,7 +1035,7 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -999,7 +1059,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, d, place);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1009,7 +1069,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1040,14 +1100,85 @@ mod copy {
         width: u32,
         height: u32,
         d: &Drawn,
+        place: Place,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let at = match place {
+            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Band, Panel, Row, Span, Tone};
+
+    fn row(spans: &[(u16, &str)]) -> Row {
+        Row {
+            band: Band::Plain,
+            spans: spans.iter().map(|&(column, text)| Span { column, text: text.into(), tone: Tone::Text }).collect(),
+        }
+    }
+
+    fn columns(row: &Row) -> Vec<u16> {
+        row.spans.iter().map(|s| s.column).collect()
+    }
+
+    #[test]
+    fn a_panel_whose_labels_fit_keeps_its_width() {
+        let panel = Panel { columns: 30, rows: vec![row(&[(0, "named by no pool"), (24, "504 MB")])] }.fit(0);
+        assert_eq!(panel.columns, 30);
+        assert_eq!(columns(&panel.rows[0]), [0, 24]);
+    }
+
+    #[test]
+    fn a_long_label_widens_the_panel_and_moves_its_value_out() {
+        let panel = Panel {
+            columns: 30,
+            rows: vec![row(&[(0, "não nomeada por nenhum pool"), (24, "504 MB")]), row(&[(0, "RAM"), (24, "6.3 GB")])],
+        }
+        .fit(0);
+        // 27 columns of label, two clear, six of value.
+        assert_eq!(panel.columns, 35);
+        assert_eq!(columns(&panel.rows[0]), [0, 29]);
+        assert_eq!(columns(&panel.rows[1]), [0, 29]);
+    }
+
+    #[test]
+    fn a_title_past_the_edge_widens_the_panel() {
+        let panel = Panel { columns: 40, rows: vec![row(&[(0, "Carregando cache de pipelines"), (27, "46016 / 84251")])] }
+            .fit(0);
+        assert_eq!(panel.columns, 44);
+        assert_eq!(columns(&panel.rows[0]), [0, 31]);
+    }
+
+    #[test]
+    fn the_width_does_not_fall_under_the_least_asked() {
+        let panel = Panel { columns: 30, rows: vec![row(&[(0, "RAM"), (24, "6.3 GB")])] }.fit(33);
+        assert_eq!(panel.columns, 33);
+        assert_eq!(columns(&panel.rows[0]), [0, 27]);
+    }
+
+    #[test]
+    fn a_head_rows_large_figure_counts_twice() {
+        let head = Row {
+            band: Band::Head,
+            spans: vec![
+                Span { column: 0, text: "144".into(), tone: Tone::Heading },
+                Span { column: 7, text: "(288)".into(), tone: Tone::Text },
+                Span { column: 13, text: "fps".into(), tone: Tone::Dim },
+                Span { column: 23, text: "6.9 ms".into(), tone: Tone::Value },
+            ],
+        };
+        let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
+        assert_eq!(panel.columns, 29);
     }
 }

@@ -1,27 +1,42 @@
-//! The performance panel, in the output's top left corner
-//! ([`super::show_in_corner`]): the title's frame rate and frame time over
-//! the last second (with the rate frame generation presents at, while it
-//! runs, in brackets after the title's) and a graph of the last frames'
-//! times, the same pair
-//! for the slowest hundredth and thousandth of the last minute's frames and
-//! for its longest frame, how busy the card is and what a frame copies, the
-//! process's and the card's memory (the card's as use / the limit of the
-//! kept textures / budget), what of the card's memory each of the layer's
-//! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`larp_hle`'s
-//! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
-//! settings menu, in the middle, shows beside it.
+//! The performance panel, in a corner of the output: the title's frame rate and frame time over
+//! the last second (with the rate frame generation presents at, while it runs, in brackets after
+//! the title's) and a graph of the last frames' times, the same pair for the slowest hundredth and
+//! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
+//! a frame copies, the process's and the card's memory (the card's as use / the limit of the kept
+//! textures / budget), what of the card's memory each of the layer's pools holds
+//! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
+//! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
+//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
+//! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
+//! beside it.
 //!
-//! Hidden, a present reads one atomic here. Shown, each of the title's
-//! frames at the host's present notes its time ([`frame`]), and four times a
-//! second the panel is made anew from counts kept elsewhere: atomics, the
-//! frame line's per-second figures ([`second`]) and the system's memory
+//! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
+//! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
+//! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
-/// environment was read.
+/// The panel's size: off, small or medium.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Size {
+    Off = 0,
+    Small = 1,
+    Medium = 2,
+}
+
+impl Size {
+    pub fn of(n: u32) -> Size {
+        match n % 3 {
+            1 => Size::Small,
+            2 => Size::Medium,
+            _ => Size::Off,
+        }
+    }
+}
+
+/// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the environment's start
+/// size; [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
@@ -31,19 +46,110 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
-    let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => Size::Off,
+        "mini" | "small" => Size::Small,
+        _ => Size::Medium,
+    };
+    let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Shows the panel if it is hidden, hides it if it shows.
+/// The panel's size now.
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+/// Whether F9 is held, as last seen.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
+pub fn key(held: bool) {
+    if HELD.swap(held, Ordering::AcqRel) != held && held {
+        toggle();
+    }
+}
+
+/// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
+/// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
+/// press is held for longer than that, and the queries are system calls: not made at each present.)
+fn poll_key() {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if last != 0 && now - last < POLL_EVERY_MS {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries of the foreground window and the key's state.
+    let ours = unsafe {
+        let window = GetForegroundWindow();
+        !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
+    };
+    if ours {
+        // SAFETY: as above.
+        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+    }
+}
+
+/// The time between two readings of F9 by [`poll_key`].
+const POLL_EVERY_MS: u64 = 50;
+
+/// The next size: small, medium, off, and small again.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
+    let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
+    if now == Size::Off {
         super::hide_corner();
+    }
+    super::painted::sized(now);
+}
+
+/// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
+pub fn set_size(size: Size) {
+    let t = toggles();
+    let _sampler = sampler::lock();
+    let ahead = (size as u32 + 3 - t % 3) % 3;
+    if ahead == 0 {
+        return;
+    }
+    TOGGLES.store(t + ahead, Ordering::Release);
+    if size == Size::Off {
+        super::hide_corner();
+    }
+    super::painted::sized(size);
+}
+
+/// Sessions of the panel so far: one more each time it shows after being off, so that its history
+/// starts anew then but not from size to size.
+fn session(t: u32) -> u32 {
+    // Each round of three presses is one session; the start size counts as the first round's.
+    t / 3
+}
+
+/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
+/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
+/// then count only the title's).
+pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    if crate::slfg::live() {
+        let n = crate::slfg::shown_per_frame();
+        return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
+    }
+    match crate::dlssfg::running() {
+        Some(g) => (
+            crate::dlssfg::generated_each() + 1,
+            g.name(),
+            matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
+            false,
+        ),
+        None => (0, "", false, false),
     }
 }
 
@@ -57,14 +163,17 @@ pub(crate) fn presented() {
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
-/// the first): the card's busy share in percent, and the megabytes of title
-/// memory a frame copied.
+/// the first): the card's busy share in percent (NaN too while it is not
+/// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
-    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
+pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
+    BUSY.store(
+        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
+        Ordering::Relaxed,
+    );
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
@@ -77,12 +186,17 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
 
-    /// The panel's width in characters. The graph has a bar for each three
-    /// pixels of it before scaling ([`GRAPH`] frames).
+    /// The panel's width in characters with English labels: its values are
+    /// laid against it, and [`Panel::fit`] widens the panel when a
+    /// translated label needs more. The graph has a bar for each three
+    /// pixels of the width before scaling ([`graph`] frames).
     const COLUMNS: u16 = 30;
-    const GRAPH: usize = COLUMNS as usize * 4;
+    /// The frames the graph has bars for at a panel `columns` wide.
+    fn graph(columns: u16) -> usize {
+        usize::from(columns) * 4
+    }
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
@@ -97,8 +211,8 @@ mod sampler {
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
-        /// The [`TOGGLES`] it was started at: shown again, it starts anew.
-        toggles: u32,
+        /// The [`session`] it was started in: shown again, it starts anew.
+        session: u32,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
@@ -109,6 +223,10 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// The widest the panel was made while it shows: it does not
+        /// narrow again as a row comes and goes or a figure loses a digit,
+        /// which would move every value at the refresh.
+        columns: u16,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -120,31 +238,39 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
-        if toggles() % 2 == 0 {
+        super::poll_key();
+        let size = Size::of(toggles());
+        if size == Size::Off {
+            return;
+        }
+        if size == Size::Small {
+            // (The small panel is painted: its record is `painted`'s.)
+            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
             return;
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if t % 2 == 0 {
+        if Size::of(t) != Size::Medium {
             return;
         }
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.toggles != t) {
+        if held.as_ref().is_none_or(|s| s.session != session(t)) {
             *held = Some(Sampler {
-                toggles: t,
+                session: session(t),
                 last: now,
-                times: VecDeque::with_capacity(GRAPH + 1),
+                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                columns: COLUMNS,
             });
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
-            if s.times.len() > GRAPH {
+            while s.times.len() > graph(s.columns) {
                 s.times.pop_front();
             }
             s.minute.push_back(ms);
@@ -162,7 +288,9 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        let panel = s.panel().fit(s.columns);
+        s.columns = panel.columns;
+        super::super::show_in_corner(panel);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -287,13 +415,6 @@ mod sampler {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
-            let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                }
-                _ => None,
-            };
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -301,6 +422,18 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
+            let (each, _, _, streamline) = super::generation();
+            let shown = if streamline {
+                // (Streamline presents the generated frames itself: the title's rate times them.)
+                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
+            } else {
+                match (self.presents.front(), self.presents.back()) {
+                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
+                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                    }
+                    _ => None,
+                }
+            };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
@@ -358,17 +491,30 @@ mod sampler {
                 }
             }
             // The card's last second, from the frame line.
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+            let [busy, copied] =
+                [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            if !copied.is_nan() {
+                let busy = if busy.is_nan() {
+                    "-".to_owned()
+                } else {
+                    format!("{busy:.0}%")
+                };
+                rows.push(line(
+                    "GPU",
+                    format!("{busy}  {copied:.0} MB/frame"),
+                    Tone::Value,
+                ));
             }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
+            // Memory: the process's committed private memory, labelled
+            // Commit, not RAM: it counts pages committed whether in the PC's
+            // physical memory or not, so it reads above the resident figure
+            // (`crate::host::private_bytes`: one counter, no walk of the
+            // working set on the present thread); the card's own memory in
             // use, the target the layer aims to stay under
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
