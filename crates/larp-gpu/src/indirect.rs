@@ -1140,4 +1140,74 @@ mod tests {
         let parts = parts(SPLIT * PART + 1);
         assert_eq!((parts[0], parts[1..].iter().sum::<u32>()), (PART, 0));
     }
+
+    /// The records [`bound_split`] has the card write for a dispatch of
+    /// `given` groups in x (one in y and z): recorded into a host list as
+    /// a title's dispatch is, run, and copied back.
+    fn records_on_the_card(host: &crate::host::Host, given: u32) -> [[u32; 3]; SPLIT as usize] {
+        const BYTES: u64 = SPLIT as u64 * PART_BYTES;
+        let (src, data) = host.upload_buffer(crate::hostmem::Pool::Upload, PART_BYTES).expect("upload buffer");
+        // SAFETY: the upload buffer is mapped and holds one record.
+        unsafe { data.cast::<[u32; 3]>().write_unaligned([given, 1, 1]) };
+        let clamp = host.new_list().unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0)).expect("the clamp was recorded");
+        clamp.close();
+        host.execute(&[&clamp]);
+        let mut back: Option<ID3D12Resource> = None;
+        // SAFETY: a readback buffer of the records' size on the live device.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: BYTES,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .unwrap();
+        }
+        let back = back.unwrap();
+        // A list of its own: the clamp's has run, and the scratch buffer
+        // is in the common state again.
+        let copy = host.new_list().unwrap();
+        // SAFETY: an open list; both buffers live and hold `BYTES` there.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, BYTES) };
+        copy.close();
+        host.execute(&[&copy]);
+        let mut records = [[0u32; 3]; SPLIT as usize];
+        // SAFETY: the copy has run; the mapping holds `BYTES` bytes, as
+        // `records` does.
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), records.as_mut_ptr().cast::<u8>(), BYTES as usize);
+            back.Unmap(0, None);
+        }
+        clamp.release();
+        copy.release();
+        records
+    }
+
+    #[test]
+    #[ignore = "requires D3D12: the card runs the clamp"]
+    fn the_card_writes_every_group_into_one_part() {
+        let host = crate::host::host().expect("a D3D12 host");
+        // Around what two parts held, the final gather at 2960x1664 and
+        // 3840x2160, the most the parts hold, and one group over it.
+        for given in [131_070, 131_071, 153_920, 259_200, SPLIT * PART, SPLIT * PART + 1] {
+            let records = records_on_the_card(host, given);
+            assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
+            assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");
+        }
+    }
 }
