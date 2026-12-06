@@ -19,8 +19,11 @@
 //! - [`FACTS`]: in the blocks only one side of a branch leads to, the
 //!   branch's condition is that side's constant, and so is what the
 //!   condition was made of (both terms of an `and` that held, the opposite
-//!   comparison). The lowering branches on a lane's condition and then
-//!   guards each instruction behind the branch with the same condition.
+//!   comparison; of a select of bits, what its operands were; of `a | b`,
+//!   that one of them holds, so that `a | b` is true and a select of
+//!   `t` on `a` and of `t & b` (or of `b ? t : _`) otherwise is `t`). The
+//!   lowering branches on a lane's condition and then guards each
+//!   instruction behind the branch with the same condition.
 //! - [`LOADS`]: within a block, a read of the same place as an earlier read
 //!   gives that one's result while no store, atomic, barrier or other call
 //!   with an effect stands between them (another thread's unsynchronised
@@ -353,7 +356,13 @@ struct Facts {
     bits_undo: Vec<u32>,
     compares: FxHashMap<(u8, V, V), bool>,
     compares_undo: Vec<(u8, V, V)>,
+    /// Pairs of bits of which one holds (in the order of their values).
+    either: FxHashSet<(V, V)>,
+    either_undo: Vec<(V, V)>,
 }
+
+/// A set hashed as [`FxHashMap`] is.
+type FxHashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 impl Facts {
     fn new(num_insts: usize) -> Self {
@@ -362,7 +371,21 @@ impl Facts {
             bits_undo: Vec::new(),
             compares: FxHashMap::default(),
             compares_undo: Vec::new(),
+            either: FxHashSet::default(),
+            either_undo: Vec::new(),
         }
+    }
+
+    /// Notes that `a` or `b` holds.
+    fn either(&mut self, a: V, b: V) {
+        let pair = (a.min(b), a.max(b));
+        if a != b && self.either.insert(pair) {
+            self.either_undo.push(pair);
+        }
+    }
+
+    fn one_of(&self, a: V, b: V) -> bool {
+        self.either.contains(&(a.min(b), a.max(b)))
     }
 }
 
@@ -596,6 +619,7 @@ impl Module {
                 self.learn(a, false, facts, depth - 1);
                 self.learn(b, false, facts, depth - 1);
             }
+            Op::Bin(Bin::Or, a, b) => facts.either(a, b),
             Op::Bin(Bin::Xor, a, b) => {
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
                     (None, Some((1, k))) => (a, k),
@@ -603,6 +627,42 @@ impl Module {
                     _ => return,
                 };
                 self.learn(x, holds != (k != 0), facts, depth - 1);
+            }
+            // A bit chosen by a bit (as `select(c, t, false)` is `c & t`).
+            Op::Select(c, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                let (kt, kf) = (self.int_k(t).map(|k| k.1), self.int_k(f).map(|k| k.1));
+                match (holds, kt, kf) {
+                    (true, Some(0), _) => {
+                        self.learn(c, false, facts, depth - 1);
+                        self.learn(f, true, facts, depth - 1);
+                    }
+                    (true, _, Some(0)) => {
+                        self.learn(c, true, facts, depth - 1);
+                        self.learn(t, true, facts, depth - 1);
+                    }
+                    (true, Some(1), _) => facts.either(c, f),
+                    (false, Some(1), _) => {
+                        self.learn(c, false, facts, depth - 1);
+                        self.learn(f, false, facts, depth - 1);
+                    }
+                    (false, _, Some(1)) => {
+                        self.learn(c, true, facts, depth - 1);
+                        self.learn(t, false, facts, depth - 1);
+                    }
+                    // !c & f does not hold: c, or not f.
+                    (false, Some(0), _) => {
+                        if let V::Inst(n) = f
+                            && let Op::Bin(Bin::Xor, x, y) = self.insts[n as usize].op
+                        {
+                            match (self.int_k(x), self.int_k(y)) {
+                                (None, Some((1, 1))) => facts.either(c, x),
+                                (Some((1, 1)), None) => facts.either(c, y),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
@@ -613,6 +673,25 @@ impl Module {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// [`FACTS`]: the value of instruction `i` where one of each pair in
+    /// `facts.either` holds, if that says it.
+    fn with_either(&self, facts: &Facts, i: u32, yes: V) -> Option<V> {
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Or, a, b) if facts.one_of(a, b) => Some(yes),
+            // c ? t : t & b, c ? t : (b ? t : _), where c or b holds: t.
+            Op::Select(c, t, V::Inst(f)) => match self.insts[f as usize].op {
+                Op::Bin(Bin::And, x, y)
+                    if (x == t && facts.one_of(c, y)) || (y == t && facts.one_of(c, x)) =>
+                {
+                    Some(t)
+                }
+                Op::Select(b, x, _) if x == t && facts.one_of(c, b) => Some(t),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1007,13 +1086,13 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, bits_mark, cmp_mark, either_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
@@ -1023,12 +1102,16 @@ impl Module {
                     for k in facts.compares_undo.drain(cmp_mark..) {
                         facts.compares.remove(&k);
                     }
+                    for pair in facts.either_undo.drain(either_mark..) {
+                        facts.either.remove(&pair);
+                    }
                     continue;
                 }
             };
             let known_mark = known_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
+            let either_mark = facts.either_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -1105,6 +1188,13 @@ impl Module {
                     changed = true;
                     continue;
                 }
+                if !facts.either.is_empty()
+                    && let Some(v) = self.with_either(&facts, i, yes)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
                 let class = self.class(&effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
@@ -1145,7 +1235,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, either_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1864,5 +1954,290 @@ mod tests {
             "200 large shaders (Shader::op+opt+write+md5): {:.2}ms ({big_bytes} bytes)",
             elapsed_big.as_secs_f64() * 1e3
         );
+    }
+}
+
+#[cfg(test)]
+mod facts_tests {
+    use super::*;
+
+    /// `main`, reads of inputs (`bufferLoad` of the input's number) and
+    /// stores.
+    struct Kit {
+        m: Module,
+        reads: V,
+        writes: V,
+    }
+
+    fn kit() -> Kit {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        Kit { m, reads, writes }
+    }
+
+    impl Kit {
+        /// Whether input `n` is not 0, in block `b`.
+        fn bit(&mut self, b: usize, n: u32) -> V {
+            let (n, z) = (self.m.i32(n), self.m.i32(0));
+            let x = self.m.call(b, self.reads, vec![n, n]);
+            self.m.cmp(b, pred::NE, x, z)
+        }
+
+        fn store(&mut self, b: usize, v: V) {
+            let i32t = self.m.int(32);
+            let v = self.m.cast(b, Cast::ZExt, v, i32t);
+            let z = self.m.i32(0);
+            self.m.call(b, self.writes, vec![z, v]);
+        }
+
+        fn not(&mut self, b: usize, v: V) -> V {
+            let t = self.m.bool(true);
+            self.m.bin(b, Bin::Xor, v, t)
+        }
+    }
+
+    /// Runs `m` with input `n` being bit `n` of `inputs`: the values it
+    /// stores, in order.
+    fn run(m: &Module, inputs: u32) -> Vec<u64> {
+        let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
+        let mut stored = Vec::new();
+        let eval = |vals: &[Option<u64>], v: V| -> u64 {
+            match v {
+                V::Inst(i) => vals[i as usize].expect("a value defined before its use"),
+                _ => m.int_k(v).expect("an integer constant").1,
+            }
+        };
+        let mut b = 0;
+        loop {
+            let blk = &m.blocks[b];
+            assert!(blk.phis.is_empty(), "no joins here");
+            for &i in &blk.body {
+                let r = match &m.insts[i as usize].op {
+                    Op::Bin(op, x, y) => {
+                        let (x, y) = (eval(&vals, *x), eval(&vals, *y));
+                        match op {
+                            Bin::And => x & y,
+                            Bin::Or => x | y,
+                            Bin::Xor => x ^ y,
+                            op => panic!("an operation the tests do not make: {op:?}"),
+                        }
+                    }
+                    Op::Cmp(p, x, y) => {
+                        let (x, y) = (eval(&vals, *x), eval(&vals, *y));
+                        u64::from(if *p == pred::EQ { x == y } else { x != y })
+                    }
+                    Op::Select(c, t, f) => {
+                        if eval(&vals, *c) != 0 {
+                            eval(&vals, *t)
+                        } else {
+                            eval(&vals, *f)
+                        }
+                    }
+                    Op::Cast(_, x) => eval(&vals, *x),
+                    Op::Call(f, args) => {
+                        let a: Vec<u64> = args.iter().map(|&v| eval(&vals, v)).collect();
+                        if m.funcs[*f as usize].name.contains("Store") {
+                            stored.push(a[1]);
+                            0
+                        } else {
+                            u64::from(inputs >> a[0] & 1)
+                        }
+                    }
+                    op => panic!("an instruction the tests do not make: {op:?}"),
+                };
+                vals[i as usize] = Some(r);
+            }
+            b = match blk.term.expect("a terminator") {
+                Term::Ret => return stored,
+                Term::Br(t) => t,
+                Term::CondBr(c, t, _) if eval(&vals, c) != 0 => t,
+                Term::CondBr(_, _, f) => f,
+            };
+        }
+    }
+
+    /// Makes a program with `build` twice and cleans one up: both store the
+    /// same for every input. The clean one, with what `build` returned.
+    fn same<T>(build: impl Fn(&mut Kit) -> T) -> (Module, T) {
+        let mut plain = kit();
+        build(&mut plain);
+        let mut k = kit();
+        let made = build(&mut k);
+        k.m.optimise(ALL);
+        for inputs in 0..256 {
+            assert_eq!(
+                run(&plain.m, inputs),
+                run(&k.m, inputs),
+                "inputs {inputs:08b}"
+            );
+        }
+        k.m.write();
+        (k.m, made)
+    }
+
+    /// The values stored in block `b` (as the program's operands, before
+    /// they were widened; a constant as its value).
+    fn stored(m: &Module, b: usize) -> Vec<Stored> {
+        let wide = |v: V| {
+            let v = match v {
+                V::Inst(i) => match m.insts[i as usize].op {
+                    Op::Cast(Cast::ZExt, x) => x,
+                    _ => v,
+                },
+                _ => v,
+            };
+            match m.int_k(v) {
+                Some((_, k)) => Stored::K(k),
+                None => Stored::V(v),
+            }
+        };
+        m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name.contains("Store") => {
+                    Some(wide(args[1]))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Stored {
+        K(u64),
+        V(V),
+    }
+
+    /// The chain of selects and ands that console exec masks leave, below
+    /// branches that say which of their terms hold.
+    #[test]
+    fn exec_chains_below_branches_on_their_terms() {
+        let (m, (inner, flag)) = same(|k| {
+            let entry = k.m.new_block();
+            let (body, early, inner) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            let t = k.m.bool(true);
+            let (a, b) = (k.bit(entry, 0), k.bit(entry, 1));
+            let not_b = k.not(entry, b);
+            // !a | !b: on its false side both hold.
+            let leave = k.m.select(entry, a, not_b, t);
+            k.m.terminate(entry, Term::CondBr(leave, early, body));
+            k.m.terminate(early, Term::Ret);
+            let (p, q) = (k.bit(body, 2), k.bit(body, 3));
+            let not_q = k.not(body, q);
+            // !p & !q: on its false side p or q holds.
+            let f = k.m.bool(false);
+            let neither = k.m.select(body, p, f, not_q);
+            k.m.terminate(body, Term::CondBr(neither, early, inner));
+            let flag = k.bit(inner, 4);
+            let q_flag = k.m.bin(inner, Bin::And, q, flag);
+            let either = k.m.select(inner, p, flag, q_flag);
+            let exec = k.m.bin(inner, Bin::And, b, either);
+            let exec = k.m.bin(inner, Bin::And, a, exec);
+            k.store(inner, exec);
+            k.m.terminate(inner, Term::Ret);
+            (inner, flag)
+        });
+        assert_eq!(stored(&m, inner), vec![Stored::V(flag)]);
+    }
+
+    #[test]
+    fn an_or_that_held_and_selects_of_its_terms() {
+        let (m, (yes, no, end, t)) = same(|k| {
+            let entry = k.m.new_block();
+            let (yes, no, end) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            let (a, b, t, u) = (
+                k.bit(entry, 0),
+                k.bit(entry, 1),
+                k.bit(entry, 2),
+                k.bit(entry, 3),
+            );
+            let (c, d) = (k.bit(entry, 4), k.bit(entry, 5));
+            // (a | b) & (c ? true : d)
+            let ab = k.m.bin(entry, Bin::Or, a, b);
+            let one = k.m.bool(true);
+            let cd = k.m.select(entry, c, one, d);
+            let held = k.m.bin(entry, Bin::And, ab, cd);
+            k.m.terminate(entry, Term::CondBr(held, yes, no));
+            for blk in [yes, no] {
+                // d | c, a ? t : (t & b), b ? t : (a ? t : u)
+                let dc = k.m.bin(blk, Bin::Or, d, c);
+                k.store(blk, dc);
+                let tb = k.m.bin(blk, Bin::And, b, t);
+                let s = k.m.select(blk, a, t, tb);
+                k.store(blk, s);
+                let au = k.m.select(blk, a, t, u);
+                let s = k.m.select(blk, b, t, au);
+                k.store(blk, s);
+                k.m.terminate(blk, Term::Br(end));
+            }
+            // Not below the branch: either side reaches it.
+            let dc = k.m.bin(end, Bin::Or, d, c);
+            k.store(end, dc);
+            k.m.terminate(end, Term::Ret);
+            (yes, no, end, t)
+        });
+        assert_eq!(
+            stored(&m, yes),
+            vec![Stored::K(1), Stored::V(t), Stored::V(t)]
+        );
+        // Where neither holds, the stores are not those.
+        assert!(
+            stored(&m, no)
+                .iter()
+                .all(|v| *v != Stored::K(1) && *v != Stored::V(t))
+        );
+        assert_ne!(stored(&m, end), vec![Stored::K(1)]);
+    }
+
+    /// A select of bits with a constant side is an and or an or of its
+    /// condition (or its opposite) and its other side.
+    #[test]
+    fn selects_of_bits_with_a_constant_side() {
+        let (m, below) = same(|k| {
+            let mut below = Vec::new();
+            let (t, f) = (k.m.bool(true), k.m.bool(false));
+            let mut at = k.m.new_block();
+            for (n, (side, whole)) in [(t, true), (t, false), (f, true), (f, false)]
+                .into_iter()
+                .enumerate()
+            {
+                let (c, x) = (k.bit(at, 2 * n as u32), k.bit(at, 2 * n as u32 + 1));
+                // c ? x : side, or c ? side : x
+                let s = if side == t {
+                    k.m.select(at, c, x, side)
+                } else {
+                    k.m.select(at, c, side, x)
+                };
+                let (next, other) = (k.m.new_block(), k.m.new_block());
+                let (on, off) = if whole { (next, other) } else { (other, next) };
+                k.m.terminate(at, Term::CondBr(s, on, off));
+                k.m.terminate(other, Term::Ret);
+                // Below the side where the select is `whole`.
+                k.store(next, c);
+                k.store(next, x);
+                below.push(next);
+                at = next;
+            }
+            k.m.terminate(at, Term::Ret);
+            below
+        });
+        let unknown = |b: usize| stored(&m, b).iter().all(|v| matches!(v, Stored::V(_)));
+        // c ? x : true held: nothing known of either alone.
+        assert!(unknown(below[0]));
+        // c ? x : true did not hold: c, and not x.
+        assert_eq!(stored(&m, below[1]), vec![Stored::K(1), Stored::K(0)]);
+        // c ? false : x held: not c, and x.
+        assert_eq!(stored(&m, below[2]), vec![Stored::K(0), Stored::K(1)]);
+        // c ? false : x did not hold: nothing known of either alone.
+        assert!(unknown(below[3]));
     }
 }
