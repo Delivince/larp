@@ -265,6 +265,7 @@ dependencies = [
  "cc",
  "larp-core",
  "larp-formats",
+ "larp-game",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",

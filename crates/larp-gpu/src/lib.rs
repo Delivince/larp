@@ -110,6 +110,7 @@ mod rt;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
+pub mod shader_warm;
 pub mod sharpen;
 mod memory;
 mod shadow;

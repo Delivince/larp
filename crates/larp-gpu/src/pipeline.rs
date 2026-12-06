@@ -949,6 +949,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
+pub(crate) use created::listed_containers;
 pub(crate) mod host;
 mod make;
 mod manifest;

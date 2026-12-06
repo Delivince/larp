@@ -1419,6 +1419,9 @@ fn note_hold_ended() {
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
+    // The archive's shaders the list does not name, translated beside play
+    // from now on (once; `crate::shader_warm`).
+    crate::shader_warm::start();
 }
 
 /// Called when the detour of the title's render-phase build is placed.

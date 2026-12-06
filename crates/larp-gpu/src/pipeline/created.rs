@@ -701,7 +701,6 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
 
 /// The stored containers: empty without a file; an error other than a
 /// missing file is returned.
-#[cfg(test)]
 fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
     read_or_empty(&dir.join(SHADERS_FILE))
 }
@@ -727,6 +726,17 @@ fn hex_u64(v: u64) -> [u8; 16] {
         out[i * 2] = HEX[usize::from(byte >> 4)];
         out[i * 2 + 1] = HEX[usize::from(byte & 0x0f)];
     }
+    out
+}
+
+/// The BLAKE3 of every container the list stores: the shaders of earlier
+/// runs' creations (`crate::shader_warm`).
+pub(crate) fn listed_containers() -> HashSet<blake3::Hash> {
+    let mut out = HashSet::new();
+    let bytes = super::blobs::dir().and_then(|dir| container_bytes_in(dir).ok()).unwrap_or_default();
+    visit_shaders(&bytes, |full, _| {
+        out.insert(full);
+    });
     out
 }
 
