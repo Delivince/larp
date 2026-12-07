@@ -4432,6 +4432,43 @@ struct ScatterEntry {
     _pad: u32,
 }
 
+/// Maximum number of `ScatterEntry` elements addressable by the HLSL compute
+/// shader's 32-bit byte offset (`idx * 16` without wrapping `u32::MAX`).
+const MAX_SCATTER_ENTRIES: usize = (u32::MAX as usize) / std::mem::size_of::<ScatterEntry>();
+
+/// Validates `[start_idx, end_idx)` against the shader's 32-bit byte-offset
+/// limit and returns `(start, count)` as `u32`, or `None` to fall back to
+/// `copy_send_refs`.
+fn checked_scatter_range(start_idx: usize, end_idx: usize) -> Option<(u32, u32)> {
+    if end_idx < start_idx || end_idx > MAX_SCATTER_ENTRIES {
+        return None;
+    }
+    let start = u32::try_from(start_idx).ok()?;
+    let count = u32::try_from(end_idx - start_idx).ok()?;
+    start.checked_add(count)?;
+    Some((start, count))
+}
+
+#[cfg(test)]
+mod scatter_range_tests {
+    use super::{MAX_SCATTER_ENTRIES, checked_scatter_range};
+
+    #[test]
+    fn scatter_range_accepts_in_bounds_and_rejects_32bit_byte_overflow() {
+        assert_eq!(checked_scatter_range(0, 0), Some((0, 0)));
+        assert_eq!(checked_scatter_range(10, 74), Some((10, 64)));
+        assert_eq!(
+            checked_scatter_range(MAX_SCATTER_ENTRIES - 1, MAX_SCATTER_ENTRIES),
+            Some(((MAX_SCATTER_ENTRIES - 1) as u32, 1))
+        );
+        // Past 32-bit `idx * 16` addressable limit -> must fall back to CopyBufferRegion.
+        assert_eq!(checked_scatter_range(0, MAX_SCATTER_ENTRIES + 1), None);
+        assert_eq!(checked_scatter_range(MAX_SCATTER_ENTRIES, MAX_SCATTER_ENTRIES + 1), None);
+        // Inverted range -> rejected.
+        assert_eq!(checked_scatter_range(5, 4), None);
+    }
+}
+
 struct ScatterBuf {
     until: u64,
     _buffer: ID3D12Resource,
@@ -8396,7 +8433,7 @@ impl Host {
                 total_bytes += c.len;
             }
             for (g_idx, (_, src_gpu_va, idxs)) in groups.into_iter().enumerate() {
-                let start = all_entries.len() as u32;
+                let start_idx = all_entries.len();
                 for i in idxs {
                     let c = &copies[i];
                     let mut off = 0u64;
@@ -8411,7 +8448,9 @@ impl Host {
                         off += chunk;
                     }
                 }
-                let count = all_entries.len() as u32 - start;
+                let Some((start, count)) = checked_scatter_range(start_idx, all_entries.len()) else {
+                    return false;
+                };
                 if count > 0 {
                     batches.push((run_idx > 0 && g_idx == 0, src_gpu_va, start, count));
                 }
