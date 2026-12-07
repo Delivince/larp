@@ -11,7 +11,7 @@
 //!   `gameinput::mouse` applies it; [`seat`] tells it where the player sits.
 //! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
 //!   bound by the Classic PC controls profile, unbound by default): in the
-//!   pilot's seat of a plane or helicopter the keys send GTA VI's aircraft
+//!   pilot's seat of a plane or helicopter the keys send the game's aircraft
 //!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
 //!   [`seat`]'s `AircraftPilot` turns them on.
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
@@ -273,7 +273,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
+        crate::hook_return_lost("the vehicle camera auto-center hook (vehicle)");
     };
     // SAFETY: the after stub's return-address slot on the stack.
     unsafe { *slot = ret };
