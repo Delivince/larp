@@ -241,8 +241,9 @@ mod sampler {
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
 
-    /// What the panel is made from, kept while it shows.
-    #[derive(Clone)]
+    /// What the panel is made from, kept while it shows. (Not `Clone`: the
+    /// panel's making off the present gets [`Sampler::copy_from`] into a
+    /// copy whose buffers are kept, [`COPIES`].)
     pub(super) struct Sampler {
         /// The [`session`] it was started in: shown again, it starts anew.
         session: u32,
@@ -262,10 +263,92 @@ mod sampler {
         columns: u16,
     }
 
+    impl Sampler {
+        /// A sampler of `session` with no frames yet, its graph's and
+        /// presents' buffers made to their full length.
+        fn new(session: u32, now: Instant) -> Self {
+            Self {
+                session,
+                last: now,
+                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
+                minute: VecDeque::new(),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                columns: COLUMNS,
+            }
+        }
+
+        /// `self` made the same as `from`, in its own buffers: they grow only
+        /// when `from`'s hold more than they ever did, so a copy into one used
+        /// before allocates nothing.
+        pub(super) fn copy_from(&mut self, from: &Sampler) {
+            // (Taken apart so that a field added is a field copied.)
+            let Sampler { session, last, times, minute, minute_ms, refreshed, presents, columns } = from;
+            self.session = *session;
+            self.last = *last;
+            self.times.clear();
+            self.times.extend(times.iter().copied());
+            self.minute.clear();
+            self.minute.extend(minute.iter().copied());
+            self.minute_ms = *minute_ms;
+            self.refreshed = *refreshed;
+            self.presents.clear();
+            self.presents.extend(presents.iter().copied());
+            self.columns = *columns;
+        }
+    }
+
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The copies of the figures the panel is made from off the present:
+    /// the one waiting for the overlay's thread, and a spare it gave back.
+    /// A refresh copies the sampler into the waiting copy, or else into the
+    /// spare, so the copy's buffers are made once and kept: the present does
+    /// not allocate for it. A new copy is made only when neither is there
+    /// (the first refresh, or the thread still making the panel from the
+    /// last one): at most two are ever kept. Taken alone and briefly by
+    /// both sides (the present holds the sampler's lock around it; the
+    /// thread never holds it while it takes the sampler's).
+    pub(super) struct Copies {
+        pub(super) waiting: Option<Sampler>,
+        pub(super) spare: Option<Sampler>,
+    }
+
+    pub(super) static COPIES: Mutex<Copies> = Mutex::new(Copies { waiting: None, spare: None });
+
+    pub(super) fn copies() -> MutexGuard<'static, Copies> {
+        COPIES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts a copy of `s` where the overlay's thread takes it
+    /// ([`make_waiting`]), in a copy kept from before if there is one.
+    pub(super) fn stage(s: &Sampler) {
+        let mut c = copies();
+        let mut copy = match c.waiting.take().or_else(|| c.spare.take()) {
+            Some(copy) => copy,
+            None => Sampler::new(s.session, s.last),
+        };
+        copy.copy_from(s);
+        c.waiting = Some(copy);
+    }
+
+    /// Makes the panel of the waiting copy of the figures and shows it
+    /// ([`publish`]), then keeps the copy as the spare. Nothing waiting: a
+    /// job before this one took it (a later refresh's copy, the newer).
+    /// It captures nothing, so its job's box allocates nothing either.
+    pub(super) fn make_waiting() {
+        let Some(figures) = copies().waiting.take() else { return };
+        let panel = figures.panel().fit(figures.columns);
+        publish(figures.session, panel, || ());
+        let mut c = copies();
+        if c.spare.is_none() {
+            c.spare = Some(figures);
+        }
     }
 
     /// One of the title's frames reached the host's present (on either
@@ -288,16 +371,7 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.session != session(t)) {
-            *held = Some(Sampler {
-                session: session(t),
-                last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                columns: COLUMNS,
-            });
+            *held = Some(Sampler::new(session(t), now));
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
@@ -322,16 +396,13 @@ mod sampler {
             s.presents.pop_front();
         }
         if crate::perf_flags::overlay_off_present() {
-            // Made on the overlay's thread from a copy of the figures; shown
-            // unless the panel was put away or shown anew meanwhile. With no
-            // such thread running, made here, as before it.
-            let figures = s.clone();
+            // Made on the overlay's thread from a copy of the figures (in
+            // buffers kept from the refreshes before: no allocation here);
+            // shown unless the panel was put away or shown anew meanwhile.
+            // With no such thread running, made here, as before it.
+            stage(s);
             drop(held);
-            let queued = super::super::off_present(super::super::LANE_PANEL, move || {
-                let panel = figures.panel().fit(figures.columns);
-                publish(figures.session, panel, || ());
-            });
-            if let Err(job) = queued {
+            if let Err(job) = super::super::off_present(super::super::LANE_PANEL, make_waiting) {
                 job();
             }
             return;
@@ -368,16 +439,7 @@ mod sampler {
     /// A sampler of `session` with nothing yet (for the tests).
     #[cfg(test)]
     pub(super) fn made(session: u32) -> Sampler {
-        Sampler {
-            session,
-            last: Instant::now(),
-            times: VecDeque::new(),
-            minute: VecDeque::new(),
-            minute_ms: 0.0,
-            refreshed: None,
-            presents: VecDeque::new(),
-            columns: COLUMNS,
-        }
+        Sampler::new(session, Instant::now())
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -623,6 +685,79 @@ mod sampler {
                 ));
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Instant, Sampler, copies, stage};
+        use std::time::Duration;
+
+        /// A sampler of `frames` frames of `ms` each: its graph full, a
+        /// minute's lows of them, five presents' counts.
+        fn sampled(session: u32, frames: usize, ms: f32) -> Sampler {
+            let start = Instant::now();
+            let mut s = Sampler::new(session, start);
+            for i in 0..frames {
+                s.times.push_back(ms + i as f32 * 0.01);
+                s.minute.push_back(ms + i as f32 * 0.01);
+                s.minute_ms += ms;
+            }
+            while s.times.len() > super::graph(s.columns) {
+                s.times.pop_front();
+            }
+            for i in 0..5u64 {
+                s.presents.push_back((start + Duration::from_millis(250 * i), 60 * i));
+            }
+            s.refreshed = Some(start);
+            s.columns = 34;
+            s
+        }
+
+        fn same(a: &Sampler, b: &Sampler) -> bool {
+            a.session == b.session
+                && a.last == b.last
+                && a.times == b.times
+                && a.minute == b.minute
+                && a.minute_ms == b.minute_ms
+                && a.refreshed == b.refreshed
+                && a.presents == b.presents
+                && a.columns == b.columns
+        }
+
+        /// Where a copy's buffers are and how much they hold.
+        fn buffers(s: &Sampler) -> [(usize, usize); 3] {
+            [
+                (s.times.as_slices().0.as_ptr() as usize, s.times.capacity()),
+                (s.minute.as_slices().0.as_ptr() as usize, s.minute.capacity()),
+                (s.presents.as_slices().0.as_ptr() as usize, s.presents.capacity()),
+            ]
+        }
+
+        #[test]
+        fn a_refresh_copies_the_figures_into_the_buffers_kept_from_the_last() {
+            *copies() = super::Copies { waiting: None, spare: None };
+            // A minute at 30 fps, then at 25: the second copy is no longer.
+            let (first, second) = (sampled(1, 1800, 33.3), sampled(1, 1500, 40.0));
+            stage(&first);
+            let copy = copies().waiting.take().expect("staged");
+            assert!(same(&copy, &first), "the copy differs from the sampler");
+            let kept = buffers(&copy);
+            // (The overlay's thread gives it back once the panel is made.)
+            copies().spare = Some(copy);
+            stage(&second);
+            let copy = copies().waiting.take().expect("staged");
+            assert!(copies().spare.is_none(), "the spare was not the one used");
+            assert!(same(&copy, &second), "the copy differs from the sampler");
+            assert_eq!(buffers(&copy), kept, "a refresh made new buffers for the copy");
+            // A refresh before the thread took the copy waiting copies into that one.
+            copies().waiting = Some(copy);
+            stage(&first);
+            let c = copies();
+            assert!(c.spare.is_none());
+            let copy = c.waiting.as_ref().expect("staged");
+            assert!(same(copy, &first));
+            assert_eq!(buffers(copy), kept, "a refresh made new buffers for the copy");
         }
     }
 }
