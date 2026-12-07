@@ -346,12 +346,17 @@ mod sampler {
     /// the sampler's lock, which F9 and the menu hold while they change the
     /// size and hide the panel: a panel is not shown after it was put away.
     /// (The lock order is the sampler's, then the overlay's own, as theirs.)
+    /// The session is checked against the one the size names now as well as
+    /// the sampler's: the sampler is made anew only at the next frame, so
+    /// after off and medium again (F9, or the menu off the present) it is
+    /// still of the session before until then.
     /// `between` runs after the check and before the show: nothing, but for
     /// the tests, which put the other side there.
     pub(super) fn publish(session: u32, panel: Panel, between: impl FnOnce()) {
         let mut held = lock();
+        let t = TOGGLES.load(Ordering::Acquire);
         match held.as_mut() {
-            Some(s) if Size::of(TOGGLES.load(Ordering::Acquire)) == Size::Medium && s.session == session => {
+            Some(s) if Size::of(t) == Size::Medium && super::session(t) == session && s.session == session => {
                 s.columns = s.columns.max(panel.columns);
             }
             _ => return,
@@ -694,6 +699,34 @@ mod tests {
         assert!(!corner_shown(), "a panel of the session before was shown");
         // (And its own session's panel is shown.)
         publish(next, panel(), || ());
+        assert!(corner_shown());
+        crate::overlay::hide_corner();
+    }
+
+    #[test]
+    fn a_panel_of_a_session_gone_is_not_shown_before_the_sampler_is_made_anew() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Through F9: off, small and medium again, with no frame between, so the
+        // sampler is still of the session before.
+        let session = medium_and_empty();
+        for _ in 0..3 {
+            toggle();
+        }
+        assert_eq!(super::size(), super::Size::Medium);
+        assert_ne!(super::session(TOGGLES.load(Ordering::Acquire)), session);
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown before the sampler was made anew");
+        // Through the menu: off, then medium at once.
+        let session = medium_and_empty();
+        toggle();
+        super::set_size(super::Size::Medium);
+        assert_eq!(super::size(), super::Size::Medium);
+        assert_ne!(super::session(TOGGLES.load(Ordering::Acquire)), session);
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown after the menu's off and medium");
+        // The panel's own session is still shown.
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
         assert!(corner_shown());
         crate::overlay::hide_corner();
     }
