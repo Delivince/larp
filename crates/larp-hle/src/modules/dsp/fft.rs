@@ -296,6 +296,21 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_fma =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2_fma = false;
+    fft1024_with_simd::<INVERSE, SKIP_STAGE0>(buf, plan, use_avx2_fma);
+}
+
+pub(super) fn fft1024_with_simd<const INVERSE: bool, const SKIP_STAGE0: bool>(
+    buf: &mut Spectrum,
+    plan: &FftPlan,
+    use_avx2_fma: bool,
+) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2_fma;
     if !SKIP_STAGE0 {
         for (rc, ic) in buf.re.chunks_exact_mut(2).zip(buf.im.chunks_exact_mut(2)) {
             let (ur, tr) = (rc[0], rc[1]);
@@ -330,9 +345,6 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     } else {
         &plan.fwd_twiddles
     };
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2_fma =
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
     for stage in 2..CFFT_LOG2 {
         let half = 1usize << stage;
         let step = half << 1;
@@ -347,7 +359,7 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
             {
                 let (ur, vr) = rc.split_at_mut(half);
                 let (ui, vi) = ic.split_at_mut(half);
-                // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+                // SAFETY: caller verified AVX2 + FMA support before setting `use_avx2_fma`.
                 unsafe { butterfly_block_avx2_fma(ur, ui, vr, vi, wr, wi) };
             }
             continue;

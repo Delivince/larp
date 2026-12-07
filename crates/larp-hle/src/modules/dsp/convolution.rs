@@ -5,7 +5,7 @@
 use super::fft::accumulate_complex_mul_avx2_fma;
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, accumulate_complex_mul_scalar,
-    bit_reverse_swap, c2r_pack, fft_plan, fft1024, pack_zero_padded_input, r2c_unpack,
+    bit_reverse_swap, c2r_pack, fft_plan, fft1024_with_simd, pack_zero_padded_input, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 
@@ -83,12 +83,29 @@ impl ConvolutionState {
     }
 
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2_fma = false;
+        self.process_with_simd(input, output, gains, use_avx2_fma);
+    }
+
+    fn process_with_simd(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        gains: [f32; 2],
+        use_avx2_fma: bool,
+    ) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = use_avx2_fma;
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
 
         let plan = fft_plan();
         pack_zero_padded_input(input, &mut self.fft_buf, plan);
-        fft1024::<false, true>(&mut self.fft_buf, plan);
+        fft1024_with_simd::<false, true>(&mut self.fft_buf, plan, use_avx2_fma);
         r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
 
         let n = self.num_partitions;
@@ -101,15 +118,12 @@ impl ConvolutionState {
                 self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2_fma =
-            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
         for k in 1..n {
             let x_part = &self.ring[ring_slot(head, n, k)];
             let ir_part = &self.ir_partitions[k];
             #[cfg(target_arch = "x86_64")]
             if use_avx2_fma {
-                // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+                // SAFETY: caller verified AVX2 + FMA support before setting `use_avx2_fma`.
                 unsafe {
                     accumulate_complex_mul_avx2_fma(
                         &mut self.fft_buf.re[..HALF_BINS],
@@ -135,7 +149,7 @@ impl ConvolutionState {
 
         c2r_pack(&mut self.fft_buf, plan);
         bit_reverse_swap(&mut self.fft_buf, plan);
-        fft1024::<true, false>(&mut self.fft_buf, plan);
+        fft1024_with_simd::<true, false>(&mut self.fft_buf, plan, use_avx2_fma);
 
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
@@ -845,6 +859,107 @@ mod tests {
                         "mac im mismatch len={len} i={i}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_block_convolution_avx2_fma_matches_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            let mut seed = 0x5a5a_1234_9876_fedcu64;
+            let mut next_f32 = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((seed >> 33) as i32) as f32) / (i32::MAX as f32) * 0.25
+            };
+
+            for num_partitions in [1usize, 4, 16] {
+                let ir: Vec<f32> = (0..num_partitions * FFT_SIZE).map(|_| next_f32()).collect();
+                let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+                let mut conv_s = ConvolutionState::from_desc(&desc).unwrap();
+                let mut conv_v = ConvolutionState::from_desc(&desc).unwrap();
+                let mut out_s = [0.0f32; BLOCK_SIZE];
+                let mut out_v = [0.0f32; BLOCK_SIZE];
+                let mut max_err = 0.0f32;
+
+                // 16 active blocks + 16 silence tail blocks to exercise long tails.
+                for blk in 0..32usize {
+                    let input: Vec<f32> = if blk < 16 {
+                        (0..BLOCK_SIZE).map(|_| next_f32()).collect()
+                    } else {
+                        vec![0.0f32; BLOCK_SIZE]
+                    };
+                    let gains = [0.5 + (blk as f32) * 0.01, 0.52 + (blk as f32) * 0.01];
+                    conv_s.process_with_simd(&input, &mut out_s, gains, false);
+                    conv_v.process_with_simd(&input, &mut out_v, gains, true);
+                    for i in 0..BLOCK_SIZE {
+                        let err = (out_s[i] - out_v[i]).abs();
+                        max_err = max_err.max(err);
+                        assert!(
+                            err < 1e-4,
+                            "partitions={num_partitions} blk={blk} i={i}: scalar={} avx2={} err={err}",
+                            out_s[i],
+                            out_v[i]
+                        );
+                    }
+                }
+                assert!(max_err < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark: cargo test -p larp-hle --release -- --ignored benchmark_convolution_avx2_vs_scalar --nocapture"]
+    fn benchmark_convolution_avx2_vs_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            let mut seed = 0xfeed_face_cafebabeu64;
+            let mut next_f32 = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((seed >> 33) as i32) as f32) / (i32::MAX as f32) * 0.25
+            };
+            let input: Vec<f32> = (0..BLOCK_SIZE).map(|_| next_f32()).collect();
+            let gains = [0.5f32, 0.75];
+            const ROUNDS: usize = 5;
+
+            for num_partitions in [1usize, 4, 8, 16] {
+                let iters = 16_000 / num_partitions;
+                let ir: Vec<f32> = (0..num_partitions * FFT_SIZE).map(|_| next_f32()).collect();
+                let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+                let mut conv_s = ConvolutionState::from_desc(&desc).unwrap();
+                let mut conv_v = ConvolutionState::from_desc(&desc).unwrap();
+                let mut output = [0.0f32; BLOCK_SIZE];
+                let mut s_rounds = [0.0; ROUNDS];
+                let mut v_rounds = [0.0; ROUNDS];
+
+                for r in 0..ROUNDS {
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        conv_s.process_with_simd(std::hint::black_box(&input), &mut output, gains, false);
+                        std::hint::black_box(output[0]);
+                    }
+                    s_rounds[r] = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                    let t1 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        conv_v.process_with_simd(std::hint::black_box(&input), &mut output, gains, true);
+                        std::hint::black_box(output[0]);
+                    }
+                    v_rounds[r] = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                }
+                s_rounds.sort_by(|a, b| a.total_cmp(b));
+                v_rounds.sort_by(|a, b| a.total_cmp(b));
+                let (sm, vm) = (s_rounds[ROUNDS / 2], v_rounds[ROUNDS / 2]);
+                eprintln!(
+                    "XDsp partitions={num_partitions:2} (median {ROUNDS}x{iters}): scalar={sm:6.2} us/blk, avx2+fma={vm:6.2} us/blk ({:.2}x)",
+                    sm / vm
+                );
             }
         }
     }
