@@ -7,15 +7,21 @@
 //! - Natural PC action-game keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//! - In gamepad-only mode, hide the OS cursor only over the client area while
+//!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
 //!   Raw Input look does not stall at the window edges (#1063)
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
-//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
+//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
+//!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
+//!   zooms and the buttons press what they press in play
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::time::Instant;
 
 use super::{
@@ -61,7 +67,10 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
+static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static CAPTURE_STATE_LOCK: Mutex<()> = Mutex::new(());
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -131,10 +140,17 @@ impl AutoCenterMode {
 }
 
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
-/// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (off by default; `crate::vehicle`).
+/// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Capture handoff across the F10 settings menu open/close lifecycle (matching
+/// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
+/// thread opened the menu, 2 = menu observed open (re-capture once it closes).
+const MENU_CAP_IDLE: u8 = 0;
+const MENU_CAP_F10_PENDING: u8 = 1;
+const MENU_CAP_OPEN: u8 = 2;
+static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -194,22 +210,22 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "sprint",
         aliases: &["a"],
-        label: "Sprint / Handbrake (A)",
-        about: "Xbox A: sprint on foot, handbrake in vehicles, confirm in menus.",
+        label: "Jump / Confirm (A)",
+        about: "Default game layout: jump on foot, confirm in menus, handbrake in vehicles.",
         default_text: "Shift",
     },
     ControlMeta {
         key: "jump",
         aliases: &["x"],
-        label: "Jump / Melee (X)",
-        about: "Xbox X: jump/climb/melee on foot, switch weapon in vehicles.",
+        label: "Melee (X)",
+        about: "Default game layout: melee on foot and contextual actions.",
         default_text: "Space",
     },
     ControlMeta {
         key: "reload",
         aliases: &["b"],
-        label: "Reload / Cancel (B)",
-        about: "Xbox B: reload weapon, melee/cancel, back in menus.",
+        label: "Crouch / Back (B)",
+        about: "Default game layout: crouch on foot and go back in menus.",
         default_text: "R",
     },
     ControlMeta {
@@ -236,22 +252,22 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "cover",
         aliases: &["rb"],
-        label: "Cover / Car fire (RB)",
-        about: "Right bumper: take cover on foot, fire weapon from vehicle.",
+        label: "Cover / Next inventory (RB)",
+        about: "Take cover on foot, switch inventory panels while holding the wheel key, fire from vehicles.",
         default_text: "Q",
     },
     ControlMeta {
         key: "crouch",
         aliases: &["ls"],
-        label: "Crouch / Horn (LS)",
-        about: "Left stick click: crouch/stealth on foot, horn in vehicles.",
+        label: "Sprint / Horn (LS)",
+        about: "Default game layout: sprint on foot, horn in vehicles.",
         default_text: "Ctrl",
     },
     ControlMeta {
         key: "look_behind",
         aliases: &["rs"],
         label: "Look behind (RS)",
-        about: "Right stick click: look behind you (MMB also triggers RS).",
+        about: "Right stick click: look behind you. An unassigned middle click also sends this input.",
         default_text: "C",
     },
     ControlMeta {
@@ -363,14 +379,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "left_stick_drag",
         aliases: &[],
         label: "Puzzle drag: left stick (hold)",
-        about: "Hold and move the mouse: the left stick follows the mouse and stays where you leave it (slide / drag / turn puzzles). Released: centered. The camera pauses meanwhile. Unbound by default (Classic PC profile: Mouse4).",
+        about: "For left-stick puzzles, hold the binding and move the mouse. Releasing it centers the stick. Classic PC uses Mouse4.",
         default_text: "none",
     },
     ControlMeta {
         key: "right_stick_drag",
         aliases: &[],
-        label: "Puzzle drag: right stick (hold)",
-        about: "Hold and move the mouse: the right stick follows the mouse and stays where you leave it (dials, lock picks, rotate puzzles). Released: centered. The camera pauses meanwhile. Unbound by default (Classic PC profile: Mouse5).",
+        label: "Puzzle drag: right stick (R icon)",
+        about: "When a puzzle shows the R stick icon, hold R or Mouse5 and move the mouse. Releasing it centers the stick. The binding can be changed here.",
         default_text: "none",
     },
     ControlMeta {
@@ -391,14 +407,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_yaw_left",
         aliases: &[],
         label: "Aircraft: yaw left (X)",
-        about: "Pilot seat only: yaw / rudder left (sends X, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
+        about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_right",
         aliases: &[],
         label: "Aircraft: yaw right (B)",
-        about: "Pilot seat only: yaw / rudder right (sends B, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
+        about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
         default_text: "none",
     },
     ControlMeta {
@@ -433,7 +449,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_fire",
         aliases: &[],
         label: "Aircraft: fire (RB)",
-        about: "Pilot seat only: fire the aircraft's weapons (sends RB, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
+        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
         default_text: "none",
     },
     ControlMeta {
@@ -835,7 +851,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["map"], b'M', MENU);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump", "melee"], 0x20, X);
+    push_bind(&["x", "jump"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
@@ -848,6 +864,12 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
     push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
     push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    // `melee`: more keys for X beside jump's, none by default.
+    for vk in key_for(&["melee"], 0) {
+        if vk != 0 {
+            buttons.push((vk, X));
+        }
+    }
     buttons.push((b'1', UP));
     buttons.push((b'2', DOWN));
     buttons.push((b'3', LEFT));
@@ -987,8 +1009,6 @@ fn store() -> &'static Mutex<LiveStore> {
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
             .unwrap_or(AutoCenterMode::On);
-        let mut keyboard_driving =
-            std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -1060,11 +1080,20 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
-        if let Some(v) = custom.get("keyboard_driving") {
-            keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
-        }
-
+        let profile = load_profile(&mut raw_text, &mut custom);
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+        let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
+            on_off(v)
+        } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
+            v.trim() == "1"
+        } else {
+            // Preserve the resolved option if the user later changes profile or rebinds a key.
+            let on = profile == Profile::Classic;
+            let value = if on { "1" } else { "0" };
+            custom.insert("keyboard_driving".to_owned(), value.to_owned());
+            raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
+            on
+        };
         let env_f32 = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -1106,25 +1135,6 @@ fn store() -> &'static Mutex<LiveStore> {
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
-        let profile = infer_profile(&custom);
-        // A profile file from before a preset gained keys: take the new ones
-        // (in memory, and in the text written on the next save).
-        let filled = with_preset_additions(&custom, profile);
-        if filled.len() != custom.len() {
-            for &k in PRESET_ADDITIONS {
-                if !custom.contains_key(k)
-                    && let Some(v) = filled.get(k)
-                {
-                    raw_text = upsert_ini_key(&raw_text, k, &[], v);
-                }
-            }
-            tracing::info!(
-                profile = profile.as_str(),
-                added = filled.len() - custom.len(),
-                "controls profile: new preset bindings taken (puzzle drag, flight keys)"
-            );
-            custom = filled;
-        }
         let bindings = Arc::new(build_bindings(&custom));
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
@@ -1505,7 +1515,7 @@ pub(crate) enum Profile {
 }
 
 impl Profile {
-    pub(crate) const ALL: [Profile; 3] = [Profile::Modern, Profile::Classic, Profile::Custom];
+    pub(crate) const ALL: [Profile; 3] = [Profile::Classic, Profile::Modern, Profile::Custom];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -1517,8 +1527,8 @@ impl Profile {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Profile::Modern => "Modern PC (default)",
-            Profile::Classic => "Classic PC",
+            Profile::Modern => "Modern PC",
+            Profile::Classic => "Classic PC (default)",
             Profile::Custom => "Custom",
         }
     }
@@ -1526,7 +1536,7 @@ impl Profile {
     pub(crate) fn parse(text: &str) -> Option<Profile> {
         match text.trim().to_ascii_lowercase().as_str() {
             "modern" | "default" => Some(Profile::Modern),
-            "classic" => Some(Profile::Classic),
+            "classic" | "gta5" => Some(Profile::Classic),
             "custom" => Some(Profile::Custom),
             _ => None,
         }
@@ -1556,8 +1566,8 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("walk", "G"),
     // Space -> A (jump / climb; handbrake in a vehicle): the ini's `sprint`.
     ("sprint", "SPACE"),
-    // The ini's `jump` is X, which is melee in this game: Mouse3 / B.
-    ("jump", "MOUSE3, B"),
+    // X is melee in the game's Default layout.
+    ("jump", "B"),
     // Shift -> L3 (run). Not `sprint` (that is A).
     ("crouch", "SHIFT"),
     // Ctrl -> B (crouch / rest; headlights in a vehicle, superseded by headlights=H).
@@ -1566,7 +1576,8 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("enter_vehicle", "F, E"),
     ("interact", "none"),
     ("weapon_wheel", "TAB"),
-    ("cover", "Q"),
+    // The middle button can press RB while the other hand holds Tab (LB).
+    ("cover", "Q, MOUSE3"),
     ("look_behind", "C"),
     ("focus", "CAPSLOCK"),
     ("confirm", "ENTER"),
@@ -1588,12 +1599,12 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("radio_wheel", "Q"),
     ("headlights", "H"),
     // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
-    // on the mouse's side buttons, and GTA V PC's flight keys (pilot seat only).
+    // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
-    ("right_stick_drag", "MOUSE5"),
-    // GTA VI's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
+    ("right_stick_drag", "R, MOUSE5"),
+    // The game's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
     // Q / E yaw, Space fire; LMB / RMB stay the throttle triggers), plus the
-    // numpad as GTA V PC has it (NumLock on). No key is bound twice.
+    // numpad as classic PC games have it (NumLock on). No key is bound twice.
     ("flight_throttle_up", "NUMADD"),
     ("flight_throttle_down", "NUMSUBTRACT"),
     ("flight_yaw_left", "Q, NUM7"),
@@ -1671,33 +1682,69 @@ fn remove_ini_keys(text: &str, names: &[&str]) -> String {
     joined
 }
 
-/// The profile a file's entries stand for. `profile = ...` is believed only
-/// while the bindings still match it; a file without the key (every file
-/// from before profiles) is the Modern PC default when it binds nothing,
-/// Classic PC when it holds exactly that layout, and Custom otherwise.
+fn preset_entries(p: Profile) -> HashMap<String, String> {
+    p.preset().iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+}
+
+fn matches_preset(entries: &HashMap<String, String>, p: Profile) -> bool {
+    build_bindings(&preset_entries(p)) == build_bindings(&with_preset_additions(entries, p))
+}
+
+/// Recognize the old preset bindings so an update can add the new shortcuts.
+fn matches_previous_classic(entries: &HashMap<String, String>) -> bool {
+    let mut previous = preset_entries(Profile::Classic);
+    previous.insert("right_stick_drag".into(), "MOUSE5".into());
+    let mut old_entries = with_preset_additions(entries, Profile::Classic);
+    if !entries.contains_key("right_stick_drag") {
+        old_entries.insert("right_stick_drag".into(), "MOUSE5".into());
+    }
+    let actual = build_bindings(&old_entries);
+    if actual == build_bindings(&previous) {
+        return true;
+    }
+    previous.insert("cover".into(), "Q".into());
+    previous.insert("jump".into(), "MOUSE3, B".into());
+    if actual == build_bindings(&previous) {
+        return true;
+    }
+    // Some older files set the same keys in the separate melee entry.
+    previous.insert("jump".into(), "none".into());
+    previous.insert("melee".into(), "MOUSE3, B".into());
+    actual == build_bindings(&previous)
+}
+
+/// Read presets by name or exact layout. Keep edited and explicitly custom
+/// files as they are. A file with only non-binding options uses Classic PC.
 fn infer_profile(entries: &HashMap<String, String>) -> Profile {
-    let matches = |p: Profile| {
-        let preset: HashMap<String, String> = p
-            .preset()
-            .iter()
-            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-        build_bindings(&preset) == build_bindings(&with_preset_additions(entries, p))
+    let no_bindings = || !binding_key_names().iter().any(|key| entries.contains_key(*key));
+    let classic = || {
+        no_bindings()
+            || matches_preset(entries, Profile::Classic)
+            || matches_previous_classic(entries)
     };
     match entries.get("profile").and_then(|v| Profile::parse(v)) {
-        Some(Profile::Custom) => Profile::Custom,
-        Some(p) => {
-            if matches(p) {
-                p
-            } else {
-                Profile::Custom
-            }
-        }
-        None => [Profile::Modern, Profile::Classic]
-            .into_iter()
-            .find(|&p| matches(p))
-            .unwrap_or(Profile::Custom),
+        Some(Profile::Classic) | None if classic() => Profile::Classic,
+        Some(Profile::Modern) | None if matches_preset(entries, Profile::Modern) => Profile::Modern,
+        _ => Profile::Custom,
     }
+}
+
+fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) -> Profile {
+    let profile = infer_profile(entries);
+    if profile == Profile::Classic {
+        if matches_preset(entries, profile) {
+            // Older Classic files may omit the puzzle and flight keys.
+            for &(key, value) in profile.preset() {
+                if PRESET_ADDITIONS.contains(&key) && !entries.contains_key(key) {
+                    entries.insert(key.to_owned(), value.to_owned());
+                    *raw_text = upsert_ini_key(raw_text, key, &[], value);
+                }
+            }
+        } else {
+            apply_profile_to(raw_text, entries, profile);
+        }
+    }
+    profile
 }
 
 fn set_profile_entry(s: &mut LiveStore, p: Profile) {
@@ -1771,23 +1818,8 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
         s.enabled = controls_mode() != ControlsMode::Pad;
-        set_profile_entry(s, Profile::Modern);
-    })
-}
-
-pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        let mut text = default_controls_ini_text(s.keyboard_driving);
-        text = upsert_ini_key(&text, "crouch", &["ls"], "Shift");
-        text = upsert_ini_key(&text, "sprint", &["a"], "Ctrl");
-        s.raw_text = text;
-        s.entries = parse_ini_text(&s.raw_text);
-        s.sens = 1.0;
-        s.invert_y = false;
-        s.wheel_invert = false;
-        s.vehicle_auto_center = AutoCenterMode::On;
-        s.enabled = controls_mode() != ControlsMode::Pad;
-        set_profile_entry(s, Profile::Custom);
+        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
+        s.profile = Profile::Classic;
     })
 }
 
@@ -1954,7 +1986,7 @@ pub fn vehicle_auto_center() -> bool {
 }
 
 /// Whether keyboard driving is asked for (`keyboard_driving`,
-/// `LARP_KEYBOARD_DRIVING`; off by default). `crate::vehicle::keyboard_driving`
+/// `LARP_KEYBOARD_DRIVING`; on by default in Classic PC). `crate::vehicle::keyboard_driving`
 /// says whether it is on.
 pub fn keyboard_driving_wanted() -> bool {
     let _ = load_config();
@@ -1973,24 +2005,333 @@ pub fn look_invert_y() -> bool {
     INVERT_Y.load(Ordering::Relaxed)
 }
 
+#[cfg(any(windows, test))]
+fn needs_raw_input_registration(current_target: usize, hwnd: usize, force_retarget: bool) -> bool {
+    if hwnd == 0 || current_target == hwnd {
+        return false;
+    }
+    force_retarget || current_target == 0
+}
+
+#[cfg(any(windows, test))]
+fn active_capture_matches(captured: bool, capture_hwnd: usize, hwnd: usize) -> bool {
+    captured && hwnd != 0 && capture_hwnd == hwnd
+}
+
+#[cfg(any(windows, test))]
+fn owns_window_focus(capture_hwnd: usize, raw_input_hwnd: usize, hwnd: usize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    if capture_hwnd != 0 {
+        return capture_hwnd == hwnd;
+    }
+    raw_input_hwnd == 0 || raw_input_hwnd == hwnd
+}
+
 #[cfg(windows)]
-pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
+thread_local! {
+    static THREAD_HIDDEN_BY_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+fn thread_hidden_by_hwnd() -> usize {
+    THREAD_HIDDEN_BY_HWND.with(std::cell::Cell::get)
+}
+
+#[cfg(all(windows, test))]
+fn set_thread_hidden_by_hwnd_for_test(hwnd: usize) {
+    THREAD_HIDDEN_BY_HWND.with(|cell| cell.set(hwnd));
+}
+
+#[cfg(windows)]
+fn is_captured() -> bool {
+    CAPTURED.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn capture_hwnd() -> usize {
+    CAPTURE_HWND.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn raw_input_hwnd() -> usize {
+    *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+fn owns_capture(hwnd: usize) -> bool {
+    active_capture_matches(is_captured(), capture_hwnd(), hwnd)
+}
+
+#[cfg(windows)]
+fn hide_cursor_on_this_thread(hwnd: usize) {
+    if hwnd == 0 {
         return;
     }
-    let _ = load_config();
+    let prev = THREAD_HIDDEN_BY_HWND.with(|cell| {
+        let prev = cell.get();
+        cell.set(hwnd);
+        prev
+    });
+    if prev == 0 {
+        os_hide_cursor();
+    }
+}
+
+#[cfg(windows)]
+fn show_cursor_on_this_thread() {
+    if THREAD_HIDDEN_BY_HWND.with(|cell| cell.replace(0)) != 0 {
+        os_show_cursor();
+    }
+}
+
+#[cfg(windows)]
+fn reconcile_thread_cursor() {
+    let hidden_for = thread_hidden_by_hwnd();
+    if hidden_for != 0 && !owns_capture(hidden_for) {
+        show_cursor_on_this_thread();
+    }
+}
+
+#[cfg(all(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MockOsOp {
+    RegisterRaw(usize),
+    ClipCenter(usize),
+    HideCursor,
+    ShowCursor,
+    Unclip,
+    PostCursorSync(usize),
+}
+
+#[cfg(all(windows, test))]
+type RegisterHook = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
+#[cfg(all(windows, test))]
+struct MockOsState {
+    register_result: bool,
+    register_hook: Option<RegisterHook>,
+    raw_mouse_delta: Option<(i32, i32)>,
+    ops: Vec<MockOsOp>,
+    thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
+}
+
+#[cfg(all(windows, test))]
+static MOCK_OS: Mutex<Option<MockOsState>> = Mutex::new(None);
+
+#[cfg(all(windows, test))]
+fn with_mock_os<R>(f: impl FnOnce(&mut MockOsState) -> R) -> Option<R> {
+    let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().map(f)
+}
+
+#[cfg(windows)]
+fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    #[cfg(test)]
+    if let Some((default_ok, hook)) = with_mock_os(|mock| {
+        mock.ops.push(MockOsOp::RegisterRaw(hwnd as usize));
+        (mock.register_result, mock.register_hook.clone())
+    }) {
+        return hook.map_or(default_ok, |f| f(hwnd as usize));
+    }
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
         usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
         dwFlags: 0,
         hwndTarget: hwnd,
     };
-    let ok = unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
-    if ok == 0 {
-        tracing::warn!("mouse: RegisterRawInputDevices failed");
+    unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
+#[cfg(windows)]
+fn os_clip_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    #[cfg(test)]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::ClipCenter(hwnd as usize))).is_some() {
+        return;
+    }
+    clip_cursor_to_client_center(hwnd);
+}
+
+#[cfg(windows)]
+fn os_hide_cursor() {
+    #[cfg(test)]
+    if with_mock_os(|mock| {
+        mock.ops.push(MockOsOp::HideCursor);
+        let counts = mock
+            .thread_cursor_counts
+            .entry(std::thread::current().id())
+            .or_insert((0, 0));
+        counts.0 += 1;
+    })
+    .is_some()
+    {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
+    unsafe {
+        while ShowCursor(0) >= 0 {}
+    }
+}
+
+#[cfg(windows)]
+fn os_show_cursor() {
+    #[cfg(test)]
+    if with_mock_os(|mock| {
+        mock.ops.push(MockOsOp::ShowCursor);
+        let counts = mock
+            .thread_cursor_counts
+            .entry(std::thread::current().id())
+            .or_insert((0, 0));
+        counts.1 += 1;
+    })
+    .is_some()
+    {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor;
+    unsafe {
+        while ShowCursor(1) < 0 {}
+    }
+}
+
+#[cfg(windows)]
+fn os_unclip() {
+    #[cfg(test)]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::Unclip)).is_some() {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
+    unsafe {
+        ClipCursor(std::ptr::null());
+    }
+}
+
+#[cfg(windows)]
+fn os_post_cursor_sync(hwnd: usize) {
+    if hwnd == 0 {
+        return;
+    }
+    #[cfg(test)]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::PostCursorSync(hwnd))).is_some() {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
+    unsafe {
+        let _ = PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_NULL, 0, 0);
+    }
+}
+
+#[cfg(windows)]
+fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
+    #[cfg(test)]
+    if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
+        return delta;
+    }
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
+    };
+    let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let got = unsafe {
+        GetRawInputData(
+            lparam as HRAWINPUT,
+            RID_INPUT,
+            raw.as_mut_ptr().cast(),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if got == u32::MAX {
+        return None;
+    }
+    let raw = unsafe { raw.assume_init() };
+    if raw.header.dwType != RIM_TYPEMOUSE {
+        return None;
+    }
+    let m = unsafe { raw.data.mouse };
+    if (m.usFlags & 1) != 0 {
+        return None;
+    }
+    Some((m.lLastX, m.lLastY))
+}
+
+#[cfg(windows)]
+pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
+    let _ = register_raw_mouse_if_unset(hwnd as usize);
+}
+
+#[cfg(windows)]
+fn register_raw_mouse_if_unset(hwnd: usize) -> bool {
+    register_raw_mouse_inner(hwnd, false)
+}
+
+#[cfg(windows)]
+fn register_raw_mouse_for(hwnd: usize) -> bool {
+    register_raw_mouse_inner(hwnd, true)
+}
+
+#[cfg(windows)]
+fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
+    if hwnd == 0 || !mnk_enabled() {
+        return false;
+    }
+    let _ = load_config();
+    let raw_hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    let outcome = {
+        let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
+        let current = *guard;
+        if current == hwnd {
+            return true;
+        }
+        if !needs_raw_input_registration(current, hwnd, force_retarget) {
+            return false;
+        }
+        if os_register_raw_mouse(raw_hwnd) {
+            *guard = hwnd;
+            Ok(current)
+        } else {
+            Err(())
+        }
+    };
+    match outcome {
+        Ok(0) => {
+            tracing::info!(
+                hwnd = format_args!("{raw_hwnd:p}"),
+                "mouse: Raw Input registered for KB+M camera control"
+            );
+            true
+        }
+        Ok(prev) => {
+            tracing::info!(
+                from = format_args!("{prev:#x}"),
+                to = format_args!("{raw_hwnd:p}"),
+                "mouse: Raw Input retargeted to foreground window"
+            );
+            true
+        }
+        Err(()) => {
+            tracing::warn!(
+                hwnd = format_args!("{raw_hwnd:p}"),
+                "mouse: RegisterRawInputDevices failed"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clear_raw_input_hwnd(hwnd: usize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == hwnd {
+        *guard = 0;
+        true
     } else {
-        tracing::info!("mouse: Raw Input registered for KB+M camera control");
+        false
     }
 }
 
@@ -2023,27 +2364,127 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// Acquires, transfers, or releases relative mouse capture for `hwnd`.
+///
+/// Returns `true` when `capture` is `true` and `hwnd` holds active mouse capture
+/// (with Raw Input registered to `hwnd`), or `false` when releasing capture
+/// (`capture == false`) or when capture acquisition fails (`hwnd` is null,
+/// KB+M is disabled, or `RegisterRawInputDevices` fails — leaving any existing
+/// capture owner undisturbed).
 #[cfg(windows)]
-pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, ShowCursor};
-    let prev = CAPTURED.swap(capture, Ordering::Relaxed);
-    if prev == capture {
-        return;
-    }
-    unsafe {
-        if capture {
-            clip_cursor_to_client_center(hwnd);
-            while ShowCursor(0) >= 0 {}
-            tracing::debug!("mouse: captured for camera look (centre-locked)");
+pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) -> bool {
+    let target = hwnd as usize;
+    if capture {
+        if target == 0 {
+            return false;
+        }
+        let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !register_raw_mouse_for(target) {
+            return false;
+        }
+        let hidden_here = thread_hidden_by_hwnd();
+        let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
+        let prev = CAPTURED.swap(true, Ordering::AcqRel);
+        if !prev {
+            os_clip_center(hwnd);
+            hide_cursor_on_this_thread(target);
+            if prev_hwnd != 0 && prev_hwnd != target && hidden_here != prev_hwnd {
+                os_post_cursor_sync(prev_hwnd);
+            }
+            tracing::debug!(
+                hwnd = format_args!("{hwnd:p}"),
+                "mouse: captured for camera look (centre-locked)"
+            );
+        } else if prev_hwnd != target {
+            os_clip_center(hwnd);
+            // Win32 ShowCursor maintains a per-thread display count: hide once on
+            // this thread (or hand off ownership on the same thread without a second
+            // hide) and post WM_NULL to prev_hwnd when it ran on another thread.
+            hide_cursor_on_this_thread(target);
+            if prev_hwnd != 0 && hidden_here != prev_hwnd {
+                os_post_cursor_sync(prev_hwnd);
+            }
+            tracing::debug!(
+                from = format_args!("{prev_hwnd:#x}"),
+                to = format_args!("{hwnd:p}"),
+                "mouse: capture transferred to foreground window"
+            );
         } else {
-            ClipCursor(std::ptr::null());
-            while ShowCursor(1) < 0 {}
+            hide_cursor_on_this_thread(target);
+        }
+        true
+    } else {
+        let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let current_hwnd = CAPTURE_HWND.load(Ordering::Acquire);
+        if target != 0 && current_hwnd != 0 && current_hwnd != target {
+            drop(_state_guard);
+            reconcile_thread_cursor();
+            return false;
+        }
+        let hidden_here = thread_hidden_by_hwnd();
+        let prev_hwnd = CAPTURE_HWND.swap(0, Ordering::AcqRel);
+        let prev = CAPTURED.swap(false, Ordering::AcqRel);
+        if prev {
+            os_unclip();
+            if hidden_here != 0 {
+                show_cursor_on_this_thread();
+            }
+            if prev_hwnd != 0 && hidden_here != prev_hwnd {
+                os_post_cursor_sync(prev_hwnd);
+            }
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             discard_motion();
             tracing::debug!("mouse: released");
+        } else if hidden_here != 0 {
+            show_cursor_on_this_thread();
         }
+        false
     }
+}
+
+/// What the open world map does with a window message: whether the mouse is
+/// let go for it (and taken back once the map closes), and whether the
+/// message goes to the map (`crate::mapmouse`) instead of the play handling.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MapRoute {
+    let_go: bool,
+    to_map: bool,
+}
+
+/// [`MapRoute`] of `message` while the map is open. With
+/// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
+/// map gets the wheel alone: moves, raw input and the buttons stay on the
+/// captured path, as in play.
+#[cfg(windows)]
+fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if wheel_only {
+        return MapRoute {
+            let_go: false,
+            to_map: message == wm::WM_MOUSEWHEEL,
+        };
+    }
+    let to_map = matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    );
+    MapRoute { let_go: true, to_map }
+}
+
+#[cfg(windows)]
+fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
 #[cfg(windows)]
@@ -2053,19 +2494,34 @@ pub fn handle_window_message(
     wparam: usize,
     lparam: isize,
 ) -> bool {
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    reconcile_thread_cursor();
+
+    let target = hwnd as usize;
+    let cleared_raw_target = if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
+        clear_raw_input_hwnd(target)
+    } else {
+        false
+    };
     if !mnk_enabled() {
-        if CAPTURED.load(Ordering::Relaxed) {
+        if owns_capture(target) {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
+        }
+        let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+        if should_hide_pad_cursor(message, lparam, foreground) {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
         }
         return false;
     }
-    if !REGISTERED.load(Ordering::Relaxed) {
-        register_raw_mouse(hwnd);
+    if target != 0
+        && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
+        && raw_input_hwnd() == 0
+    {
+        let _ = register_raw_mouse_if_unset(target);
     }
 
     // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
@@ -2075,7 +2531,7 @@ pub fn handle_window_message(
         last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
     };
     let on_map = if message == wm::WM_INPUT
-        && CAPTURED.load(Ordering::Relaxed)
+        && owns_capture(target)
         && !MAP_RELEASED.load(Ordering::Relaxed)
         && hint_fresh
         && !MAP_OPEN_HINT.load(Ordering::Relaxed)
@@ -2084,78 +2540,126 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::is_map_active()
     };
+    let menu_open = crate::settings::is_open();
+    if menu_open {
+        if owns_capture(target) {
+            set_capture(hwnd, false);
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+        } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING
+            && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+        {
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+        }
+    }
     if on_map {
-        if CAPTURED.load(Ordering::Relaxed) {
+        let route = map_route(crate::mapmouse::wheel_only(), message);
+        if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
-        if matches!(
-            message,
-            wm::WM_MOUSEMOVE
-                | wm::WM_LBUTTONDOWN
-                | wm::WM_LBUTTONUP
-                | wm::WM_RBUTTONDOWN
-                | wm::WM_RBUTTONUP
-                | wm::WM_MBUTTONDOWN
-                | wm::WM_MBUTTONUP
-                | wm::WM_XBUTTONDOWN
-                | wm::WM_MOUSEWHEEL
-        ) {
+        if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
             return false;
         }
-    } else if MAP_RELEASED.load(Ordering::Relaxed)
+    } else if (MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
-        && !crate::settings::is_open()
+        && !menu_open
+        && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+        && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
-        set_capture(hwnd, true);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
     }
 
     match message {
         wm::WM_SIZE | wm::WM_MOVE => {
-            if CAPTURED.load(Ordering::Relaxed) {
-                clip_cursor_to_client_center(hwnd);
+            if owns_capture(target) {
+                os_clip_center(hwnd);
+            }
+            false
+        }
+        wm::WM_SETFOCUS => {
+            if target != 0 {
+                let _ = register_raw_mouse_for(target);
+            }
+            if owns_capture(target) {
+                os_clip_center(hwnd);
             }
             false
         }
         wm::WM_KILLFOCUS => {
-            MAP_RELEASED.store(false, Ordering::Relaxed);
-            crate::mapmouse::on_focus_lost();
-            set_capture(hwnd, false);
+            if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                MAP_RELEASED.store(false, Ordering::Relaxed);
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                crate::mapmouse::on_focus_lost();
+                set_capture(hwnd, false);
+            }
             false
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
+                if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    MAP_RELEASED.store(false, Ordering::Relaxed);
+                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    crate::mapmouse::on_focus_lost();
+                    set_capture(hwnd, false);
+                }
+            } else {
+                if target != 0 {
+                    let _ = register_raw_mouse_for(target);
+                }
+                if owns_capture(target) {
+                    os_clip_center(hwnd);
+                }
+            }
+            false
+        }
+        wm::WM_DESTROY | wm::WM_NCDESTROY => {
+            let cap = capture_hwnd();
+            let owns_focus = if cap != 0 {
+                cap == target
+            } else {
+                cleared_raw_target || owns_window_focus(0, raw_input_hwnd(), target)
+            };
+            if target != 0 && owns_focus {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
-            } else if CAPTURED.load(Ordering::Relaxed) {
-                clip_cursor_to_client_center(hwnd);
             }
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if crate::settings::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
-            if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
-                set_capture(hwnd, true);
-                return true;
+            if !owns_capture(target) {
+                if super::maps_keys() && set_capture(hwnd, true) {
+                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    return true;
+                }
+                return false;
             }
             MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
             false
         }
         wm::WM_LBUTTONUP => {
-            MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+            if !is_captured() || owns_capture(target) {
+                MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+            }
             false
         }
         wm::WM_RBUTTONDOWN => {
-            MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            if owns_capture(target) {
+                MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+            }
             false
         }
         wm::WM_RBUTTONUP => {
-            MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+            if !is_captured() || owns_capture(target) {
+                MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+            }
             false
         }
         wm::WM_MBUTTONDOWN => {
@@ -2163,11 +2667,15 @@ pub fn handle_window_message(
                 REBIND_MOUSE_VK.store(0x04, Ordering::Relaxed);
                 return true;
             }
-            MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            if owns_capture(target) {
+                MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+            }
             false
         }
         wm::WM_MBUTTONUP => {
-            MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
+            if !is_captured() || owns_capture(target) {
+                MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
+            }
             false
         }
         wm::WM_XBUTTONDOWN => {
@@ -2181,24 +2689,28 @@ pub fn handle_window_message(
                     return true;
                 }
             }
-            if hi == 1 {
-                MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
-            } else if hi == 2 {
-                MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+            if owns_capture(target) {
+                if hi == 1 {
+                    MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                } else if hi == 2 {
+                    MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                }
             }
             false
         }
         wm::WM_XBUTTONUP => {
             let hi = (wparam >> 16) as u16;
-            if hi == 1 {
-                MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
-            } else if hi == 2 {
-                MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
+            if !is_captured() || owns_capture(target) {
+                if hi == 1 {
+                    MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
+                } else if hi == 2 {
+                    MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
+                }
             }
             false
         }
         wm::WM_MOUSEWHEEL => {
-            if CAPTURED.load(Ordering::Relaxed) {
+            if owns_capture(target) {
                 let delta = ((wparam >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
                     -i32::from(delta)
@@ -2209,15 +2721,27 @@ pub fn handle_window_message(
             }
             false
         }
+        wm::WM_SYSKEYDOWN => {
+            // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
+            // Release capture when opening the menu and mark it to re-capture on close.
+            if wparam == 0x79 /* VK_F10 */ && owns_capture(target) && !menu_open {
+                set_capture(hwnd, false);
+                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+            }
+            false
+        }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
+            // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
-                set_capture(hwnd, false);
+                if owns_capture(target) && !menu_open {
+                    set_capture(hwnd, false);
+                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                }
             } else if !is_repeat
-                && !crate::settings::is_open()
+                && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
                 if wparam == 0x74 /* VK_F5 */ {
@@ -2225,16 +2749,23 @@ pub fn handle_window_message(
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
-                    let next = !CAPTURED.load(Ordering::Relaxed);
-                    set_capture(hwnd, next);
-                    return true;
+                    if is_captured() {
+                        if owns_capture(target) {
+                            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                            set_capture(hwnd, false);
+                            return true;
+                        }
+                    } else if set_capture(hwnd, true) {
+                        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                        return true;
+                    }
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
                 {
                     let next = crate::vehicle::cycle_auto_center();
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
-                } else if CAPTURED.load(Ordering::Relaxed) {
+                } else if owns_capture(target) {
                     if wparam == 0xDB /* '[' */ {
                         let next = adjust_sensitivity(1.0 / 1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity decreased");
@@ -2249,36 +2780,19 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !CAPTURED.load(Ordering::Relaxed) {
+            if !owns_capture(target) {
                 return false;
             }
-            let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
-            let mut size = size_of::<RAWINPUT>() as u32;
-            let got = unsafe {
-                GetRawInputData(
-                    lparam as HRAWINPUT,
-                    RID_INPUT,
-                    raw.as_mut_ptr().cast(),
-                    &mut size,
-                    size_of::<RAWINPUTHEADER>() as u32,
-                )
-            };
-            if got != u32::MAX {
-                let raw = unsafe { raw.assume_init() };
-                if raw.header.dwType == RIM_TYPEMOUSE as u32 {
-                    let m = unsafe { raw.data.mouse };
-                    if (m.usFlags & 1) == 0 {
-                        // Relative motion
-                        RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
-                        RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
-                        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                            crate::mousehook::add_motion(m.lLastX, m.lLastY);
-                        }
-                    }
+            if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+                // Relative motion
+                RAW_DX.fetch_add(dx, Ordering::Relaxed);
+                RAW_DY.fetch_add(dy, Ordering::Relaxed);
+                if dx != 0 || dy != 0 {
+                    crate::vehicle::note_mouse_motion();
+                }
+                // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+                    crate::mousehook::add_motion(dx, dy);
                 }
             }
             false
@@ -2500,7 +3014,7 @@ const DEFAULT_DRAG_RANGE: f32 = 400.0;
 static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
-/// instead of turning the camera, as GTA V's "mouse control for flying".
+/// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
@@ -2568,7 +3082,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
     eval_buttons(&free, keys, mb_free, false, false, direct_active)
 }
 
-/// The pilot's-seat keys on the pad GTA VI's aircraft read (RT / LT throttle
+/// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
 /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
 /// the landing gear). Move keys that are not flight
 /// keys still move the left stick; LMB / RMB stay RT / LT.
@@ -2592,7 +3106,7 @@ fn apply_flight_overrides(
     *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
     *right_trigger = right_trigger.max(held(&f.throttle_up));
     *left_trigger = left_trigger.max(held(&f.throttle_down));
-    // GTA VI's aircraft scheme (as documented in upstream PRs #482 and #794):
+    // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
     // yaw left / right are X / B, fire is RB, the landing gear is L3.
     if held(&f.yaw_left) > 0.0 {
         *buttons |= X;
@@ -2783,6 +3297,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
+    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
+        (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
@@ -2818,6 +3335,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    #[cfg(windows)]
+    fn gamepad_cursor_hides_only_over_foreground_client_area() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCAPTION as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
+        assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
+        assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
 
     fn ks(vk: u8) -> KeyState {
         KeyState {
@@ -2883,23 +3413,25 @@ mod tests {
         assert!(off.walk_vks.is_empty());
     }
 
-    fn preset_map(p: Profile) -> HashMap<String, String> {
-        p.preset().iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
-    }
-
     #[test]
     fn profile_of_a_file_without_the_key_keeps_existing_files_working() {
-        // No file / no binding keys: the built-in Modern PC default.
-        assert_eq!(infer_profile(&parse_ini_text("sensitivity = 2.0\n")), Profile::Modern);
+        let mut text = "sensitivity = 2.0\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+        assert_eq!(entries.get("sensitivity").map(String::as_str), Some("2.0"));
+        assert_eq!(parse_ini_text(&text), entries);
+        assert!(matches_preset(&entries, Profile::Classic));
         // Bindings from before profiles: Custom, nothing is rewritten.
         assert_eq!(infer_profile(&parse_ini_text("sprint = Ctrl\n")), Profile::Custom);
         // A file that holds exactly the Classic PC layout is recognised as it.
-        assert_eq!(infer_profile(&preset_map(Profile::Classic)), Profile::Classic);
+        assert_eq!(infer_profile(&preset_entries(Profile::Classic)), Profile::Classic);
+        let modern = parse_ini_text("profile = modern\n");
+        assert_eq!(infer_profile(&modern), Profile::Modern);
     }
 
     #[test]
     fn profile_key_is_believed_only_while_bindings_match() {
-        let mut classic = preset_map(Profile::Classic);
+        let mut classic = preset_entries(Profile::Classic);
         classic.insert("profile".to_owned(), "classic".to_owned());
         assert_eq!(infer_profile(&classic), Profile::Classic);
         classic.insert("jump".to_owned(), "J".to_owned());
@@ -2910,9 +3442,39 @@ mod tests {
         modern.insert("sprint".to_owned(), "Ctrl".to_owned());
         assert_eq!(infer_profile(&modern), Profile::Custom);
         // Custom stays Custom even if the bindings equal a preset.
-        let mut custom = preset_map(Profile::Classic);
+        let mut custom = preset_entries(Profile::Classic);
         custom.insert("profile".to_owned(), "custom".to_owned());
         assert_eq!(infer_profile(&custom), Profile::Custom);
+    }
+
+    #[test]
+    fn older_classic_and_gta5_files_take_the_mouse_shortcut_without_overwriting_edits() {
+        for (name, jump, melee) in [("classic", "MOUSE3, B", None), ("gta5", "none", Some("MOUSE3, B"))] {
+            let mut text = "sensitivity = 2.0\n".to_owned();
+            let mut entries = preset_entries(Profile::Classic);
+            entries.insert("profile".into(), name.into());
+            entries.insert("jump".into(), jump.into());
+            entries.insert("cover".into(), "Q".into());
+            entries.insert("right_stick_drag".into(), "MOUSE5".into());
+            if let Some(melee) = melee {
+                entries.insert("melee".into(), melee.into());
+            }
+            for (key, value) in &entries {
+                text = upsert_ini_key(&text, key, &[], value);
+            }
+            entries = parse_ini_text(&text);
+            assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+            assert_eq!(entries.get("cover").map(String::as_str), Some("Q, MOUSE3"));
+            assert_eq!(entries.get("jump").map(String::as_str), Some("B"));
+            assert_eq!(entries.get("right_stick_drag").map(String::as_str), Some("R, MOUSE5"));
+            assert_eq!(entries.get("sensitivity").map(String::as_str), Some("2.0"));
+            assert_eq!(parse_ini_text(&text), entries);
+        }
+
+        let mut text = "profile = classic\ncover = E\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Custom);
+        assert_eq!(text, "profile = classic\ncover = E\n");
     }
 
     #[test]
@@ -2958,7 +3520,7 @@ mod tests {
                 }
             }
         }
-        assert_ne!(build_bindings(&preset_map(Profile::Classic)), build_bindings(&HashMap::new()));
+        assert_ne!(build_bindings(&preset_entries(Profile::Classic)), build_bindings(&HashMap::new()));
     }
 
     #[test]
@@ -2980,7 +3542,7 @@ mod tests {
 
     #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
-        let b = build_bindings(&preset_map(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic));
         let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
@@ -2991,16 +3553,23 @@ mod tests {
         // F / E interact or enter (Y), not D-pad Right.
         assert_eq!(press(b'F'), Y);
         assert_eq!(press(b'E'), Y);
-        // R is unbound (no reload button); Q is cover (RB); C looks behind (R3).
+        // R moves the puzzle stick without pressing a pad button.
         assert_eq!(press(b'R'), 0);
+        assert!(any_bound_vk_held(&[ks(b'R')], 0, &b.right_drag_vks));
+        assert!(any_bound_vk_held(&[], MB_X2, &b.right_drag_vks));
         assert_eq!(press(b'Q'), RIGHT_SHOULDER);
         assert_eq!(press(b'C'), RIGHT_STICK);
         // Tab is the loadout / holster (LB); CapsLock is focus (LS+RS).
         assert_eq!(press(0x09), LEFT_SHOULDER);
         assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
-        // Keyboard B and Mouse3 are melee (X).
+        // Tab can stay held while the mouse switches panels (LB + RB).
+        assert_eq!(
+            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER,
+        );
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
+        // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
-        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), X);
         // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights.
         assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
@@ -3027,8 +3596,46 @@ mod tests {
         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn on_the_map_the_wheel_mode_keeps_the_mouse_and_gives_the_map_the_wheel_alone() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let buttons = [
+            wm::WM_LBUTTONDOWN,
+            wm::WM_LBUTTONUP,
+            wm::WM_RBUTTONDOWN,
+            wm::WM_RBUTTONUP,
+            wm::WM_MBUTTONDOWN,
+            wm::WM_MBUTTONUP,
+            wm::WM_XBUTTONDOWN,
+            wm::WM_XBUTTONUP,
+        ];
+        // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
+        // (the play handling, which makes D-pad presses of it, never sees it).
+        assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
+        // Moves, raw input, the buttons and the focus stay on the captured
+        // path, as in play. The mouse is never let go, so nothing is taken
+        // back when the map closes.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
+            .into_iter()
+            .chain(buttons)
+        {
+            assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
+        // The full map mouse, as before: let go, and the map takes the moves,
+        // the buttons (not an X button's up) and the wheel.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
+            let to_map = m != wm::WM_XBUTTONUP;
+            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+        }
+        assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+    }
+
     #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ARMED_AIMING.store(true, Ordering::Relaxed);
         discard_motion();
         assert!(!ARMED_AIMING.load(Ordering::Relaxed));
@@ -3228,6 +3835,25 @@ mod tests {
     }
 
     #[test]
+    fn melee_adds_a_key_for_x_beside_jump() {
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        // An explicit X binding and a separate melee binding both emit X.
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Melee alone keeps jump's default key.
+        let b = build_bindings(&parse_ini_text("melee = Mouse4\n"));
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Each is cleared on its own.
+        let b = build_bindings(&parse_ini_text("jump = none\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X);
+        assert_eq!(space(&b), 0);
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
+        assert_eq!(space(&b), X);
+    }
+
+    #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
         let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
@@ -3306,13 +3932,14 @@ mod tests {
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
+
     #[test]
     fn modern_default_binds_no_flight_or_drag_keys() {
         let b = build_bindings(&HashMap::new());
         assert!(!b.flight.any());
         assert!(b.left_drag_vks.is_empty() && b.right_drag_vks.is_empty());
-        // The Modern PC profile is still a file that binds nothing.
-        assert_eq!(infer_profile(&HashMap::new()), Profile::Modern);
+        // An explicitly selected Modern PC profile can omit its bindings.
+        assert_eq!(infer_profile(&parse_ini_text("profile = modern\n")), Profile::Modern);
         let mut modern = HashMap::new();
         modern.insert("profile".to_owned(), "modern".to_owned());
         assert_eq!(with_preset_additions(&modern, Profile::Modern), modern);
@@ -3320,7 +3947,7 @@ mod tests {
 
     #[test]
     fn classic_preset_flies_with_upstream_gta_vi_keys_and_the_numpad() {
-        let b = build_bindings(&preset_map(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic));
         let f = &b.flight;
         // Throttle: Num+ / Num- (LMB / RMB are the throttle triggers themselves).
         assert_eq!(f.throttle_up, vec![0x6B]);
@@ -3341,7 +3968,7 @@ mod tests {
         unique.dedup();
         assert_eq!(all.len(), unique.len(), "a key is bound to two flight actions: {all:?}");
         assert_eq!(b.left_drag_vks, vec![0x05]);
-        assert_eq!(b.right_drag_vks, vec![0x06]);
+        assert_eq!(b.right_drag_vks, vec![b'R', 0x06]);
         for k in PRESET_ADDITIONS {
             assert!(CLASSIC_PRESET.iter().any(|&(n, _)| n == *k), "{k} is not in the preset");
             assert!(CONTROLS.iter().any(|m| m.key == *k && m.default_text == "none"), "{k}: unbound by default");
@@ -3351,7 +3978,7 @@ mod tests {
     #[test]
     fn a_classic_file_from_before_the_flight_keys_stays_classic_and_takes_them() {
         // The user's file: profile = classic with the layout as it shipped.
-        let mut old = preset_map(Profile::Classic);
+        let mut old = preset_entries(Profile::Classic);
         for k in PRESET_ADDITIONS {
             old.remove(*k);
         }
@@ -3368,7 +3995,7 @@ mod tests {
         assert_eq!(infer_profile(&old), Profile::Custom);
         assert!(!build_bindings(&with_preset_additions(&old, Profile::Custom)).flight.any());
         // A flight key the user cleared is respected (not refilled): Custom.
-        let mut cleared = preset_map(Profile::Classic);
+        let mut cleared = preset_entries(Profile::Classic);
         cleared.insert("profile".to_owned(), "classic".to_owned());
         cleared.insert("flight_pitch_down".to_owned(), "none".to_owned());
         assert_eq!(infer_profile(&cleared), Profile::Custom);
@@ -3400,7 +4027,7 @@ mod tests {
 
     #[test]
     fn pilot_seat_keys_map_to_gta_vi_pad_flight_controls() {
-        let b = build_bindings(&preset_map(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic));
         // Each action by its upstream key and by its numpad key: the same pad input.
         // W / Num8 nose down (stick forward), S / Num5 nose up (stick back): no throttle.
         for vk in [b'W', 0x68] {
@@ -3513,7 +4140,7 @@ mod tests {
 
     #[test]
     fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
-        let b = build_bindings(&preset_map(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic));
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
         assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
         use larp_core::pad::PadControl as C;
@@ -3526,4 +4153,898 @@ mod tests {
         assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
     }
 
+    #[test]
+    fn raw_input_retarget_and_capture_ownership_policies() {
+        // Null HWND never triggers registration; initial non-null HWND does.
+        assert!(!needs_raw_input_registration(0, 0, false));
+        assert!(!needs_raw_input_registration(0, 0, true));
+        assert!(!needs_raw_input_registration(0x1000, 0, true));
+        assert!(needs_raw_input_registration(0, 0x1000, false));
+        assert!(needs_raw_input_registration(0, 0x1000, true));
+
+        // Same HWND never re-registers even with `force_retarget = true`.
+        assert!(!needs_raw_input_registration(0x1000, 0x1000, false));
+        assert!(!needs_raw_input_registration(0x1000, 0x1000, true));
+
+        // Distinct HWND only retargets when `force_retarget = true`.
+        assert!(!needs_raw_input_registration(0x1000, 0x2000, false));
+        assert!(needs_raw_input_registration(0x1000, 0x2000, true));
+
+        // Active capture ownership requires `captured == true`, non-null HWND, and exact match.
+        assert!(!active_capture_matches(false, 0, 0));
+        assert!(!active_capture_matches(false, 0x2000, 0x2000));
+        assert!(!active_capture_matches(true, 0, 0));
+        assert!(!active_capture_matches(true, 0, 0x1000));
+        assert!(!active_capture_matches(true, 0x2000, 0));
+        assert!(active_capture_matches(true, 0x2000, 0x2000));
+        assert!(!active_capture_matches(true, 0x2000, 0x1000));
+
+        // Window focus ownership rejects null HWNDs and falls back to RAW_INPUT_HWND when released for F10/map.
+        assert!(!owns_window_focus(0, 0, 0));
+        assert!(!owns_window_focus(0x2000, 0x2000, 0));
+        assert!(owns_window_focus(0x2000, 0x1000, 0x2000));
+        assert!(!owns_window_focus(0x2000, 0x1000, 0x1000));
+        assert!(owns_window_focus(0, 0, 0x1000));
+        assert!(owns_window_focus(0, 0x2000, 0x2000));
+        assert!(!owns_window_focus(0, 0x2000, 0x1000));
+    }
+
+    #[cfg(windows)]
+    struct MockOsGuard;
+
+    #[cfg(windows)]
+    impl MockOsGuard {
+        fn install() -> Self {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(MockOsState {
+                register_result: true,
+                register_hook: None,
+                raw_mouse_delta: None,
+                ops: Vec::new(),
+                thread_cursor_counts: HashMap::new(),
+            });
+            Self
+        }
+
+        fn set_register_result(ok: bool) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.register_result = ok;
+            }
+        }
+
+        fn set_register_hook(hook: Option<RegisterHook>) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.register_hook = hook;
+            }
+        }
+
+        fn set_raw_mouse_delta(delta: Option<(i32, i32)>) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.raw_mouse_delta = delta;
+            }
+        }
+
+        fn take_ops() -> Vec<MockOsOp> {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_mut()
+                .map(|mock| std::mem::take(&mut mock.ops))
+                .unwrap_or_default()
+        }
+
+        fn thread_cursor_counts(tid: std::thread::ThreadId) -> (usize, usize) {
+            let guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .and_then(|mock| mock.thread_cursor_counts.get(&tid).copied())
+                .unwrap_or((0, 0))
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for MockOsGuard {
+        fn drop(&mut self) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+    }
+
+    #[cfg(windows)]
+    struct CaptureStateReset {
+        prev_presenter_handler: Option<larp_gpu::WindowMessageHandler>,
+        install_presenter: bool,
+        captured: bool,
+        raw_input_hwnd: usize,
+        capture_hwnd: usize,
+        thread_hidden_by_hwnd: usize,
+        mnk_live_enabled: bool,
+        rebind_capturing: bool,
+        map_released: bool,
+        menu_open: bool,
+        menu_capture: u8,
+        mouse_buttons: u32,
+        right_stick_mouse_active: bool,
+        raw_dx: i32,
+        raw_dy: i32,
+        wheel_accum: i32,
+    }
+
+    #[cfg(windows)]
+    impl CaptureStateReset {
+        fn save_and_reset(install_presenter: bool) -> Self {
+            let _ = mnk_enabled();
+            let prev_presenter_handler = if install_presenter {
+                larp_gpu::on_presenter_message(Some(handle_window_message))
+            } else {
+                None
+            };
+            let saved = Self {
+                prev_presenter_handler,
+                install_presenter,
+                captured: CAPTURED.load(Ordering::Relaxed),
+                raw_input_hwnd: raw_input_hwnd(),
+                capture_hwnd: CAPTURE_HWND.load(Ordering::Relaxed),
+                thread_hidden_by_hwnd: thread_hidden_by_hwnd(),
+                mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
+                rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
+                map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                menu_open: crate::settings::is_open(),
+                menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
+                mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
+                right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
+                raw_dx: RAW_DX.load(Ordering::Relaxed),
+                raw_dy: RAW_DY.load(Ordering::Relaxed),
+                wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+            };
+            MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
+            REBIND_CAPTURING.store(false, Ordering::Relaxed);
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            crate::settings::set_menu_open_for_test(false);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            CAPTURED.store(false, Ordering::Relaxed);
+            *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+            CAPTURE_HWND.store(0, Ordering::Relaxed);
+            set_thread_hidden_by_hwnd_for_test(0);
+            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            RAW_DX.store(0, Ordering::Relaxed);
+            RAW_DY.store(0, Ordering::Relaxed);
+            WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            saved
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for CaptureStateReset {
+        fn drop(&mut self) {
+            if self.install_presenter {
+                let _ = larp_gpu::on_presenter_message(self.prev_presenter_handler);
+            }
+            CAPTURED.store(self.captured, Ordering::Relaxed);
+            *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = self.raw_input_hwnd;
+            CAPTURE_HWND.store(self.capture_hwnd, Ordering::Relaxed);
+            set_thread_hidden_by_hwnd_for_test(self.thread_hidden_by_hwnd);
+            MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
+            REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
+            MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            crate::settings::set_menu_open_for_test(self.menu_open);
+            MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
+            MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
+            RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
+            RAW_DX.store(self.raw_dx, Ordering::Relaxed);
+            RAW_DY.store(self.raw_dy, Ordering::Relaxed);
+            WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1001;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+
+        // Non-F10 system key (VK_MENU / Alt) must leave capture intact.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x12, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // Windows delivers F10 via WM_SYSKEYDOWN: releases capture and arms handoff.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+
+        // Mouse motion before the 8 ms poll thread opens the menu must not re-capture early.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+
+        // Once the menu opens, the handoff promotes to MENU_CAP_OPEN while staying released.
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+
+        // Closing the menu by any route restores mouse capture on the next mouse event.
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // If capture was already off before F10 (e.g. F6), opening/closing does not hijack it.
+        assert!(!set_capture(hwnd, false));
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+
+        // Losing focus while the menu is open cancels pending re-capture.
+        assert!(set_capture(hwnd, true));
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardown() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(true);
+
+        const TITLE_RAW: usize = 0x1001;
+        const PRESENTER_RAW: usize = 0x2002;
+        const NEXT_PRESENTER_RAW: usize = 0x3003;
+        let title_hwnd = TITLE_RAW as windows_sys::Win32::Foundation::HWND;
+        let presenter_hwnd = PRESENTER_RAW as windows_sys::Win32::Foundation::HWND;
+        let next_presenter_hwnd = NEXT_PRESENTER_RAW as windows_sys::Win32::Foundation::HWND;
+
+        // (a) Initial title HWND registration (plus failed registration does not latch).
+        MockOsGuard::set_register_result(false);
+        assert!(!handle_window_message(title_hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert_eq!(raw_input_hwnd(), 0);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(TITLE_RAW)]);
+
+        MockOsGuard::set_register_result(true);
+        assert!(!handle_window_message(title_hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert_eq!(raw_input_hwnd(), TITLE_RAW);
+        assert!(!mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), 0);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(TITLE_RAW)]);
+
+        // Passive mouse move on presenter does not steal Raw Input before focus/click.
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_MOUSEMOVE,
+            0,
+            0,
+        ));
+        assert_eq!(raw_input_hwnd(), TITLE_RAW);
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // (b) Clicking PRESENTER_HWND captures on PRESENTER_HWND and retargets Raw Input.
+        assert!(larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_LBUTTONDOWN,
+            1,
+            0,
+        ));
+        assert!(mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), PRESENTER_RAW);
+        assert_eq!(raw_input_hwnd(), PRESENTER_RAW);
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![
+                MockOsOp::RegisterRaw(PRESENTER_RAW),
+                MockOsOp::ClipCenter(PRESENTER_RAW),
+                MockOsOp::HideCursor,
+            ]
+        );
+
+        // Subsequent click while captured on PRESENTER_HWND records MB_LEFT without re-capturing.
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_LBUTTONDOWN,
+            1,
+            0,
+        ));
+        assert_ne!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_LBUTTONUP,
+            0,
+            0,
+        ));
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // (c) Background TITLE_HWND focus loss, deactivation, resize, or teardown must NOT
+        // release PRESENTER_HWND's capture or wipe PRESENTER_HWND's Raw Input target.
+        assert!(!handle_window_message(title_hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!handle_window_message(title_hwnd, wm::WM_ACTIVATE, 0, 0));
+        assert!(!handle_window_message(title_hwnd, wm::WM_SIZE, 0, 0));
+        assert!(!handle_window_message(title_hwnd, wm::WM_DESTROY, 0, 0));
+        assert!(!handle_window_message(title_hwnd, wm::WM_NCDESTROY, 0, 0));
+        assert!(mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), PRESENTER_RAW);
+        assert_eq!(raw_input_hwnd(), PRESENTER_RAW);
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // (d) VK_F10 (WM_SYSKEYDOWN) on PRESENTER_HWND releases and re-acquires after menu close.
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_SYSKEYDOWN,
+            0x79,
+            0,
+        ));
+        assert!(!mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), 0);
+        assert_eq!(raw_input_hwnd(), PRESENTER_RAW);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
+        );
+
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_MOUSEMOVE,
+            0,
+            0,
+        ));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+
+        // Background TITLE_HWND focus loss while F10 menu is open on PRESENTER_HWND must
+        // preserve MENU_CAPTURE, and a stray TITLE_HWND mouse move after close cannot
+        // steal recapture from PRESENTER_HWND.
+        assert!(!handle_window_message(title_hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!handle_window_message(title_hwnd, wm::WM_ACTIVATE, 0, 0));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(title_hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_MOUSEMOVE,
+            0,
+            0,
+        ));
+        assert!(mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), PRESENTER_RAW);
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::ClipCenter(PRESENTER_RAW), MockOsOp::HideCursor]
+        );
+
+        // (e) WM_KILLFOCUS on PRESENTER_HWND releases capture.
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_KILLFOCUS,
+            0,
+            0,
+        ));
+        assert!(!mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), 0);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
+        );
+
+        // (f) WM_DESTROY / WM_NCDESTROY on PRESENTER_HWND releases capture AND clears
+        // RAW_INPUT_HWND to 0 so a new presenter HWND re-registers cleanly.
+        assert!(larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_LBUTTONDOWN,
+            1,
+            0,
+        ));
+        assert!(mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), PRESENTER_RAW);
+        let _ = MockOsGuard::take_ops();
+
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_DESTROY,
+            0,
+            0,
+        ));
+        assert!(!larp_gpu::dispatch_presenter_message(
+            presenter_hwnd,
+            wm::WM_NCDESTROY,
+            0,
+            0,
+        ));
+        assert!(!mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), 0);
+        assert_eq!(raw_input_hwnd(), 0);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
+        );
+
+        assert!(!larp_gpu::dispatch_presenter_message(
+            next_presenter_hwnd,
+            wm::WM_MOUSEMOVE,
+            0,
+            0,
+        ));
+        assert_eq!(raw_input_hwnd(), NEXT_PRESENTER_RAW);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::RegisterRaw(NEXT_PRESENTER_RAW)]
+        );
+
+        // WM_SETFOCUS retargets Raw Input, and clicking a new foreground window on the
+        // same thread hands off cursor hide ownership without double-hiding.
+        assert!(handle_window_message(title_hwnd, wm::WM_LBUTTONDOWN, 1, 0));
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), TITLE_RAW);
+        assert_eq!(raw_input_hwnd(), TITLE_RAW);
+        let _ = MockOsGuard::take_ops();
+
+        assert!(!larp_gpu::dispatch_presenter_message(
+            next_presenter_hwnd,
+            wm::WM_SETFOCUS,
+            0,
+            0,
+        ));
+        assert_eq!(raw_input_hwnd(), NEXT_PRESENTER_RAW);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::RegisterRaw(NEXT_PRESENTER_RAW)]
+        );
+
+        assert!(larp_gpu::dispatch_presenter_message(
+            next_presenter_hwnd,
+            wm::WM_LBUTTONDOWN,
+            1,
+            0,
+        ));
+        assert!(mouse_captured());
+        assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), NEXT_PRESENTER_RAW);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::ClipCenter(NEXT_PRESENTER_RAW)]
+        );
+
+        // WM_DESTROY clears RAW_INPUT_HWND even when MNK is temporarily disabled.
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!larp_gpu::dispatch_presenter_message(
+            next_presenter_hwnd,
+            wm::WM_DESTROY,
+            0,
+            0,
+        ));
+        assert_eq!(raw_input_hwnd(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn per_thread_cursor_balances_across_thread_transfer_release_and_same_thread_retarget() {
+        use std::sync::mpsc::sync_channel;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const HWND_A: usize = 0x1101;
+        const HWND_B: usize = 0x2202;
+
+        enum Step {
+            Capture(usize),
+            Message(usize, u32),
+            Release(usize),
+            Quit,
+        }
+
+        std::thread::scope(|scope| {
+            let (cmd_a_tx, cmd_a_rx) = sync_channel::<Step>(0);
+            let (ack_a_tx, ack_a_rx) = sync_channel::<usize>(0);
+            let (cmd_b_tx, cmd_b_rx) = sync_channel::<Step>(0);
+            let (ack_b_tx, ack_b_rx) = sync_channel::<usize>(0);
+
+            let handle_a = scope.spawn(move || {
+                while let Ok(step) = cmd_a_rx.recv() {
+                    match step {
+                        Step::Capture(raw) => {
+                            let h = raw as windows_sys::Win32::Foundation::HWND;
+                            assert!(handle_window_message(h, wm::WM_LBUTTONDOWN, 1, 0));
+                        }
+                        Step::Message(raw, msg) => {
+                            let h = raw as windows_sys::Win32::Foundation::HWND;
+                            let _ = handle_window_message(h, msg, 0, 0);
+                        }
+                        Step::Release(raw) => {
+                            let h = raw as windows_sys::Win32::Foundation::HWND;
+                            assert!(!set_capture(h, false));
+                        }
+                        Step::Quit => break,
+                    }
+                    ack_a_tx.send(thread_hidden_by_hwnd()).unwrap();
+                }
+            });
+
+            let handle_b = scope.spawn(move || {
+                while let Ok(step) = cmd_b_rx.recv() {
+                    match step {
+                        Step::Capture(raw) => {
+                            let h = raw as windows_sys::Win32::Foundation::HWND;
+                            assert!(handle_window_message(h, wm::WM_LBUTTONDOWN, 1, 0));
+                        }
+                        Step::Message(raw, msg) => {
+                            let h = raw as windows_sys::Win32::Foundation::HWND;
+                            let _ = handle_window_message(h, msg, 0, 0);
+                        }
+                        Step::Release(raw) => {
+                            let h = raw as windows_sys::Win32::Foundation::HWND;
+                            assert!(!set_capture(h, false));
+                        }
+                        Step::Quit => break,
+                    }
+                    ack_b_tx.send(thread_hidden_by_hwnd()).unwrap();
+                }
+            });
+
+            let tid_a = handle_a.thread().id();
+            let tid_b = handle_b.thread().id();
+
+            // 1. Thread A acquires capture for hwnd_a (hides cursor once on A).
+            cmd_a_tx.send(Step::Capture(HWND_A)).unwrap();
+            assert_eq!(ack_a_rx.recv().unwrap(), HWND_A);
+            assert!(owns_capture(HWND_A));
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_a), (1, 0));
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_b), (0, 0));
+            let _ = MockOsGuard::take_ops();
+
+            // 2. Thread B transfers capture to hwnd_b: hides cursor once on B and posts WM_NULL to hwnd_a.
+            cmd_b_tx.send(Step::Capture(HWND_B)).unwrap();
+            assert_eq!(ack_b_rx.recv().unwrap(), HWND_B);
+            assert!(owns_capture(HWND_B));
+            assert!(!owns_capture(HWND_A));
+            assert_eq!(
+                MockOsGuard::take_ops(),
+                vec![
+                    MockOsOp::RegisterRaw(HWND_B),
+                    MockOsOp::ClipCenter(HWND_B),
+                    MockOsOp::HideCursor,
+                    MockOsOp::PostCursorSync(HWND_A),
+                ]
+            );
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_a), (1, 0));
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_b), (1, 0));
+
+            // 3. Thread A processes WM_NULL and reconciles ShowCursor back to balanced (1 == 1).
+            cmd_a_tx.send(Step::Message(HWND_A, wm::WM_NULL)).unwrap();
+            assert_eq!(ack_a_rx.recv().unwrap(), 0);
+            assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ShowCursor]);
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_a), (1, 1));
+            assert!(owns_capture(HWND_B));
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_b), (1, 0));
+
+            // 4. Thread B releases capture on focus loss and balances ShowCursor back to (1 == 1).
+            cmd_b_tx.send(Step::Message(HWND_B, wm::WM_KILLFOCUS)).unwrap();
+            assert_eq!(ack_b_rx.recv().unwrap(), 0);
+            assert!(!mouse_captured());
+            assert_eq!(
+                MockOsGuard::take_ops(),
+                vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
+            );
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_b), (1, 1));
+
+            // 5. Cross-thread release: Thread A captures hwnd_a, Thread B releases hwnd_a,
+            //    emitting PostCursorSync(HWND_A) without corrupting B's ShowCursor count.
+            cmd_a_tx.send(Step::Capture(HWND_A)).unwrap();
+            assert_eq!(ack_a_rx.recv().unwrap(), HWND_A);
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_a), (2, 1));
+            let _ = MockOsGuard::take_ops();
+
+            cmd_b_tx.send(Step::Release(HWND_A)).unwrap();
+            assert_eq!(ack_b_rx.recv().unwrap(), 0);
+            assert!(!mouse_captured());
+            assert_eq!(
+                MockOsGuard::take_ops(),
+                vec![MockOsOp::Unclip, MockOsOp::PostCursorSync(HWND_A)]
+            );
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_b), (1, 1));
+
+            cmd_a_tx.send(Step::Message(HWND_A, wm::WM_NULL)).unwrap();
+            assert_eq!(ack_a_rx.recv().unwrap(), 0);
+            assert_eq!(MockOsGuard::thread_cursor_counts(tid_a), (2, 2));
+
+            cmd_a_tx.send(Step::Quit).unwrap();
+            cmd_b_tx.send(Step::Quit).unwrap();
+        });
+
+        // 6. Same-thread transfer hwnd_a -> hwnd_b does NOT double-hide and does NOT unhide
+        //    on stray messages for hwnd_a while hwnd_b holds capture.
+        let tid_main = std::thread::current().id();
+        let hwnd_a = HWND_A as windows_sys::Win32::Foundation::HWND;
+        let hwnd_b = HWND_B as windows_sys::Win32::Foundation::HWND;
+        let _ = MockOsGuard::take_ops();
+
+        assert!(handle_window_message(hwnd_a, wm::WM_LBUTTONDOWN, 1, 0));
+        assert_eq!(thread_hidden_by_hwnd(), HWND_A);
+        assert_eq!(MockOsGuard::thread_cursor_counts(tid_main), (1, 0));
+        let _ = MockOsGuard::take_ops();
+
+        assert!(handle_window_message(hwnd_b, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(owns_capture(HWND_B));
+        assert!(!owns_capture(HWND_A));
+        assert_eq!(thread_hidden_by_hwnd(), HWND_B);
+        assert_eq!(MockOsGuard::thread_cursor_counts(tid_main), (1, 0));
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::RegisterRaw(HWND_B), MockOsOp::ClipCenter(HWND_B)]
+        );
+
+        // Stray messages on hwnd_a on the same thread must not unhide hwnd_b's cursor.
+        assert!(!handle_window_message(hwnd_a, wm::WM_NULL, 0, 0));
+        assert!(!handle_window_message(hwnd_a, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd_a, wm::WM_KILLFOCUS, 0, 0));
+        assert!(owns_capture(HWND_B));
+        assert_eq!(thread_hidden_by_hwnd(), HWND_B);
+        assert_eq!(MockOsGuard::thread_cursor_counts(tid_main), (1, 0));
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        assert!(!handle_window_message(hwnd_b, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(thread_hidden_by_hwnd(), 0);
+        assert_eq!(MockOsGuard::thread_cursor_counts(tid_main), (1, 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_input_hwnd_serializes_concurrent_registrations_and_teardowns() {
+        use std::sync::Barrier;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let overlap_violations = Arc::new(AtomicUsize::new(0));
+        let call_seq = Arc::new(AtomicUsize::new(0));
+        let os_registered = Arc::new(AtomicUsize::new(0));
+
+        {
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let overlap_violations = Arc::clone(&overlap_violations);
+            let call_seq = Arc::clone(&call_seq);
+            let os_registered = Arc::clone(&os_registered);
+            MockOsGuard::set_register_hook(Some(Arc::new(move |hwnd| {
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(active, Ordering::SeqCst);
+                if active != 1 {
+                    overlap_violations.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::yield_now();
+                let seq = call_seq.fetch_add(1, Ordering::SeqCst);
+                let ok = (seq + hwnd) % 3 != 1;
+                if ok {
+                    os_registered.store(hwnd, Ordering::SeqCst);
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                ok
+            })));
+        }
+
+        // Null HWND never enters OS registration or mutates tracked state.
+        assert!(!register_raw_mouse_for(0));
+        assert!(!clear_raw_input_hwnd(0));
+        assert_eq!(call_seq.load(Ordering::SeqCst), 0);
+
+        const HWNDS: [usize; 4] = [0x4101, 0x4202, 0x4303, 0x4404];
+        let barrier = Barrier::new(HWNDS.len());
+
+        // Phase 1: concurrent register_raw_mouse_for + clear_raw_input_hwnd across 4 threads.
+        std::thread::scope(|scope| {
+            for (idx, &my_hwnd) in HWNDS.iter().enumerate() {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for step in 0..96usize {
+                        let candidate = HWNDS[(idx + step) % HWNDS.len()];
+                        if step % 3 == 2 {
+                            let _ = clear_raw_input_hwnd(candidate);
+                        } else {
+                            let _ = register_raw_mouse_for(my_hwnd);
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(overlap_violations.load(Ordering::SeqCst), 0);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        let tracked_after_mixed = raw_input_hwnd();
+        assert!(
+            tracked_after_mixed == 0
+                || tracked_after_mixed == os_registered.load(Ordering::SeqCst)
+        );
+
+        // Phase 2: concurrent register_raw_mouse_for without clears must converge to the
+        // exact last successful OS registration target.
+        std::thread::scope(|scope| {
+            for &my_hwnd in &HWNDS {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..64 {
+                        let _ = register_raw_mouse_for(my_hwnd);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(overlap_violations.load(Ordering::SeqCst), 0);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        let final_os_target = os_registered.load(Ordering::SeqCst);
+        assert_ne!(final_os_target, 0);
+        assert_eq!(raw_input_hwnd(), final_os_target);
+
+        // Phase 3: clearing a non-owning HWND preserves the tracked target; clearing the
+        // active target resets it to 0.
+        let non_owner = HWNDS
+            .into_iter()
+            .find(|&h| h != final_os_target)
+            .unwrap();
+        assert!(!clear_raw_input_hwnd(non_owner));
+        assert_eq!(raw_input_hwnd(), final_os_target);
+        assert!(clear_raw_input_hwnd(final_os_target));
+        assert_eq!(raw_input_hwnd(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_raw_input_retarget_preserves_prior_capture_and_wm_input_ignores_non_owner() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const HWND_A: usize = 0x5101;
+        const HWND_B: usize = 0x5202;
+        let hwnd_a = HWND_A as windows_sys::Win32::Foundation::HWND;
+        let hwnd_b = HWND_B as windows_sys::Win32::Foundation::HWND;
+
+        // hwnd_a acquires capture cleanly.
+        assert!(handle_window_message(hwnd_a, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(mouse_captured());
+        assert!(owns_capture(HWND_A));
+        assert!(!owns_capture(HWND_B));
+        assert_eq!(raw_input_hwnd(), HWND_A);
+        assert_eq!(thread_hidden_by_hwnd(), HWND_A);
+        let _ = MockOsGuard::take_ops();
+
+        // Simulate RegisterRawInputDevices failing when attempting to transfer to hwnd_b.
+        MockOsGuard::set_register_result(false);
+        assert!(!set_capture(std::ptr::null_mut(), true));
+        assert!(!set_capture(hwnd_b, true));
+        // WM_LBUTTONDOWN on hwnd_b must NOT swallow the click or latch MB_LEFT on failure.
+        assert!(!handle_window_message(hwnd_b, wm::WM_LBUTTONDOWN, 1, 0));
+
+        assert!(mouse_captured());
+        assert!(owns_capture(HWND_A));
+        assert!(!owns_capture(HWND_B));
+        assert_eq!(capture_hwnd(), HWND_A);
+        assert_eq!(raw_input_hwnd(), HWND_A);
+        assert_eq!(thread_hidden_by_hwnd(), HWND_A);
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::RegisterRaw(HWND_B), MockOsOp::RegisterRaw(HWND_B)]
+        );
+
+        // WM_INPUT arriving on non-owner hwnd_b (or null HWND) is ignored while hwnd_a owns capture.
+        MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
+        RAW_DX.store(0, Ordering::Relaxed);
+        RAW_DY.store(0, Ordering::Relaxed);
+
+        assert!(!handle_window_message(hwnd_b, wm::WM_INPUT, 0, 0xCAFE));
+        assert!(!handle_window_message(
+            std::ptr::null_mut(),
+            wm::WM_INPUT,
+            0,
+            0xCAFE,
+        ));
+        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
+        assert_eq!(RAW_DY.load(Ordering::Relaxed), 0);
+
+        // WM_INPUT arriving on owning hwnd_a accumulates relative motion normally.
+        assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
+        assert_eq!(RAW_DX.load(Ordering::Relaxed), 18);
+        assert_eq!(RAW_DY.load(Ordering::Relaxed), -11);
+
+        // Also verify uncaptured click when RegisterRawInputDevices fails falls through unhandled.
+        assert!(!set_capture(hwnd_a, false));
+        let _ = MockOsGuard::take_ops();
+        assert!(!handle_window_message(hwnd_b, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(!mouse_captured());
+        assert_eq!(capture_hwnd(), 0);
+        assert_eq!(thread_hidden_by_hwnd(), 0);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(HWND_B)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disabled_mnk_releases_capture_only_for_owning_hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const HWND_A: usize = 0x6101;
+        const HWND_B: usize = 0x6202;
+        let hwnd_a = HWND_A as windows_sys::Win32::Foundation::HWND;
+        let hwnd_b = HWND_B as windows_sys::Win32::Foundation::HWND;
+
+        assert!(handle_window_message(hwnd_a, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(owns_capture(HWND_A));
+        assert_eq!(thread_hidden_by_hwnd(), HWND_A);
+        let _ = MockOsGuard::take_ops();
+
+        // Disable KB+M live: messages on non-owning hwnd_b must NOT drop hwnd_a's capture.
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!mnk_enabled());
+
+        assert!(!handle_window_message(hwnd_b, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd_b, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!handle_window_message(hwnd_b, wm::WM_ACTIVATE, 0, 0));
+        assert!(mouse_captured());
+        assert!(owns_capture(HWND_A));
+        assert_eq!(capture_hwnd(), HWND_A);
+        assert_eq!(thread_hidden_by_hwnd(), HWND_A);
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // A message on owning hwnd_a releases capture cleanly.
+        assert!(!handle_window_message(hwnd_a, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!owns_capture(HWND_A));
+        assert_eq!(capture_hwnd(), 0);
+        assert_eq!(thread_hidden_by_hwnd(), 0);
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
+        );
+    }
 }
