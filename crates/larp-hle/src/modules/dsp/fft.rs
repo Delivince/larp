@@ -132,7 +132,7 @@ pub(super) fn bit_reverse_swap(buf: &mut Spectrum, plan: &FftPlan) {
 }
 
 #[inline(always)]
-fn butterfly_block(
+pub(super) fn butterfly_block(
     ur: &mut [f32],
     ui: &mut [f32],
     vr: &mut [f32],
@@ -163,6 +163,129 @@ fn butterfly_block(
         ui[k] = ai + ti;
         vr[k] = ar - tr;
         vi[k] = ai - ti;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn butterfly_block_avx2_fma(
+    ur: &mut [f32],
+    ui: &mut [f32],
+    vr: &mut [f32],
+    vi: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_fmadd_ps, _mm256_fmsub_ps, _mm256_loadu_ps, _mm256_mul_ps,
+        _mm256_storeu_ps, _mm256_sub_ps,
+    };
+    let len = ur
+        .len()
+        .min(ui.len())
+        .min(vr.len())
+        .min(vi.len())
+        .min(wr.len())
+        .min(wi.len());
+    let mut k = 0usize;
+    while k + 8 <= len {
+        // SAFETY: `k + 8 <= len` for all six slices; unaligned AVX2 loads/stores permit arbitrary alignment.
+        unsafe {
+            let ar = _mm256_loadu_ps(ur.as_ptr().add(k));
+            let ai = _mm256_loadu_ps(ui.as_ptr().add(k));
+            let br = _mm256_loadu_ps(vr.as_ptr().add(k));
+            let bi = _mm256_loadu_ps(vi.as_ptr().add(k));
+            let cr = _mm256_loadu_ps(wr.as_ptr().add(k));
+            let ci = _mm256_loadu_ps(wi.as_ptr().add(k));
+            let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+            let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+            _mm256_storeu_ps(ur.as_mut_ptr().add(k), _mm256_add_ps(ar, tr));
+            _mm256_storeu_ps(ui.as_mut_ptr().add(k), _mm256_add_ps(ai, ti));
+            _mm256_storeu_ps(vr.as_mut_ptr().add(k), _mm256_sub_ps(ar, tr));
+            _mm256_storeu_ps(vi.as_mut_ptr().add(k), _mm256_sub_ps(ai, ti));
+        }
+        k += 8;
+    }
+    if k < len {
+        butterfly_block(
+            &mut ur[k..len],
+            &mut ui[k..len],
+            &mut vr[k..len],
+            &mut vi[k..len],
+            &wr[k..len],
+            &wi[k..len],
+        );
+    }
+}
+
+pub(super) fn accumulate_complex_mul_scalar(
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    ir: &[f32],
+    ii: &[f32],
+) {
+    let len = acc_re
+        .len()
+        .min(acc_im.len())
+        .min(xr.len())
+        .min(xi.len())
+        .min(ir.len())
+        .min(ii.len());
+    for b in 0..len {
+        let (xrv, xiv, irv, iiv) = (xr[b], xi[b], ir[b], ii[b]);
+        acc_re[b] += xrv * irv - xiv * iiv;
+        acc_im[b] += xrv * iiv + xiv * irv;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn accumulate_complex_mul_avx2_fma(
+    acc_re: &mut [f32],
+    acc_im: &mut [f32],
+    xr: &[f32],
+    xi: &[f32],
+    ir: &[f32],
+    ii: &[f32],
+) {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps};
+    let len = acc_re
+        .len()
+        .min(acc_im.len())
+        .min(xr.len())
+        .min(xi.len())
+        .min(ir.len())
+        .min(ii.len());
+    let mut b = 0usize;
+    while b + 8 <= len {
+        // SAFETY: `b + 8 <= len` for all six slices; unaligned AVX2 loads/stores permit arbitrary alignment.
+        unsafe {
+            let xrv = _mm256_loadu_ps(xr.as_ptr().add(b));
+            let xiv = _mm256_loadu_ps(xi.as_ptr().add(b));
+            let irv = _mm256_loadu_ps(ir.as_ptr().add(b));
+            let iiv = _mm256_loadu_ps(ii.as_ptr().add(b));
+            let mut are = _mm256_loadu_ps(acc_re.as_ptr().add(b));
+            let mut aim = _mm256_loadu_ps(acc_im.as_ptr().add(b));
+            are = _mm256_fmadd_ps(xrv, irv, are);
+            are = _mm256_fnmadd_ps(xiv, iiv, are);
+            aim = _mm256_fmadd_ps(xrv, iiv, aim);
+            aim = _mm256_fmadd_ps(xiv, irv, aim);
+            _mm256_storeu_ps(acc_re.as_mut_ptr().add(b), are);
+            _mm256_storeu_ps(acc_im.as_mut_ptr().add(b), aim);
+        }
+        b += 8;
+    }
+    if b < len {
+        accumulate_complex_mul_scalar(
+            &mut acc_re[b..len],
+            &mut acc_im[b..len],
+            &xr[b..len],
+            &xi[b..len],
+            &ir[b..len],
+            &ii[b..len],
+        );
     }
 }
 
@@ -207,11 +330,28 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     } else {
         &plan.fwd_twiddles
     };
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_fma =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
     for stage in 2..CFFT_LOG2 {
         let half = 1usize << stage;
         let step = half << 1;
         let wr = &tw.re[half..step];
         let wi = &tw.im[half..step];
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2_fma && half >= 8 {
+            for (rc, ic) in buf
+                .re
+                .chunks_exact_mut(step)
+                .zip(buf.im.chunks_exact_mut(step))
+            {
+                let (ur, vr) = rc.split_at_mut(half);
+                let (ui, vi) = ic.split_at_mut(half);
+                // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+                unsafe { butterfly_block_avx2_fma(ur, ui, vr, vi, wr, wi) };
+            }
+            continue;
+        }
         for (rc, ic) in buf
             .re
             .chunks_exact_mut(step)

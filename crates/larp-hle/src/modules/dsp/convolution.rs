@@ -1,9 +1,11 @@
 //! Partitioned overlap-save frequency-domain convolution for mono 1024-sample
 //! `chad.dll` reverb streams.
 
+#[cfg(target_arch = "x86_64")]
+use super::fft::accumulate_complex_mul_avx2_fma;
 use super::fft::{
-    CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
-    fft1024, pack_zero_padded_input, r2c_unpack,
+    CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, accumulate_complex_mul_scalar,
+    bit_reverse_swap, c2r_pack, fft_plan, fft1024, pack_zero_padded_input, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 
@@ -99,13 +101,35 @@ impl ConvolutionState {
                 self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2_fma =
+            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
         for k in 1..n {
             let x_part = &self.ring[ring_slot(head, n, k)];
             let ir_part = &self.ir_partitions[k];
-            for b in 0..HALF_BINS {
-                self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
-                self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2_fma {
+                // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+                unsafe {
+                    accumulate_complex_mul_avx2_fma(
+                        &mut self.fft_buf.re[..HALF_BINS],
+                        &mut self.fft_buf.im[..HALF_BINS],
+                        &x_part.re[..HALF_BINS],
+                        &x_part.im[..HALF_BINS],
+                        &ir_part.re[..HALF_BINS],
+                        &ir_part.im[..HALF_BINS],
+                    );
+                }
+                continue;
             }
+            accumulate_complex_mul_scalar(
+                &mut self.fft_buf.re[..HALF_BINS],
+                &mut self.fft_buf.im[..HALF_BINS],
+                &x_part.re[..HALF_BINS],
+                &x_part.im[..HALF_BINS],
+                &ir_part.re[..HALF_BINS],
+                &ir_part.im[..HALF_BINS],
+            );
         }
         self.ring_head = ring_next(head, n);
 
@@ -750,6 +774,78 @@ mod tests {
                 "partitions={num_partitions:2} median ({ROUNDS} alternating rounds): main_ref={ref_med:6.2} us/blk, scalar_r2c={scalar_med:6.2} us/blk (speedup={:.2}x)",
                 ref_med / scalar_med
             );
+        }
+    }
+
+    #[test]
+    fn avx2_fma_kernels_match_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            use super::super::fft::{butterfly_block, butterfly_block_avx2_fma};
+            let mut seed = 0x1234_5678_9abc_def0u64;
+            let mut next_f32 = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((seed >> 33) as i32) as f32) / (i32::MAX as f32)
+            };
+
+            for len in [0usize, 1, 7, 8, 13, 16, 64, HALF_BINS] {
+                let mut ur_s: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+                let mut ui_s: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+                let mut vr_s: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+                let mut vi_s: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+                let wr: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+                let wi: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+
+                let (mut ur_v, mut ui_v, mut vr_v, mut vi_v) =
+                    (ur_s.clone(), ui_s.clone(), vr_s.clone(), vi_s.clone());
+                butterfly_block(&mut ur_s, &mut ui_s, &mut vr_s, &mut vi_s, &wr, &wi);
+                // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+                unsafe {
+                    butterfly_block_avx2_fma(&mut ur_v, &mut ui_v, &mut vr_v, &mut vi_v, &wr, &wi);
+                }
+                for i in 0..len {
+                    assert!((ur_s[i] - ur_v[i]).abs() < 1e-5, "ur mismatch len={len} i={i}");
+                    assert!((ui_s[i] - ui_v[i]).abs() < 1e-5, "ui mismatch len={len} i={i}");
+                    assert!((vr_s[i] - vr_v[i]).abs() < 1e-5, "vr mismatch len={len} i={i}");
+                    assert!((vi_s[i] - vi_v[i]).abs() < 1e-5, "vi mismatch len={len} i={i}");
+                }
+
+                let mut acc_re_s: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+                let mut acc_im_s: Vec<f32> = (0..len).map(|_| next_f32()).collect();
+                let (mut acc_re_v, mut acc_im_v) = (acc_re_s.clone(), acc_im_s.clone());
+                accumulate_complex_mul_scalar(
+                    &mut acc_re_s,
+                    &mut acc_im_s,
+                    &ur_s,
+                    &ui_s,
+                    &wr,
+                    &wi,
+                );
+                // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+                unsafe {
+                    accumulate_complex_mul_avx2_fma(
+                        &mut acc_re_v,
+                        &mut acc_im_v,
+                        &ur_s,
+                        &ui_s,
+                        &wr,
+                        &wi,
+                    );
+                }
+                for i in 0..len {
+                    assert!(
+                        (acc_re_s[i] - acc_re_v[i]).abs() < 1e-5,
+                        "mac re mismatch len={len} i={i}"
+                    );
+                    assert!(
+                        (acc_im_s[i] - acc_im_v[i]).abs() < 1e-5,
+                        "mac im mismatch len={len} i={i}"
+                    );
+                }
+            }
         }
     }
 }
