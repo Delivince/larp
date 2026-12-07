@@ -322,10 +322,11 @@ mod sampler {
         }
         if crate::perf_flags::overlay_off_present() {
             // Made on the overlay's thread from a copy of the figures; shown
-            // unless the panel was put away or shown anew meanwhile.
+            // unless the panel was put away or shown anew meanwhile. With no
+            // such thread running, made here, as before it.
             let figures = s.clone();
             drop(held);
-            super::super::off_present(super::super::LANE_PANEL, move || {
+            let queued = super::super::off_present(super::super::LANE_PANEL, move || {
                 let panel = figures.panel().fit(figures.columns);
                 {
                     let mut held = lock();
@@ -339,6 +340,9 @@ mod sampler {
                 }
                 super::super::show_in_corner(panel);
             });
+            if let Err(job) = queued {
+                job();
+            }
             return;
         }
         let panel = s.panel().fit(s.columns);

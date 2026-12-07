@@ -261,6 +261,90 @@ type Job = Box<dyn FnOnce() + Send>;
 struct Worker {
     jobs: Mutex<[Option<Job>; LANES]>,
     wake: std::sync::Condvar,
+    /// The thread is running (set once; it does not stop).
+    up: AtomicBool,
+    /// When the last try at starting the thread failed, while it has not
+    /// started since; also serialises the tries.
+    failed: Mutex<Option<std::time::Instant>>,
+    /// How long after a failed try the next is made.
+    retry_after: std::time::Duration,
+}
+
+impl Worker {
+    const fn new(retry_after: std::time::Duration) -> Self {
+        Self {
+            jobs: Mutex::new([const { None }; LANES]),
+            wake: std::sync::Condvar::new(),
+            up: AtomicBool::new(false),
+            failed: Mutex::new(None),
+            retry_after,
+        }
+    }
+}
+
+/// The pause between tries at starting the overlay's thread.
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Starts the thread that runs `worker`'s jobs.
+fn spawn_thread(worker: &'static Worker) -> std::io::Result<()> {
+    std::thread::Builder::new().name("larp overlay".into()).spawn(move || {
+        loop {
+            let job = {
+                let mut jobs = worker.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = jobs.iter_mut().find_map(Option::take) {
+                        break job;
+                    }
+                    jobs = worker.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                PANICKED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// `worker` with its thread running, started (by `spawn`) if it is not,
+/// unless a try failed less than `retry_after` ago. None: it is not running.
+/// Once it runs, this is one load.
+fn running(worker: &'static Worker, spawn: fn(&'static Worker) -> std::io::Result<()>) -> Option<&'static Worker> {
+    if worker.up.load(Ordering::Acquire) {
+        return Some(worker);
+    }
+    let mut failed = worker.failed.lock().unwrap_or_else(|e| e.into_inner());
+    if worker.up.load(Ordering::Acquire) {
+        return Some(worker);
+    }
+    if failed.is_some_and(|at| at.elapsed() < worker.retry_after) {
+        return None;
+    }
+    match spawn(worker) {
+        Ok(()) => {
+            *failed = None;
+            worker.up.store(true, Ordering::Release);
+            Some(worker)
+        }
+        Err(e) => {
+            *failed = Some(std::time::Instant::now());
+            tracing::warn!(error = %e, "overlay: its thread could not be started; its work runs on the present until it can be");
+            None
+        }
+    }
+}
+
+/// [`off_present`] on `worker`, its thread started by `spawn`.
+fn offer<F: FnOnce() + Send + 'static>(
+    worker: &'static Worker,
+    spawn: fn(&'static Worker) -> std::io::Result<()>,
+    lane: usize,
+    job: F,
+) -> Result<(), F> {
+    let Some(worker) = running(worker, spawn) else { return Err(job) };
+    worker.jobs.lock().unwrap_or_else(|e| e.into_inner())[lane % LANES] = Some(Box::new(job));
+    worker.wake.notify_one();
+    Ok(())
 }
 
 /// Runs `job` on the overlay's own thread, off the present
@@ -268,42 +352,14 @@ struct Worker {
 /// drawing a panel. A lane holds one job waiting at most: a job given while
 /// another of its lane waits takes its place (only the newest panel is
 /// worth making), so nothing piles up however far the thread falls behind.
-/// A job that panics is caught there and the thread goes on. `false`:
-/// the thread could not be started, and `job` is dropped, not run here
-/// (the panel stops changing; the present never takes the work on).
-pub(crate) fn off_present(lane: usize, job: impl FnOnce() + Send + 'static) -> bool {
-    static WORKER: std::sync::OnceLock<Option<&'static Worker>> = std::sync::OnceLock::new();
-    let worker = WORKER.get_or_init(|| {
-        let worker: &'static Worker =
-            Box::leak(Box::new(Worker { jobs: Mutex::new([const { None }; LANES]), wake: std::sync::Condvar::new() }));
-        let started = std::thread::Builder::new().name("larp overlay".into()).spawn(move || {
-            loop {
-                let job = {
-                    let mut jobs = worker.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if let Some(job) = jobs.iter_mut().find_map(Option::take) {
-                            break job;
-                        }
-                        jobs = worker.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                    PANICKED.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        });
-        match started {
-            Ok(_) => Some(worker),
-            Err(e) => {
-                tracing::warn!(error = %e, "overlay: its thread could not be started; the panel is not made anew");
-                None
-            }
-        }
-    });
-    let Some(worker) = worker else { return false };
-    worker.jobs.lock().unwrap_or_else(|e| e.into_inner())[lane % LANES] = Some(Box::new(job));
-    worker.wake.notify_one();
-    true
+/// A job that panics is caught there and the thread goes on; that is no
+/// reason to run anything on the present. `Err(job)`: the thread is not
+/// running (it could not be started; the next try comes a second after a
+/// failed one, so a failure does not last) and `job` was not run: the
+/// caller does the work itself, on the present, as before the thread.
+pub(crate) fn off_present<F: FnOnce() + Send + 'static>(lane: usize, job: F) -> Result<(), F> {
+    static WORKER: Worker = Worker::new(RETRY_AFTER);
+    offer(&WORKER, spawn_thread, lane, job)
 }
 
 /// Jobs of the overlay's thread that panicked (caught; the thread goes on).
@@ -1121,11 +1177,12 @@ mod copy {
                 }
             };
             let have = ready.as_ref().map_or(d.number, |r| r.number);
+            let mut made = ready.map(|r| (r.number, r.picture, r.inset, Some(r.encoded)));
             if number_at(place).is_some_and(|n| n != have)
                 && !MAKING[place as usize].swap(true, std::sync::atomic::Ordering::AcqRel)
             {
                 // Clears the flag however the job ends: done, panicked, or
-                // dropped unrun (put in place, or no thread).
+                // dropped unrun (put in place, or given back).
                 struct Making(Place);
                 impl Drop for Making {
                     fn drop(&mut self) {
@@ -1133,7 +1190,7 @@ mod copy {
                     }
                 }
                 let making = Making(place);
-                super::off_present(super::lane_picture(place), move || {
+                let queued = super::off_present(super::lane_picture(place), move || {
                     let _making = making;
                     let made = picture(place, 0, (width, height), (fx, fy), |p| draw_panel(place, p, width, height, (fx, fy)));
                     if let Some((number, picture, inset)) = made {
@@ -1145,8 +1202,17 @@ mod copy {
                             Some(Ready { output, number, picture, inset, encoded });
                     }
                 });
+                if let Err(job) = queued {
+                    // The overlay's thread is not running: drawn here, as
+                    // before the thread (newer than any picture it left).
+                    // The job's drop clears `MAKING`.
+                    drop(job);
+                    made = picture(place, d.number, (width, height), (fx, fy), |p| draw_panel(place, p, width, height, (fx, fy)))
+                        .map(|(number, picture, inset)| (number, picture, inset, None))
+                        .or(made);
+                }
             }
-            ready.map(|r| (r.number, r.picture, r.inset, Some(r.encoded)))
+            made
         } else {
             picture(place, d.number, (width, height), (fx, fy), |p| draw_panel(place, p, width, height, (fx, fy)))
                 .map(|(number, picture, inset)| (number, picture, inset, None))
@@ -1274,7 +1340,7 @@ mod tests {
     #[test]
     fn off_present_runs_a_job_off_the_caller() {
         let (to, from) = std::sync::mpsc::channel();
-        assert!(super::off_present(RUNS, move || to.send(std::thread::current().id()).expect("receiver alive")));
+        assert!(super::off_present(RUNS, move || to.send(std::thread::current().id()).expect("receiver alive")).is_ok());
         let ran_on = from.recv_timeout(WAIT).expect("the job ran");
         assert_ne!(ran_on, std::thread::current().id());
     }
@@ -1288,12 +1354,12 @@ mod tests {
         assert!(super::off_present(HOLD, move || {
             started.send(()).expect("receiver alive");
             let _ = held.recv_timeout(WAIT);
-        }));
+        }).is_ok());
         has_started.recv_timeout(WAIT).expect("the holding job started");
         let (to, from) = std::sync::mpsc::channel();
         for i in 0..5 {
             let to = to.clone();
-            assert!(super::off_present(BURST, move || to.send(i).expect("receiver alive")));
+            assert!(super::off_present(BURST, move || to.send(i).expect("receiver alive")).is_ok());
         }
         drop(to);
         hold.send(()).expect("the holding job waits");
@@ -1304,13 +1370,55 @@ mod tests {
     #[test]
     fn off_present_goes_on_after_a_job_panics() {
         let before = super::PANICKED.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(super::off_present(PANICS, || panic!("a job that panics (expected by the test)")));
+        assert!(super::off_present(PANICS, || panic!("a job that panics (expected by the test)")).is_ok());
         let (to, from) = std::sync::mpsc::channel();
         // (A higher lane: the panicking job runs first.)
-        assert!(super::off_present(AFTER_PANIC, move || to.send(std::thread::current().id()).expect("receiver alive")));
+        assert!(super::off_present(AFTER_PANIC, move || to.send(std::thread::current().id()).expect("receiver alive")).is_ok());
         let ran_on = from.recv_timeout(WAIT).expect("a job after the panic ran");
         assert_ne!(ran_on, std::thread::current().id(), "the job after the panic ran on the caller");
         assert!(super::PANICKED.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
+
+    /// A start of the thread that fails.
+    fn no_thread(_: &'static super::Worker) -> std::io::Result<()> {
+        Err(std::io::Error::other("no thread (the test's)"))
+    }
+
+    #[test]
+    fn off_present_gives_the_job_back_when_the_thread_is_not_running() {
+        // A worker of the test's own, not to touch the one the others share.
+        static WORKER: super::Worker = super::Worker::new(std::time::Duration::from_secs(3600));
+        let (to, from) = std::sync::mpsc::channel();
+        let given = move || to.send(std::thread::current().id()).expect("receiver alive");
+        let Err(job) = super::offer(&WORKER, no_thread, 0, given) else { panic!("a job queued with no thread") };
+        assert!(from.try_recv().is_err(), "the job ran though it was given back");
+        // The caller runs it, as it was done before the thread.
+        job();
+        assert_eq!(from.try_recv(), Ok(std::thread::current().id()));
+        // Within the pause no new try is made, whatever starts the thread.
+        let (to, from) = std::sync::mpsc::channel::<()>();
+        assert!(super::offer(&WORKER, super::spawn_thread, 0, move || drop(to)).is_err());
+        assert!(!WORKER.up.load(std::sync::atomic::Ordering::Acquire), "a try was made within the pause");
+        assert!(from.try_recv().is_err());
+    }
+
+    #[test]
+    fn off_present_starts_the_thread_on_a_try_after_a_failed_one() {
+        static WORKER: super::Worker = super::Worker::new(std::time::Duration::ZERO);
+        let (to, from) = std::sync::mpsc::channel();
+        let sent = to.clone();
+        assert!(super::offer(&WORKER, no_thread, 0, move || drop(sent)).is_err());
+        assert!(!WORKER.up.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            super::offer(&WORKER, super::spawn_thread, 0, move || {
+                to.send(std::thread::current().id()).expect("receiver alive")
+            })
+            .is_ok()
+        );
+        let ran_on = from.recv_timeout(WAIT).expect("the job ran");
+        assert_ne!(ran_on, std::thread::current().id());
+        // Running, it is not started again: a start that fails is not called.
+        assert!(super::offer(&WORKER, no_thread, 0, || ()).is_ok());
     }
 
     fn row(spans: &[(u16, &str)]) -> Row {
