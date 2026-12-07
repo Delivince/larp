@@ -7,18 +7,22 @@
 //! output buffer). Activation hands back a status block whose second word is
 //! the ticket of the last completed command and whose fourth is its result;
 //! the title checks it one block later and treats a late command as an
-//! overrun. Commands complete when submitted here.
+//! overrun.
 //!
-//! Mono 1024-sample convolution streams are computed on the CPU using
-//! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
-//! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
-//! channel counts, or block sizes output silence.
+//! Mono 1024-sample convolution streams are computed asynchronously on a small
+//! DSP worker pool using partitioned frequency-domain convolution
+//! ([`convolution`]) with a 1024-point real-to-complex and complex-to-real FFT
+//! ([`fft`]), so the title's audio mixer thread is not blocked on FFT
+//! convolution. Unsupported stream kinds, channel counts, or block sizes
+//! output silence.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 mod convolution;
 mod fft;
@@ -39,9 +43,140 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
 
+struct DspPool {
+    sched: Mutex<DspSched>,
+    cv: Condvar,
+}
+
+struct DspSched {
+    ready: VecDeque<Arc<StreamInner>>,
+    idle_workers: usize,
+    shutdown: bool,
+}
+
+impl DspPool {
+    fn new(worker_count: usize) -> (Arc<Self>, Vec<JoinHandle<()>>) {
+        let pool = Arc::new(Self {
+            sched: Mutex::new(DspSched {
+                ready: VecDeque::new(),
+                idle_workers: 0,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(worker_count);
+        for i in 0..worker_count {
+            let p = Arc::clone(&pool);
+            match std::thread::Builder::new()
+                .name(format!("larp DSP {i}"))
+                .spawn(move || dsp_worker(p))
+            {
+                Ok(h) => workers.push(h),
+                Err(e) => {
+                    tracing::warn!(%e, worker = i, "failed to spawn DSP worker thread");
+                }
+            }
+        }
+        (pool, workers)
+    }
+
+    fn enqueue(&self, stream: Arc<StreamInner>) {
+        let mut sched = self.sched.lock().unwrap_or_else(|e| e.into_inner());
+        sched.ready.push_back(stream);
+        if sched.idle_workers > 0 {
+            self.cv.notify_one();
+        }
+    }
+}
+
+fn dsp_worker(pool: Arc<DspPool>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: raising this worker's own priority above normal (below the
+        // title's time-critical mixer) so reverb blocks complete well within
+        // the 21.3 ms 1-block pipeline budget.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
+    loop {
+        let stream = {
+            let mut sched = pool.sched.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(s) = sched.ready.pop_front() {
+                    break s;
+                }
+                if sched.shutdown {
+                    return;
+                }
+                sched.idle_workers += 1;
+                sched = pool.cv.wait(sched).unwrap_or_else(|e| e.into_inner());
+                sched.idle_workers -= 1;
+            }
+        };
+
+        let job = {
+            let mut st = stream.state.lock().unwrap_or_else(|e| e.into_inner());
+            match st.pending.pop_front() {
+                Some(job) => job,
+                None => {
+                    st.running = false;
+                    stream.idle_cv.notify_all();
+                    continue;
+                }
+            }
+        };
+
+        if job.output != 0 {
+            if let Some(input) = job.input.as_deref() {
+                let mut conv_guard = stream.convolution.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(conv) = conv_guard.as_mut() {
+                    // SAFETY: `job.output` is the title's output buffer for this
+                    // mono 1024-sample convolution block, valid until completion.
+                    let output = unsafe {
+                        std::slice::from_raw_parts_mut(job.output as *mut f32, BLOCK_SIZE)
+                    };
+                    conv.process(input, output, job.gains);
+                }
+            } else if job.silence_samples > 0 {
+                // SAFETY: the title's output buffer holds `silence_samples` f32s.
+                unsafe {
+                    std::ptr::write_bytes(job.output as *mut f32, 0, job.silence_samples);
+                }
+            }
+        }
+
+        // SAFETY: `stream.status` stays allocated until `StreamInner::drop`,
+        // which only runs after `XDspDeactivate` waits for `idle_cv`.
+        // The release fence ensures output samples are visible before `completed`.
+        unsafe {
+            std::ptr::write_volatile(&mut (*stream.status).result, S_OK);
+            fence(Ordering::Release);
+            std::ptr::write_volatile(&mut (*stream.status).completed, job.ticket);
+        }
+
+        let requeue = {
+            let mut st = stream.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.pending.is_empty() {
+                st.running = false;
+                stream.idle_cv.notify_all();
+                false
+            } else {
+                true
+            }
+        };
+        if requeue {
+            pool.enqueue(stream);
+        }
+    }
+}
+
 pub struct Dsp {
     max_streams: u32,
     active: Mutex<u32>,
+    pool: Arc<DspPool>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 /// What activation describes.
@@ -64,12 +199,54 @@ pub struct Status {
     result: HRESULT,
 }
 
+struct DspJob {
+    ticket: u32,
+    gains: [f32; 2],
+    /// Defensively copied input block for mono 1024-sample convolution.
+    input: Option<Box<[f32; BLOCK_SIZE]>>,
+    /// Title output pointer stored as `usize` so `DspJob` is `Send`.
+    output: usize,
+    silence_samples: usize,
+}
+
+struct StreamQueueState {
+    pending: VecDeque<DspJob>,
+    running: bool,
+}
+
+struct StreamInner {
+    /// Heap-allocated `Status` block owned by `StreamInner`; raw pointer avoids
+    /// `&mut` aliasing while the title polls `completed` concurrently.
+    status: *mut Status,
+    /// Dedicated convolution state; only touched by the single worker that owns
+    /// `state.running == true` (never contended with `XDspSubmitCommand`).
+    convolution: Mutex<Option<ConvolutionState>>,
+    state: Mutex<StreamQueueState>,
+    idle_cv: Condvar,
+}
+
+// SAFETY: `status` is heap-allocated and accessed via volatile operations with
+// a release fence before `completed` and freed only after workers drain.
+unsafe impl Send for StreamInner {}
+unsafe impl Sync for StreamInner {}
+
+impl Drop for StreamInner {
+    fn drop(&mut self) {
+        // SAFETY: allocated with `Box::into_raw` in `XDspActivate`; all workers
+        // and the title have finished with `status` by the time `StreamInner` drops.
+        unsafe { drop(Box::from_raw(self.status)) };
+    }
+}
+
 pub struct Stream {
     dsp: *mut Dsp,
+    pool: Arc<DspPool>,
     frames: u32,
     channels: u32,
-    status: Box<Status>,
-    convolution: Option<ConvolutionState>,
+    has_convolution: bool,
+    has_workers: bool,
+    next_ticket: u32,
+    inner: Arc<StreamInner>,
 }
 
 /// One block of work.
@@ -100,16 +277,21 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     if out.is_null() {
         return E_POINTER;
     }
+    let worker_count = (max_streams as usize).clamp(1, 2);
+    let (pool, workers) = DspPool::new(worker_count);
     tracing::debug!(
         base_length,
         ir_seconds,
         max_streams,
         max_channels,
+        workers = workers.len(),
         "audio DSP: connected"
     );
     let dsp = Box::new(Dsp {
         max_streams,
         active: Mutex::new(0),
+        pool,
+        workers,
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
@@ -122,7 +304,15 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     }
     // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected
     // once, after its streams.
-    drop(unsafe { Box::from_raw(dsp) });
+    let dsp = unsafe { Box::from_raw(dsp) };
+    {
+        let mut sched = dsp.pool.sched.lock().unwrap_or_else(|e| e.into_inner());
+        sched.shutdown = true;
+    }
+    dsp.pool.cv.notify_all();
+    for worker in dsp.workers {
+        let _ = worker.join();
+    }
     S_OK
 }
 
@@ -163,7 +353,7 @@ pub extern "system" fn XDspActivate(
         channels,
         "audio DSP stream: activated"
     );
-    {
+    let (pool, has_workers) = {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
         let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -171,22 +361,38 @@ pub extern "system" fn XDspActivate(
             return E_OUTOFMEMORY;
         }
         *active += 1;
-    }
+        (Arc::clone(&dsp.pool), !dsp.workers.is_empty())
+    };
+    let convolution = ConvolutionState::from_desc(desc);
+    let has_convolution = convolution.is_some();
+    let status_ptr = Box::into_raw(Box::new(Status {
+        submitted: 0,
+        completed: 0,
+        reserved: 0,
+        result: S_OK,
+    }));
+    let inner = Arc::new(StreamInner {
+        status: status_ptr,
+        convolution: Mutex::new(convolution),
+        state: Mutex::new(StreamQueueState {
+            pending: VecDeque::new(),
+            running: false,
+        }),
+        idle_cv: Condvar::new(),
+    });
     let new = Box::new(Stream {
         dsp,
+        pool,
         frames: desc.frames,
         channels: desc.channels,
-        status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
-        }),
-        convolution: ConvolutionState::from_desc(desc),
+        has_convolution,
+        has_workers,
+        next_ticket: 0,
+        inner,
     });
     // SAFETY: checked non-null.
     unsafe {
-        status.write(&*new.status);
+        status.write(status_ptr.cast_const());
         stream.write(Box::into_raw(new));
     }
     S_OK
@@ -198,6 +404,17 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
+    // Drain any in-flight DSP worker jobs before freeing the stream and its Status.
+    {
+        let mut st = stream.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.pending.is_empty() || st.running {
+            st = stream
+                .inner
+                .idle_cv
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
@@ -205,7 +422,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 }
 
 /// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// runs asynchronously on the DSP worker pool; unsupported modes write silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -216,35 +433,101 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
-    if !command.output.is_null() {
-        if let Some(conv) = stream.convolution.as_mut()
-            && !command.input.is_null()
-        {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
-            conv.process(input, output, command.gains);
+
+    let next = stream.next_ticket.wrapping_add(1);
+    stream.next_ticket = next;
+    // SAFETY: `status` stays allocated until `XDspDeactivate` finishes.
+    unsafe {
+        std::ptr::write_volatile(&mut (*stream.inner.status).submitted, next);
+    }
+
+    let use_async_conv = stream.has_convolution
+        && stream.has_workers
+        && !command.output.is_null()
+        && !command.input.is_null();
+
+    if use_async_conv {
+        let mut input_copy = Box::new([0.0f32; BLOCK_SIZE]);
+        // SAFETY: mono 1024-sample convolution stream; title provides one `BLOCK_SIZE` block.
+        let src = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) };
+        input_copy.copy_from_slice(src);
+        let job = DspJob {
+            ticket: next,
+            gains: command.gains,
+            input: Some(input_copy),
+            output: command.output as usize,
+            silence_samples: 0,
+        };
+        let need_sched = {
+            let mut st = stream.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending.push_back(job);
+            if !st.running {
+                st.running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if need_sched {
+            stream.pool.enqueue(Arc::clone(&stream.inner));
+        }
+    } else {
+        // Check if this stream already has async work in flight; if so, queue
+        // completion behind it so `status.completed` never overtakes an earlier ticket.
+        let queued_behind = if stream.has_workers {
+            let mut st = stream.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.running || !st.pending.is_empty() {
+                let silence_samples = if command.output.is_null() {
+                    0
+                } else {
+                    (stream.frames * stream.channels) as usize
+                };
+                st.pending.push_back(DspJob {
+                    ticket: next,
+                    gains: command.gains,
+                    input: None,
+                    output: command.output as usize,
+                    silence_samples,
+                });
+                true
+            } else {
+                false
+            }
         } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+            false
+        };
+
+        if !queued_behind {
+            if !command.output.is_null() {
+                if stream.has_convolution && !command.input.is_null() {
+                    let mut conv_guard =
+                        stream.inner.convolution.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(conv) = conv_guard.as_mut() {
+                        // SAFETY: mono 1024-sample convolution stream.
+                        let (input, output) = unsafe {
+                            (
+                                std::slice::from_raw_parts(command.input, BLOCK_SIZE),
+                                std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
+                            )
+                        };
+                        conv.process(input, output, command.gains);
+                    }
+                } else {
+                    let samples = (stream.frames * stream.channels) as usize;
+                    // SAFETY: the title's output buffer holds one block of the stream.
+                    unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+                }
+            }
+            // SAFETY: the status block is read by title code on other threads;
+            // the release fence ensures output samples are visible before `completed`.
+            unsafe {
+                std::ptr::write_volatile(&mut (*stream.inner.status).result, S_OK);
+                fence(Ordering::Release);
+                std::ptr::write_volatile(&mut (*stream.inner.status).completed, next);
+            }
         }
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads; the
-    // release fence ensures output samples are visible before `completed`.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        fence(Ordering::Release);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -286,6 +569,23 @@ pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> St
 mod tests {
     use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
+
+    fn wait_for_completion(status_ptr: *const Status, expected_ticket: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            // SAFETY: `status_ptr` stays valid until `XDspDeactivate`.
+            let completed = unsafe { std::ptr::read_volatile(&(*status_ptr).completed) };
+            if completed >= expected_ticket {
+                fence(Ordering::Acquire);
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for DSP ticket {expected_ticket}"
+            );
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn unsupported_modes_output_silence_and_publish_completion() {
@@ -377,6 +677,7 @@ mod tests {
         let mut ticket = 0u32;
         assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
         assert_eq!(ticket, 1);
+        wait_for_completion(status_ptr, 1);
 
         // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
         let status = unsafe { &*status_ptr };
@@ -396,6 +697,69 @@ mod tests {
                 (sample - expected).abs() < 1e-5,
                 "sample {i}: {sample} vs {expected}"
             );
+        }
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn async_convolution_publishes_completion_and_matches_sync() {
+        let mut ir = vec![0.0f32; 4 * FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[FFT_SIZE + 2 * 7] = 0.5;
+        ir[2 * FFT_SIZE + 2 * 11] = -0.25;
+
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut ref_conv = ConvolutionState::from_desc(&desc).expect("reference convolution");
+
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                2,
+                8,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        for (i, s) in input.iter_mut().enumerate() {
+            *s = ((i as f32) * 0.13).sin() * 0.5;
+        }
+        let mut out_async = vec![0.0f32; BLOCK_SIZE];
+        let mut out_sync = vec![0.0f32; BLOCK_SIZE];
+
+        for block in 1u32..=5 {
+            let gains = [0.25 * block as f32, 0.25 * (block + 1) as f32];
+            ref_conv.process(&input, &mut out_sync, gains);
+            let cmd = Command {
+                gains,
+                input: input.as_ptr(),
+                output: out_async.as_mut_ptr(),
+                reserved: 0,
+            };
+            let mut ticket = 0u32;
+            assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+            assert_eq!(ticket, block);
+            wait_for_completion(status_ptr, block);
+
+            for i in 0..BLOCK_SIZE {
+                assert!(
+                    (out_async[i] - out_sync[i]).abs() < 1e-6,
+                    "block {block} sample {i}: async={} sync={}",
+                    out_async[i],
+                    out_sync[i]
+                );
+            }
         }
 
         assert_eq!(XDspDeactivate(stream), S_OK);
