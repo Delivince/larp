@@ -70,6 +70,26 @@ class FrameTests(unittest.TestCase):
             with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "line 1"):
                 list(frame_report.windows([line]))
 
+    def test_cli_preserves_dotted_output_stems(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            log = root / "run.log"
+            log.write_text(
+                "2026-01-01T00:00:01Z times between presents over 2 frames: "
+                "median 10, 95th percentile 12, longest 15\n"
+                "100 fps, 10 ms/frame, 8 draws/frame; dropped per frame: 0\n",
+                encoding="utf-8",
+            )
+            args = [sys.executable, frame_report.__file__, log,
+                    "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"]
+            for stem in ("build-1.2.1", "build-1.2.2"):
+                subprocess.run([*args, root / stem], check=True, capture_output=True)
+                for ext in (".csv", ".json"):
+                    self.assertTrue((root / (stem + ext)).is_file())
+            repeat = subprocess.run([*args, root / stem], capture_output=True, text=True)
+            self.assertEqual(repeat.returncode, 2)
+            self.assertIn("Choose a new output name", repeat.stderr)
+
     def test_cli_rejects_invalid_intervals_before_writing(self):
         start = "2026-01-01T00:00:00Z"
         with tempfile.TemporaryDirectory() as folder:
@@ -89,6 +109,31 @@ class FrameTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertIn(message, result.stderr)
             self.assertEqual(list(Path(folder).iterdir()), [log])
+
+    def test_card_memory_is_recorded_and_peak_usage_is_reported(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 60 frames: median 16, 95th percentile 20, longest 24",
+            "60 fps, 16.7 ms/frame, 4000 draws/frame; dropped per frame: 0",
+            "card memory, the system's count: the card's own in use 4096 MB of a budget of 8192 MB, the PC's shared with the card in use 512 MB of 16384 MB",
+            "2026-01-01T00:00:02Z times between presents over 60 frames: median 17, 95th percentile 21, longest 25",
+            "59 fps, 16.9 ms/frame, 4100 draws/frame; dropped per frame: 0",
+            "card memory, the system's count: the card's own in use 7168 MB of a budget of 8192 MB, the PC's shared with the card in use 1024 MB of 16384 MB",
+            "2026-01-01T00:00:04Z times between presents over 60 frames: median 18, 95th percentile 22, longest 26",
+            "58 fps, 17.2 ms/frame, 4200 draws/frame; dropped per frame: 0",
+        ]
+        rows = list(frame_report.windows(lines))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["vram_used_mb"], 4096)
+        self.assertEqual(rows[1]["shared_used_mb"], 1024)
+        self.assertNotIn("vram_used_mb", rows[2])
+
+        result = frame_report.summarize(rows)
+        self.assertEqual(result["peak_vram_used_mb"], 7168)
+        self.assertEqual(result["peak_vram_budget_percent"], 87.5)
+        self.assertEqual(result["peak_shared_used_mb"], 1024)
+        self.assertEqual(result["peak_shared_budget_percent"], 6.25)
+        self.assertEqual(result["coverage"]["vram_used_mb"], 2)
+        self.assertEqual(result["coverage"]["shared_used_mb"], 2)
 
 
 if __name__ == "__main__":
