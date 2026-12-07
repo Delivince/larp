@@ -241,6 +241,7 @@ mod sampler {
     const PRESENT_SAMPLES: usize = 5;
 
     /// What the panel is made from, kept while it shows.
+    #[derive(Clone)]
     pub(super) struct Sampler {
         /// The [`session`] it was started in: shown again, it starts anew.
         session: u32,
@@ -318,6 +319,27 @@ mod sampler {
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
+        }
+        if crate::perf_flags::overlay_off_present() {
+            // Made on the overlay's thread from a copy of the figures; shown
+            // unless the panel was put away or shown anew meanwhile.
+            let figures = s.clone();
+            drop(held);
+            super::super::off_present(move || {
+                let panel = figures.panel().fit(figures.columns);
+                {
+                    let mut held = lock();
+                    let t = TOGGLES.load(Ordering::Acquire);
+                    match held.as_mut() {
+                        Some(s) if Size::of(t) == Size::Medium && s.session == figures.session => {
+                            s.columns = s.columns.max(panel.columns);
+                        }
+                        _ => return,
+                    }
+                }
+                super::super::show_in_corner(panel);
+            });
+            return;
         }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
