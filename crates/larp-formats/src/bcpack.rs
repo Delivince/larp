@@ -97,6 +97,20 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    /// Per model, `(start[m][1..9] - 1) ^ 0x8000` for signed 16-bit SIMD
+    /// bucket comparisons across all 16 lanes at once.
+    #[cfg(target_arch = "x86_64")]
+    simd_start_m1_bias: [[u16; 8]; MODELS],
+    /// Indexed by `(model << 4) | bucket`: low 16 bits = effective start
+    /// (`1` for bucket 0, `start[m][b]` for `b > 0`), high 16 bits = effective
+    /// frequency (`freq[m][0] - 1` for bucket 0, `freq[m][b]` for `b > 0`).
+    #[cfg(target_arch = "x86_64")]
+    simd_start_freq: Box<[u32; MODELS * 16]>,
+    /// Indexed by `(model << 4) | bucket`: `0` for bucket 0, `1` sentinel when
+    /// `b > 0 && freq[m][b] == 1` (since `ceil(2^32 / freq) >= 65538` for all
+    /// `freq >= 2`), otherwise `recip[m][b] as u32`.
+    #[cfg(target_arch = "x86_64")]
+    simd_recip: Box<[u32; MODELS * 16]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -155,6 +169,12 @@ impl Tables {
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_start_m1_bias = [[0u16; 8]; MODELS];
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_start_freq = Box::new([0u32; MODELS * 16]);
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_recip = Box::new([0u32; MODELS * 16]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
                 *f = u32::from(r.u16());
@@ -177,6 +197,24 @@ impl Tables {
             for (window, b) in bucket[m].iter_mut().enumerate() {
                 let first = (window as u32) << 8;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                for k in 0..8 {
+                    simd_start_m1_bias[m][k] = ((start[m][k + 1] - 1) as u16) ^ 0x8000;
+                }
+                let base = m << 4;
+                // Bucket 0: effective start = 1, effective freq = freq[0] - 1, recip = 0.
+                simd_start_freq[base] = 1 | ((freq[m][0] - 1) << 16);
+                simd_recip[base] = 0;
+                for b in 1..used {
+                    simd_start_freq[base + b] = start[m][b] | (freq[m][b] << 16);
+                    simd_recip[base + b] = if freq[m][b] == 1 {
+                        1
+                    } else {
+                        recip[m][b] as u32
+                    };
+                }
             }
         }
         let rank1 = r.bytes();
@@ -263,6 +301,12 @@ impl Tables {
             start,
             bucket,
             recip,
+            #[cfg(target_arch = "x86_64")]
+            simd_start_m1_bias,
+            #[cfg(target_arch = "x86_64")]
+            simd_start_freq,
+            #[cfg(target_arch = "x86_64")]
+            simd_recip,
             rank1,
             rank3a,
             rank3c,
@@ -319,8 +363,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         records.clear();
         records.resize(blocks * stride, 0);
         let res = (|| {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            lanes_decode(tables, widths, per, blocks, src, &mut records)?;
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
@@ -520,6 +563,859 @@ fn lanes(
     Ok(())
 }
 
+/// Decodes `src` into `records` using runtime-dispatched AVX-512 / AVX2 SIMD
+/// when available, falling back to [`lanes`] on other CPUs.
+fn lanes_decode(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    records: &mut [u8],
+) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::incompatible_msrv)]
+    // AVX-512 intrinsics stabilized in 1.89; toolchain is 1.98.1.
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
+            // SAFETY: CPU feature support was checked immediately above.
+            return unsafe { simd::lanes_avx512(t, widths, per, blocks, src, records) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was checked immediately above.
+            return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) };
+        }
+    }
+    let mut next = src.iter().copied();
+    lanes(t, widths, per, blocks, |_| next.next(), records)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    use super::{Error, LOW, ROUND_BYTES, Tables};
+
+    #[repr(C, align(64))]
+    struct Align64<T>(T);
+
+    /// Base symbol of each bucket: `[0, 1, 2, 4, 8, 16, 32, 64, 128, ...]`.
+    const BASE_SYM_LUT: [u8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0];
+
+    /// For each 8-bit mask `m`, `EXPAND_SHUF[m][i]` gives the contiguous source
+    /// byte index `popcnt(m & ((1 << i) - 1))` when bit `i` is set, else `0x80`.
+    const EXPAND_SHUF: [[u8; 8]; 256] = {
+        let mut table = [[0x80u8; 8]; 256];
+        let mut m = 0usize;
+        while m < 256 {
+            let mut idx = 0u8;
+            let mut i = 0usize;
+            while i < 8 {
+                if (m >> i) & 1 != 0 {
+                    table[m][i] = idx;
+                    idx += 1;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        table
+    };
+
+    /// For each 8-bit mask `m`, `EXPAND_BLEND[m][i]` is `0xFF` when bit `i` is
+    /// set and `0x00` when clear (for `vblendvb` / byte masking).
+    const EXPAND_BLEND: [[u8; 8]; 256] = {
+        let mut table = [[0u8; 8]; 256];
+        let mut m = 0usize;
+        while m < 256 {
+            let mut i = 0usize;
+            while i < 8 {
+                if (m >> i) & 1 != 0 {
+                    table[m][i] = 0xff;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        table
+    };
+
+    #[inline(always)]
+    fn schedule_take(want: u16, src_rem: usize) -> (usize, u16, u16) {
+        let total_wants = want.count_ones() as usize;
+        if total_wants <= ROUND_BYTES && total_wants <= src_rem {
+            return (total_wants, want, 0);
+        }
+        let can_take = total_wants.min(ROUND_BYTES).min(src_rem);
+        let mut take = 0u16;
+        let mut rem = want;
+        for _ in 0..can_take {
+            let lowbit = rem & rem.wrapping_neg();
+            take |= lowbit;
+            rem ^= lowbit;
+        }
+        let overflow = if can_take == ROUND_BYTES && total_wants > ROUND_BYTES {
+            want ^ take
+        } else {
+            0
+        };
+        (can_take, take, overflow)
+    }
+
+    #[inline(always)]
+    fn read_u64_tail(src: &[u8], src_pos: usize) -> u64 {
+        if src_pos + 8 <= src.len() {
+            // SAFETY: checked `src_pos + 8 <= src.len()`.
+            unsafe { src.as_ptr().add(src_pos).cast::<u64>().read_unaligned() }
+        } else {
+            let mut tmp = [0u8; 8];
+            let rem = src.len() - src_pos;
+            tmp[..rem].copy_from_slice(&src[src_pos..]);
+            u64::from_le_bytes(tmp)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn flush_row(
+        records: &mut [u8],
+        n_lanes: usize,
+        per: usize,
+        stride: usize,
+        pos: usize,
+        row0: &mut __m128i,
+        row_syms: __m128i,
+    ) {
+        if per == 1 {
+            // 12 lanes, 1 symbol/block => 12 bytes exact at `pos * 12`.
+            let base = pos * stride;
+            debug_assert!(base + 12 <= records.len());
+            // SAFETY: `pos < blocks`, `stride == 12`, `records.len() == blocks * 12`.
+            unsafe {
+                let dst = records.as_mut_ptr().add(base);
+                _mm_storel_epi64(dst.cast(), row_syms);
+                let hi = _mm_extract_epi32::<2>(row_syms) as u32;
+                dst.add(8).cast::<u32>().write_unaligned(hi);
+            }
+        } else if pos & 1 == 0 {
+            *row0 = row_syms;
+        } else {
+            let base = (pos >> 1) * stride;
+            debug_assert!(base + stride <= records.len());
+            // SAFETY: `pos >> 1 < blocks`, `stride == n_lanes * 2` (24 or 32).
+            unsafe {
+                let lo16 = _mm_unpacklo_epi8(*row0, row_syms);
+                let hi16 = _mm_unpackhi_epi8(*row0, row_syms);
+                let dst = records.as_mut_ptr().add(base);
+                _mm_storeu_si128(dst.cast(), lo16);
+                if n_lanes == 16 {
+                    _mm_storeu_si128(dst.add(16).cast(), hi16);
+                } else {
+                    _mm_storel_epi64(dst.add(16).cast(), hi16);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; toolchain is 1.98.1.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2")]
+    pub(super) unsafe fn lanes_avx512(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        src: &[u8],
+        records: &mut [u8],
+    ) -> Result<(), Error> {
+        let n_lanes = widths.len();
+        debug_assert!(n_lanes == 12 || n_lanes == 16);
+        debug_assert!(per == 1 || per == 2);
+        let stride = n_lanes * per;
+        let active_mask: u16 = if n_lanes == 16 { 0xffff } else { 0x0fff };
+
+        let mut width_arr = [0u8; 16];
+        width_arr[..n_lanes].copy_from_slice(widths);
+
+        let mut phase = [0u8; 16];
+        let mut lane_s = Align64([[0u16; 16]; 8]);
+        let mut s0 = _mm256_setzero_si256();
+        let mut s1 = _mm256_setzero_si256();
+        let mut s2 = _mm256_setzero_si256();
+        let mut s3 = _mm256_setzero_si256();
+        let mut s4 = _mm256_setzero_si256();
+        let mut s5 = _mm256_setzero_si256();
+        let mut s6 = _mm256_setzero_si256();
+        let mut s7 = _mm256_setzero_si256();
+
+        let mut stalled: u16 = 0;
+        let mut need: u16 = active_mask;
+        let mut has_latch: u16 = 0;
+        let mut out_valid: u16 = 0;
+        let mut in_phase3: u16 = 0;
+        let mut reset_mask: u16 = 0;
+        let mut long_mask: u16 = 0;
+
+        let mut x = _mm512_setzero_si512();
+        let mut left = _mm512_setzero_si512();
+        let mut model_shl4 = _mm512_setzero_si512();
+        let mut latch = _mm512_setzero_si512();
+        let mut out_bytes = _mm_setzero_si128();
+        let mut row_syms = _mm_setzero_si128();
+        let mut row0 = _mm_setzero_si128();
+
+        let v_zero = _mm512_setzero_si512();
+        let v_one = _mm512_set1_epi32(1);
+        let v_low = _mm512_set1_epi32(LOW as i32);
+        let v_0xffff = _mm512_set1_epi32(0xffff);
+        let v_8000 = _mm256_set1_epi16(0x8000u16 as i16);
+        let v_zero256 = _mm256_setzero_si256();
+        let base_sym_lut = unsafe { _mm_loadu_si128(BASE_SYM_LUT.as_ptr().cast()) };
+
+        let sf_ptr: *const i32 = t.simd_start_freq.as_ptr().cast();
+        let rc_ptr: *const i32 = t.simd_recip.as_ptr().cast();
+
+        let total_pos = blocks * per;
+        let mut pos = 0usize;
+        let mut done: u16 = 0;
+        let mut idle = 0u32;
+        let mut src_pos = 0usize;
+
+        while pos < total_pos {
+            let step_mask = active_mask & !stalled;
+            let p3_mask = step_mask & in_phase3;
+            let non_p3 = step_mask & !in_phase3;
+
+            // 1. Header / length transitions (rare, <1% of rounds).
+            if non_p3 != 0 {
+                let mut m = non_p3 & has_latch;
+                if m != 0 {
+                    let mut latch_arr = [0u32; 16];
+                    let mut left_arr = [0u32; 16];
+                    let mut model_arr = [0u32; 16];
+                    let mut updated_models = false;
+                    unsafe {
+                        _mm512_storeu_si512(latch_arr.as_mut_ptr().cast(), latch);
+                        _mm512_storeu_si512(left_arr.as_mut_ptr().cast(), left);
+                        _mm512_storeu_si512(model_arr.as_mut_ptr().cast(), model_shl4);
+                    }
+                    while m != 0 {
+                        let j = m.trailing_zeros() as usize;
+                        let bit = 1u16 << j;
+                        m ^= bit;
+                        let b = latch_arr[j] as u8;
+                        has_latch &= !bit;
+                        need |= bit;
+                        match phase[j] {
+                            0 => {
+                                let group = width_arr[j] - (b >> 6);
+                                let model = usize::from(group * 16 + (b & 15));
+                                model_arr[j] = (model as u32) << 4;
+                                let s = &t.simd_start_m1_bias[model];
+                                for k in 0..8 {
+                                    lane_s.0[k][j] = s[k];
+                                }
+                                updated_models = true;
+                                if b & 0x10 != 0 {
+                                    reset_mask |= bit;
+                                } else {
+                                    reset_mask &= !bit;
+                                }
+                                if b & 0x20 != 0 {
+                                    long_mask |= bit;
+                                } else {
+                                    long_mask &= !bit;
+                                }
+                                left_arr[j] = 0;
+                                phase[j] = 1;
+                            }
+                            1 if long_mask & bit != 0 => {
+                                left_arr[j] = u32::from(b);
+                                phase[j] = 2;
+                            }
+                            1 => {
+                                left_arr[j] = u32::from(b) + 1;
+                                phase[j] = 3;
+                                in_phase3 |= bit;
+                            }
+                            _ => {
+                                left_arr[j] = (u32::from(b) << 8 | left_arr[j]) + 257;
+                                phase[j] = 3;
+                                in_phase3 |= bit;
+                            }
+                        }
+                    }
+                    unsafe {
+                        left = _mm512_loadu_si512(left_arr.as_ptr().cast());
+                        if updated_models {
+                            model_shl4 = _mm512_loadu_si512(model_arr.as_ptr().cast());
+                            s0 = _mm256_load_si256(lane_s.0[0].as_ptr().cast());
+                            s1 = _mm256_load_si256(lane_s.0[1].as_ptr().cast());
+                            s2 = _mm256_load_si256(lane_s.0[2].as_ptr().cast());
+                            s3 = _mm256_load_si256(lane_s.0[3].as_ptr().cast());
+                            s4 = _mm256_load_si256(lane_s.0[4].as_ptr().cast());
+                            s5 = _mm256_load_si256(lane_s.0[5].as_ptr().cast());
+                            s6 = _mm256_load_si256(lane_s.0[6].as_ptr().cast());
+                            s7 = _mm256_load_si256(lane_s.0[7].as_ptr().cast());
+                        }
+                    }
+                }
+            }
+
+            // 2. Hot rANS step across all active phase-3 lanes in parallel.
+            if p3_mask != 0 {
+                let lt_low = _mm512_cmplt_epu32_mask(x, v_low);
+                let consume = p3_mask & lt_low & has_latch;
+                left = _mm512_mask_sub_epi32(left, consume, left, v_one);
+                let x_shifted = _mm512_or_si512(_mm512_slli_epi32(x, 8), latch);
+                let x_cur = _mm512_mask_mov_epi32(x, consume, x_shifted);
+                has_latch &= !consume;
+
+                let left_nz = _mm512_cmpneq_epu32_mask(left, v_zero);
+                let gt_low = _mm512_cmpgt_epu32_mask(x_cur, v_low);
+                let decode_mask = p3_mask & gt_low;
+                let carry_mask = p3_mask & !gt_low & left_nz;
+                let end_frag = p3_mask & !gt_low & !left_nz;
+
+                need = (need & !p3_mask) | (p3_mask & (left_nz | end_frag) & !has_latch);
+
+                if decode_mask != 0 {
+                    let slot16 = _mm512_cvtepi32_epi16(x_cur);
+                    let slot_b = _mm256_xor_si256(slot16, v_8000);
+                    let c0 = _mm256_cmpgt_epi16(slot_b, s0);
+                    let c1 = _mm256_cmpgt_epi16(slot_b, s1);
+                    let c2 = _mm256_cmpgt_epi16(slot_b, s2);
+                    let c3 = _mm256_cmpgt_epi16(slot_b, s3);
+                    let c4 = _mm256_cmpgt_epi16(slot_b, s4);
+                    let c5 = _mm256_cmpgt_epi16(slot_b, s5);
+                    let c6 = _mm256_cmpgt_epi16(slot_b, s6);
+                    let c7 = _mm256_cmpgt_epi16(slot_b, s7);
+                    let s01 = _mm256_add_epi16(c0, c1);
+                    let s23 = _mm256_add_epi16(c2, c3);
+                    let s45 = _mm256_add_epi16(c4, c5);
+                    let s67 = _mm256_add_epi16(c6, c7);
+                    let neg_b16 =
+                        _mm256_add_epi16(_mm256_add_epi16(s01, s23), _mm256_add_epi16(s45, s67));
+                    let b16 = _mm256_sub_epi16(v_zero256, neg_b16);
+                    let b32 = _mm512_cvtepu16_epi32(b16);
+
+                    let idx = _mm512_or_si512(model_shl4, b32);
+                    // SAFETY: `model_shl4` is in `0..128 << 4` and `b32` in `0..=8`, so all 16
+                    // indices are in `0..2048` (within `simd_start_freq` and `simd_recip`).
+                    let (sf, rc) = unsafe {
+                        (
+                            _mm512_i32gather_epi32::<4>(idx, sf_ptr),
+                            _mm512_i32gather_epi32::<4>(idx, rc_ptr),
+                        )
+                    };
+
+                    let slot32 = _mm512_and_si512(x_cur, v_0xffff);
+                    let eff_start = _mm512_and_si512(sf, v_0xffff);
+                    let eff_freq = _mm512_srli_epi32(sf, 16);
+                    let offset = _mm512_sub_epi32(slot32, eff_start);
+
+                    let prod_even = _mm512_mul_epu32(offset, rc);
+                    let prod_odd =
+                        _mm512_mul_epu32(_mm512_srli_epi64(offset, 32), _mm512_srli_epi64(rc, 32));
+                    let q_even = _mm512_srli_epi64(prod_even, 32);
+                    let q_mul = _mm512_mask_blend_epi32(0xAAAA, q_even, prod_odd);
+                    let unit_k = _mm512_cmpeq_epi32_mask(rc, v_one);
+                    let q = _mm512_mask_mov_epi32(q_mul, unit_k, offset);
+
+                    let q_bytes = _mm512_cvtepi32_epi8(q);
+                    let b_bytes = _mm512_cvtepi32_epi8(b32);
+                    let base_sym = _mm_shuffle_epi8(base_sym_lut, b_bytes);
+                    let sym_bytes = _mm_add_epi8(base_sym, q_bytes);
+                    out_bytes = _mm_mask_mov_epi8(out_bytes, decode_mask, sym_bytes);
+                    out_valid |= decode_mask;
+
+                    // Algebraic identity mod 2^32:
+                    // `(x >> 16) * f + (offset - q * f) == ((x >> 16) - q) * f + offset`.
+                    let x_dec = _mm512_add_epi32(
+                        _mm512_mullo_epi32(
+                            _mm512_sub_epi32(_mm512_srli_epi32(x_cur, 16), q),
+                            eff_freq,
+                        ),
+                        offset,
+                    );
+
+                    let x_after_carry = _mm512_mask_mov_epi32(x, carry_mask, x_cur);
+                    x = _mm512_mask_mov_epi32(x_after_carry, decode_mask, x_dec);
+                } else {
+                    x = _mm512_mask_mov_epi32(x, carry_mask, x_cur);
+                }
+
+                if end_frag != 0 {
+                    let zero_x = end_frag & reset_mask;
+                    x = _mm512_maskz_mov_epi32(!zero_x, x);
+                    in_phase3 &= !end_frag;
+                    let mut em = end_frag;
+                    while em != 0 {
+                        let j = em.trailing_zeros() as usize;
+                        phase[j] = 0;
+                        em &= em - 1;
+                    }
+                }
+            }
+
+            // 3. Round-robin byte schedule (up to ROUND_BYTES = 8 bytes/round).
+            let waiting = out_valid & done;
+            let want = need & !waiting;
+            let total_wants = want.count_ones() as usize;
+            let src_rem = src.len() - src_pos;
+            let (can_take, take_mask, overflow) =
+                if total_wants <= ROUND_BYTES && total_wants <= src_rem {
+                    (total_wants, want, 0u16)
+                } else {
+                    let ct = total_wants.min(ROUND_BYTES).min(src_rem);
+                    let take = _pdep_u32((1u32 << ct) - 1, u32::from(want)) as u16;
+                    let ov = if ct == ROUND_BYTES && total_wants > ROUND_BYTES {
+                        want ^ take
+                    } else {
+                        0
+                    };
+                    (ct, take, ov)
+                };
+
+            if can_take > 0 {
+                let raw = read_u64_tail(src, src_pos);
+                let src_u32 = _mm512_cvtepu8_epi32(_mm_cvtsi64_si128(raw as i64));
+                latch = _mm512_mask_expand_epi32(latch, take_mask, src_u32);
+                has_latch |= take_mask;
+                src_pos += can_take;
+            }
+
+            stalled = waiting | overflow;
+
+            // 4. Deliver decoded symbols into current row; flush when all lanes finish `pos`.
+            let deliver = out_valid & !stalled;
+            if deliver != 0 {
+                row_syms = _mm_mask_mov_epi8(row_syms, deliver, out_bytes);
+                out_valid &= !deliver;
+                done |= deliver;
+                if done == active_mask {
+                    unsafe {
+                        flush_row(records, n_lanes, per, stride, pos, &mut row0, row_syms);
+                    }
+                    pos += 1;
+                    done = 0;
+                }
+                idle = 0;
+            } else if can_take > 0 {
+                idle = 0;
+            } else {
+                idle += 1;
+                if idle > 3 {
+                    return Err(Error("the stream ends early or is corrupt"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_mask_blend_u8(m: u16) -> __m128i {
+        _mm_set_epi64x(
+            u64::from_le_bytes(EXPAND_BLEND[(m >> 8) as usize]) as i64,
+            u64::from_le_bytes(EXPAND_BLEND[(m & 0xff) as usize]) as i64,
+        )
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_mask_u32_lo_hi(m: u16) -> (__m256i, __m256i) {
+        let b = unsafe { avx2_mask_blend_u8(m) };
+        let lo = _mm256_cvtepi8_epi32(b);
+        let hi = _mm256_cvtepi8_epi32(_mm_srli_si128::<8>(b));
+        (lo, hi)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_decode_half(
+        x_cur: __m256i,
+        b32: __m256i,
+        model_shl4: __m256i,
+        sf_ptr: *const i32,
+        rc_ptr: *const i32,
+        v_0xffff: __m256i,
+        v_one: __m256i,
+    ) -> (__m256i, __m256i) {
+        let idx = _mm256_or_si256(model_shl4, b32);
+        let (sf, rc) = unsafe {
+            (
+                _mm256_i32gather_epi32::<4>(sf_ptr, idx),
+                _mm256_i32gather_epi32::<4>(rc_ptr, idx),
+            )
+        };
+
+        let slot = _mm256_and_si256(x_cur, v_0xffff);
+        let eff_start = _mm256_and_si256(sf, v_0xffff);
+        let eff_freq = _mm256_srli_epi32(sf, 16);
+        let offset = _mm256_sub_epi32(slot, eff_start);
+
+        let prod_even = _mm256_mul_epu32(offset, rc);
+        let prod_odd = _mm256_mul_epu32(_mm256_srli_epi64(offset, 32), _mm256_srli_epi64(rc, 32));
+        let q_even = _mm256_srli_epi64(prod_even, 32);
+        let q_mul = _mm256_blend_epi32::<0xAA>(q_even, prod_odd);
+        let unit_m = _mm256_cmpeq_epi32(rc, v_one);
+        let q = _mm256_blendv_epi8(q_mul, offset, unit_m);
+
+        // Algebraic identity mod 2^32:
+        // `(x >> 16) * f + (offset - q * f) == ((x >> 16) - q) * f + offset`.
+        let x_dec = _mm256_add_epi32(
+            _mm256_mullo_epi32(_mm256_sub_epi32(_mm256_srli_epi32(x_cur, 16), q), eff_freq),
+            offset,
+        );
+        (x_dec, q)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn lanes_avx2(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        src: &[u8],
+        records: &mut [u8],
+    ) -> Result<(), Error> {
+        let n_lanes = widths.len();
+        debug_assert!(n_lanes == 12 || n_lanes == 16);
+        debug_assert!(per == 1 || per == 2);
+        let stride = n_lanes * per;
+        let active_mask: u16 = if n_lanes == 16 { 0xffff } else { 0x0fff };
+
+        let mut width_arr = [0u8; 16];
+        width_arr[..n_lanes].copy_from_slice(widths);
+
+        let mut phase = [0u8; 16];
+        let mut lane_s = Align64([[0u16; 16]; 8]);
+
+        let mut stalled: u16 = 0;
+        let mut need: u16 = active_mask;
+        let mut has_latch: u16 = 0;
+        let mut out_valid: u16 = 0;
+        let mut in_phase3: u16 = 0;
+        let mut reset_mask: u16 = 0;
+        let mut long_mask: u16 = 0;
+
+        let mut x_lo = _mm256_setzero_si256();
+        let mut x_hi = _mm256_setzero_si256();
+        let mut left_lo = _mm256_setzero_si256();
+        let mut left_hi = _mm256_setzero_si256();
+        let mut model_lo = _mm256_setzero_si256();
+        let mut model_hi = _mm256_setzero_si256();
+        let mut latch_bytes = _mm_setzero_si128();
+        let mut out_bytes = _mm_setzero_si128();
+        let mut row_syms = _mm_setzero_si128();
+        let mut row0 = _mm_setzero_si128();
+
+        let v_zero = _mm256_setzero_si256();
+        let v_one = _mm256_set1_epi32(1);
+        let v_sign = _mm256_set1_epi32(0x8000_0000u32 as i32);
+        let v_low_bias = _mm256_set1_epi32((LOW ^ 0x8000_0000) as i32);
+        let v_0xffff = _mm256_set1_epi32(0xffff);
+        let v_8000 = _mm256_set1_epi16(0x8000u16 as i16);
+        let base_sym_lut = unsafe { _mm_loadu_si128(BASE_SYM_LUT.as_ptr().cast()) };
+
+        let sf_ptr: *const i32 = t.simd_start_freq.as_ptr().cast();
+        let rc_ptr: *const i32 = t.simd_recip.as_ptr().cast();
+
+        let total_pos = blocks * per;
+        let mut pos = 0usize;
+        let mut done: u16 = 0;
+        let mut idle = 0u32;
+        let mut src_pos = 0usize;
+
+        while pos < total_pos {
+            let step_mask = active_mask & !stalled;
+            let p3_mask = step_mask & in_phase3;
+            let non_p3 = step_mask & !in_phase3;
+
+            // 1. Header / length transitions (rare).
+            if non_p3 != 0 {
+                let mut m = non_p3 & has_latch;
+                if m != 0 {
+                    let mut latch_arr = [0u8; 16];
+                    let mut left_arr = [0u32; 16];
+                    let mut model_arr = [0u32; 16];
+                    unsafe {
+                        _mm_storeu_si128(latch_arr.as_mut_ptr().cast(), latch_bytes);
+                        _mm256_storeu_si256(left_arr.as_mut_ptr().cast(), left_lo);
+                        _mm256_storeu_si256(left_arr.as_mut_ptr().add(8).cast(), left_hi);
+                        _mm256_storeu_si256(model_arr.as_mut_ptr().cast(), model_lo);
+                        _mm256_storeu_si256(model_arr.as_mut_ptr().add(8).cast(), model_hi);
+                    }
+                    while m != 0 {
+                        let j = m.trailing_zeros() as usize;
+                        let bit = 1u16 << j;
+                        m ^= bit;
+                        let b = latch_arr[j];
+                        has_latch &= !bit;
+                        need |= bit;
+                        match phase[j] {
+                            0 => {
+                                let group = width_arr[j] - (b >> 6);
+                                let model = usize::from(group * 16 + (b & 15));
+                                model_arr[j] = (model as u32) << 4;
+                                let s = &t.simd_start_m1_bias[model];
+                                for k in 0..8 {
+                                    lane_s.0[k][j] = s[k];
+                                }
+                                if b & 0x10 != 0 {
+                                    reset_mask |= bit;
+                                } else {
+                                    reset_mask &= !bit;
+                                }
+                                if b & 0x20 != 0 {
+                                    long_mask |= bit;
+                                } else {
+                                    long_mask &= !bit;
+                                }
+                                left_arr[j] = 0;
+                                phase[j] = 1;
+                            }
+                            1 if long_mask & bit != 0 => {
+                                left_arr[j] = u32::from(b);
+                                phase[j] = 2;
+                            }
+                            1 => {
+                                left_arr[j] = u32::from(b) + 1;
+                                phase[j] = 3;
+                                in_phase3 |= bit;
+                            }
+                            _ => {
+                                left_arr[j] = (u32::from(b) << 8 | left_arr[j]) + 257;
+                                phase[j] = 3;
+                                in_phase3 |= bit;
+                            }
+                        }
+                    }
+                    unsafe {
+                        left_lo = _mm256_loadu_si256(left_arr.as_ptr().cast());
+                        left_hi = _mm256_loadu_si256(left_arr.as_ptr().add(8).cast());
+                        model_lo = _mm256_loadu_si256(model_arr.as_ptr().cast());
+                        model_hi = _mm256_loadu_si256(model_arr.as_ptr().add(8).cast());
+                    }
+                }
+            }
+
+            // 2. Hot rANS step across all active phase-3 lanes in parallel (2 x 8-wide AVX2).
+            if p3_mask != 0 {
+                unsafe {
+                    let lt_lo = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_lo, v_sign));
+                    let lt_hi = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_hi, v_sign));
+                    let lt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(lt_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(lt_hi)) as u16) << 8);
+
+                    let consume = p3_mask & lt_low & has_latch;
+                    let (x_cur_lo, x_cur_hi) = if consume != 0 {
+                        let (cm_lo, cm_hi) = avx2_mask_u32_lo_hi(consume);
+                        left_lo = _mm256_add_epi32(left_lo, cm_lo); // cm is -1 where set
+                        left_hi = _mm256_add_epi32(left_hi, cm_hi);
+                        let l_lo = _mm256_cvtepu8_epi32(latch_bytes);
+                        let l_hi = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(latch_bytes));
+                        let sh_lo = _mm256_or_si256(_mm256_slli_epi32(x_lo, 8), l_lo);
+                        let sh_hi = _mm256_or_si256(_mm256_slli_epi32(x_hi, 8), l_hi);
+                        has_latch &= !consume;
+                        (
+                            _mm256_blendv_epi8(x_lo, sh_lo, cm_lo),
+                            _mm256_blendv_epi8(x_hi, sh_hi, cm_hi),
+                        )
+                    } else {
+                        (x_lo, x_hi)
+                    };
+
+                    let lz_lo = _mm256_cmpeq_epi32(left_lo, v_zero);
+                    let lz_hi = _mm256_cmpeq_epi32(left_hi, v_zero);
+                    let left_zero = (_mm256_movemask_ps(_mm256_castsi256_ps(lz_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(lz_hi)) as u16) << 8);
+                    let left_nz = !left_zero;
+
+                    let gt_lo = _mm256_cmpgt_epi32(_mm256_xor_si256(x_cur_lo, v_sign), v_low_bias);
+                    let gt_hi = _mm256_cmpgt_epi32(_mm256_xor_si256(x_cur_hi, v_sign), v_low_bias);
+                    let gt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(gt_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(gt_hi)) as u16) << 8);
+
+                    let decode_mask = p3_mask & gt_low;
+                    let carry_mask = p3_mask & !gt_low & left_nz;
+                    let end_frag = p3_mask & !gt_low & left_zero;
+
+                    need = (need & !p3_mask) | (p3_mask & (left_nz | end_frag) & !has_latch);
+
+                    if decode_mask != 0 {
+                        // Pack all 16 slots into one __m256i (16 x u16) for single-pass bucket search.
+                        let sl_lo = _mm256_and_si256(x_cur_lo, v_0xffff);
+                        let sl_hi = _mm256_and_si256(x_cur_hi, v_0xffff);
+                        let slot16 =
+                            _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(sl_lo, sl_hi));
+                        let slot_b = _mm256_xor_si256(slot16, v_8000);
+                        let c0 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[0].as_ptr().cast()),
+                        );
+                        let c1 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[1].as_ptr().cast()),
+                        );
+                        let c2 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[2].as_ptr().cast()),
+                        );
+                        let c3 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[3].as_ptr().cast()),
+                        );
+                        let c4 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[4].as_ptr().cast()),
+                        );
+                        let c5 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[5].as_ptr().cast()),
+                        );
+                        let c6 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[6].as_ptr().cast()),
+                        );
+                        let c7 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[7].as_ptr().cast()),
+                        );
+                        let s01 = _mm256_add_epi16(c0, c1);
+                        let s23 = _mm256_add_epi16(c2, c3);
+                        let s45 = _mm256_add_epi16(c4, c5);
+                        let s67 = _mm256_add_epi16(c6, c7);
+                        let neg_b16 = _mm256_add_epi16(
+                            _mm256_add_epi16(s01, s23),
+                            _mm256_add_epi16(s45, s67),
+                        );
+                        let b16 = _mm256_sub_epi16(v_zero, neg_b16);
+
+                        let b32_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(b16));
+                        let b32_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(b16));
+
+                        let (x_dec_lo, q_lo) = avx2_decode_half(
+                            x_cur_lo, b32_lo, model_lo, sf_ptr, rc_ptr, v_0xffff, v_one,
+                        );
+                        let (x_dec_hi, q_hi) = avx2_decode_half(
+                            x_cur_hi, b32_hi, model_hi, sf_ptr, rc_ptr, v_0xffff, v_one,
+                        );
+
+                        // Pack 16 q values (0..128) and 16 b values (0..8) to bytes.
+                        let q16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(q_lo, q_hi));
+                        let q_bytes = _mm_packus_epi16(
+                            _mm256_castsi256_si128(q16),
+                            _mm256_extracti128_si256::<1>(q16),
+                        );
+                        let b_bytes = _mm_packus_epi16(
+                            _mm256_castsi256_si128(b16),
+                            _mm256_extracti128_si256::<1>(b16),
+                        );
+                        let base_sym = _mm_shuffle_epi8(base_sym_lut, b_bytes);
+                        let sym_bytes = _mm_add_epi8(base_sym, q_bytes);
+                        if decode_mask == active_mask {
+                            out_bytes = sym_bytes;
+                            out_valid = active_mask;
+                            x_lo = x_dec_lo;
+                            x_hi = x_dec_hi;
+                        } else {
+                            let dec_b = avx2_mask_blend_u8(decode_mask);
+                            out_bytes = _mm_blendv_epi8(out_bytes, sym_bytes, dec_b);
+                            out_valid |= decode_mask;
+
+                            if carry_mask != 0 {
+                                let (cy_lo, cy_hi) = avx2_mask_u32_lo_hi(carry_mask);
+                                x_lo = _mm256_blendv_epi8(x_lo, x_cur_lo, cy_lo);
+                                x_hi = _mm256_blendv_epi8(x_hi, x_cur_hi, cy_hi);
+                            }
+                            let (dm_lo, dm_hi) = avx2_mask_u32_lo_hi(decode_mask);
+                            x_lo = _mm256_blendv_epi8(x_lo, x_dec_lo, dm_lo);
+                            x_hi = _mm256_blendv_epi8(x_hi, x_dec_hi, dm_hi);
+                        }
+                    } else if carry_mask != 0 {
+                        let (cy_lo, cy_hi) = avx2_mask_u32_lo_hi(carry_mask);
+                        x_lo = _mm256_blendv_epi8(x_lo, x_cur_lo, cy_lo);
+                        x_hi = _mm256_blendv_epi8(x_hi, x_cur_hi, cy_hi);
+                    }
+
+                    if end_frag != 0 {
+                        let zero_x = end_frag & reset_mask;
+                        if zero_x != 0 {
+                            let (zx_lo, zx_hi) = avx2_mask_u32_lo_hi(zero_x);
+                            x_lo = _mm256_andnot_si256(zx_lo, x_lo);
+                            x_hi = _mm256_andnot_si256(zx_hi, x_hi);
+                        }
+                        in_phase3 &= !end_frag;
+                        let mut em = end_frag;
+                        while em != 0 {
+                            let j = em.trailing_zeros() as usize;
+                            phase[j] = 0;
+                            em &= em - 1;
+                        }
+                    }
+                }
+            }
+
+            // 3. Round-robin byte schedule with branchless vpshufb scatter.
+            let waiting = out_valid & done;
+            let want = need & !waiting;
+            let (can_take, take_mask, overflow) = schedule_take(want, src.len() - src_pos);
+
+            if can_take > 0 {
+                let raw = read_u64_tail(src, src_pos);
+                let lo_m = (take_mask & 0xff) as usize;
+                let hi_m = (take_mask >> 8) as usize;
+                let lo_cnt = (lo_m as u32).count_ones();
+                let raw_hi = raw.checked_shr(lo_cnt * 8).unwrap_or(0);
+                unsafe {
+                    let src_vec = _mm_set_epi64x(raw_hi as i64, raw as i64);
+                    let shuf_lo = u64::from_le_bytes(EXPAND_SHUF[lo_m]);
+                    let shuf_hi = u64::from_le_bytes(EXPAND_SHUF[hi_m]) | 0x0808_0808_0808_0808;
+                    let shuf = _mm_set_epi64x(shuf_hi as i64, shuf_lo as i64);
+                    let expanded = _mm_shuffle_epi8(src_vec, shuf);
+                    let blend = avx2_mask_blend_u8(take_mask);
+                    latch_bytes = _mm_blendv_epi8(latch_bytes, expanded, blend);
+                }
+                has_latch |= take_mask;
+                src_pos += can_take;
+            }
+
+            stalled = waiting | overflow;
+
+            // 4. Deliver decoded symbols into current row; flush when all lanes finish `pos`.
+            let deliver = out_valid & !stalled;
+            if deliver != 0 {
+                unsafe {
+                    let deliv_b = avx2_mask_blend_u8(deliver);
+                    row_syms = _mm_blendv_epi8(row_syms, out_bytes, deliv_b);
+                }
+                out_valid &= !deliver;
+                done |= deliver;
+                if done == active_mask {
+                    unsafe {
+                        flush_row(records, n_lanes, per, stride, pos, &mut row0, row_syms);
+                    }
+                    pos += 1;
+                    done = 0;
+                }
+                idle = 0;
+            } else if can_take > 0 {
+                idle = 0;
+            } else {
+                idle += 1;
+                if idle > 3 {
+                    return Err(Error("the stream ends early or is corrupt"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // Blocks.
 
 /// The record's endpoint and index references.
@@ -534,9 +1430,13 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
 }
 
 /// Two 4-bit symbols, the first on the even bits.
+#[inline]
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
-    spread(a) | spread(b) << 1
+    const SPREAD4: [u8; 16] = [
+        0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54,
+        0x55,
+    ];
+    SPREAD4[usize::from(a & 15)] | (SPREAD4[usize::from(b & 15)] << 1)
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
@@ -585,7 +1485,7 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    let mut history = [Plain::default(); HISTORY];
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
@@ -712,10 +1612,28 @@ fn bc5_pack(v: &Plain, out: &mut [u8]) {
 }
 
 /// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
+#[inline]
 fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
-    let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
-    let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
-    let (even, odd) = (z(half(b)), z(half(b >> 1)));
+    const LUT: [[i16; 2]; 256] = {
+        let mut table = [[0i16; 2]; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut even = 0u8;
+            let mut odd = 0u8;
+            let mut k = 0usize;
+            while k < 4 {
+                even |= (((i >> (2 * k)) & 1) as u8) << k;
+                odd |= (((i >> (2 * k + 1)) & 1) as u8) << k;
+                k += 1;
+            }
+            let ze = ((even >> 1) as i16) ^ -((even & 1) as i16);
+            let zo = ((odd >> 1) as i16) ^ -((odd & 1) as i16);
+            table[i] = [ze, zo];
+            i += 1;
+        }
+        table
+    };
+    let [even, odd] = LUT[usize::from(b)];
     if odd_first { [odd, even] } else { [even, odd] }
 }
 
@@ -813,7 +1731,7 @@ fn bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    let mut history = [(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1113,7 +2031,7 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    let mut history = [(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1227,12 +2145,20 @@ mod tests {
             Tables::parse_with(BUILTIN, true).unwrap(),
         );
         for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
-            assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
+            assert!(
+                ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15],
+                "entry {k}: {:?}",
+                ix.ix
+            );
             if k > 0 {
                 let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
                 assert_eq!(ix.ix[0][0], widths, "entry {k}");
             }
-            assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+            assert_eq!(
+                ix.ix.as_flattened()[1..],
+                was.ix.as_flattened()[..31],
+                "entry {k}"
+            );
         }
     }
 
@@ -1248,5 +2174,870 @@ mod tests {
         let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
         let cap_second = RECORDS.with(|s| s.borrow().capacity());
         assert_eq!(cap_second, cap_first);
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn u32(&mut self) -> u32 {
+            self.next_u64() as u32
+        }
+        fn range(&mut self, n: usize) -> usize {
+            (self.next_u64() as usize) % n
+        }
+        /// Geometric-ish small symbol biased toward 0..16, like real residuals.
+        fn small_sym(&mut self, max_exclusive: usize) -> u8 {
+            let r = self.u32();
+            let v = if r & 3 != 0 {
+                (r >> 2) as usize % max_exclusive.min(4)
+            } else if r & 0x3c != 0 {
+                (r >> 6) as usize % max_exclusive.min(16)
+            } else {
+                (r >> 10) as usize % max_exclusive
+            };
+            v as u8
+        }
+    }
+
+    fn bc_params(bc: u8) -> (usize, &'static [u8], usize) {
+        match bc {
+            1 => (8, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            3 => (16, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            4 => (8, &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+            5 => (16, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            6 => (16, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+            7 => (16, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+            _ => unreachable!(),
+        }
+    }
+
+    fn sym_freq_slot(t: &Tables, model: usize, sym: u8) -> (u32, u32) {
+        if sym == 0 {
+            (t.freq[model][0] - 1, 1)
+        } else {
+            let b = (u32::BITS - u32::from(sym).leading_zeros()) as usize;
+            let q_sym = u32::from(sym) - (1u32 << (b - 1));
+            let f = t.freq[model][b];
+            (f, t.start[model][b] + q_sym * f)
+        }
+    }
+
+    /// Encode one fragment for a single lane starting from `x_init == 0`
+    /// (`reset` controls whether `x` resets at fragment end).
+    fn encode_fragment(
+        t: &Tables,
+        width: u8,
+        shrink: u8,
+        shape: u8,
+        reset: bool,
+        syms: &[u8],
+    ) -> Vec<u8> {
+        let group = usize::from(width - shrink);
+        let model = group * 16 + usize::from(shape & 15);
+        assert!(!syms.is_empty());
+        let (f_last, _) = sym_freq_slot(t, model, *syms.last().unwrap());
+        assert!(f_last >= 1);
+        let mut x = f_last << 8;
+        let mut rev = Vec::with_capacity(syms.len() + 4);
+        for &sym in syms.iter().rev() {
+            let (f, slot_base) = sym_freq_slot(t, model, sym);
+            assert!(f >= 1);
+            let limit = u64::from(f) << 16;
+            while u64::from(x) >= limit {
+                rev.push((x & 0xff) as u8);
+                x >>= 8;
+            }
+            let q = x / f;
+            let r = x % f;
+            x = (q << 16) | (slot_base + r);
+            debug_assert!(x > LOW);
+        }
+        while x > 0 {
+            rev.push((x & 0xff) as u8);
+            x >>= 8;
+        }
+        rev.reverse();
+        assert!(!rev.is_empty() && rev.len() <= 65792);
+        let long = rev.len() > 256;
+        let hdr = (shrink << 6) | (u8::from(long) << 5) | (u8::from(reset) << 4) | (shape & 15);
+        let mut out = Vec::with_capacity(rev.len() + 3);
+        out.push(hdr);
+        if long {
+            let v = rev.len() - 257;
+            out.push((v & 0xff) as u8);
+            out.push((v >> 8) as u8);
+        } else {
+            out.push((rev.len() - 1) as u8);
+        }
+        out.extend_from_slice(&rev);
+        out
+    }
+
+    /// Build a valid BCPack stream for `bc` with `blocks` real-shaped blocks,
+    /// using the exact scalar `lanes()` schedule to interleave per-lane streams.
+    fn build_bcpack_stream(
+        t: &Tables,
+        bc: u8,
+        blocks: usize,
+        seed: u64,
+        frag_len: usize,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut rng = Rng(seed);
+        let (_, widths, per) = bc_params(bc);
+        let n_lanes = widths.len();
+        let stride = n_lanes * per;
+        let valid_ctrl7: Vec<u16> = (0..512u16)
+            .filter(|&i| t.ctrl7[usize::from(i)] != 0)
+            .collect();
+
+        // Generate realistic per-block records.
+        let mut expected_records = vec![0u8; blocks * stride];
+        for blk in 0..blocks {
+            let rec = &mut expected_records[blk * stride..(blk + 1) * stride];
+            for j in 0..n_lanes {
+                let max_sym = 1usize << (widths[j] + 1);
+                for p in 0..per {
+                    rec[j * per + p] = rng.small_sym(max_sym);
+                }
+            }
+            if bc == 6 {
+                rec[30] = (rng.range(14)) as u8;
+            } else if bc == 7 {
+                let idx = valid_ctrl7[rng.range(valid_ctrl7.len())];
+                rec[30] = (idx & 31) as u8;
+                rec[31] = ((idx >> 5) & 15) as u8;
+            }
+        }
+
+        // Encode each lane into one or more fragments (with 1 trailing pad
+        // symbol so lanes that finish early decode into `out` and wait
+        // quietly instead of requesting bytes past EOF while other lanes finish).
+        let total_syms = blocks * per;
+        let mut lane_bytes: Vec<std::collections::VecDeque<u8>> = Vec::with_capacity(n_lanes);
+        for j in 0..n_lanes {
+            let mut syms = Vec::with_capacity(total_syms + 1);
+            for blk in 0..blocks {
+                for p in 0..per {
+                    syms.push(expected_records[blk * stride + j * per + p]);
+                }
+            }
+            syms.push(0);
+            let mut stream = Vec::new();
+            let mut off = 0;
+            while off < syms.len() {
+                let end = (off + frag_len).min(syms.len());
+                let chunk = &syms[off..end];
+                let max_s = chunk.iter().copied().max().unwrap_or(0);
+                let min_group = if max_s == 0 {
+                    0u8
+                } else {
+                    (u8::BITS - max_s.leading_zeros()) as u8 - 1
+                };
+                let max_shrink = widths[j].saturating_sub(min_group).min(3);
+                let shrink = if max_shrink > 0 && rng.range(4) == 0 {
+                    rng.range(usize::from(max_shrink) + 1) as u8
+                } else {
+                    0
+                };
+                let group = usize::from(widths[j] - shrink);
+                // Pick a shape whose bucket 0 freq > 1 (if 0 occurs).
+                let mut shape = (rng.range(16)) as u8;
+                for _ in 0..16 {
+                    if t.freq[group * 16 + usize::from(shape)][0] > 1 {
+                        break;
+                    }
+                    shape = (shape + 1) & 15;
+                }
+                let frag = encode_fragment(t, widths[j], shrink, shape, true, chunk);
+                stream.extend_from_slice(&frag);
+                off = end;
+            }
+            lane_bytes.push(stream.into());
+        }
+
+        // Interleave lanes using the exact scalar schedule.
+        let mut interleaved = Vec::new();
+        let mut check = vec![0u8; blocks * stride];
+        lanes(
+            t,
+            widths,
+            per,
+            blocks,
+            |j| {
+                let b = lane_bytes[j].pop_front()?;
+                interleaved.push(b);
+                Some(b)
+            },
+            &mut check,
+        )
+        .expect("synthetic stream must schedule cleanly");
+        assert_eq!(check, expected_records);
+        (interleaved, expected_records)
+    }
+
+    /// Build a realistic compressible BCPack stream (~45-65% compression ratio,
+    /// picking the best-fitting static model shape per fragment like a real
+    /// BCPack encoder on texture data).
+    fn build_realistic_bcpack_stream(
+        t: &Tables,
+        bc: u8,
+        blocks: usize,
+        seed: u64,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut rng = Rng(seed);
+        let (_, widths, per) = bc_params(bc);
+        let n_lanes = widths.len();
+        let stride = n_lanes * per;
+        let valid_ctrl7: Vec<u16> = (0..512u16)
+            .filter(|&i| t.ctrl7[usize::from(i)] != 0)
+            .collect();
+
+        let mut expected_records = vec![0u8; blocks * stride];
+        for blk in 0..blocks {
+            let rec = &mut expected_records[blk * stride..(blk + 1) * stride];
+            for j in 0..n_lanes {
+                let max_sym = 1usize << (widths[j] + 1);
+                for p in 0..per {
+                    // Sparse texture-like residuals: ~78% zeros, ~16% tiny (1..3), ~6% wider.
+                    let r = rng.u32();
+                    let pct = r % 100;
+                    let v = if pct < 78 {
+                        0
+                    } else if pct < 94 {
+                        1 + ((r >> 8) as usize % max_sym.saturating_sub(1).min(3).max(1))
+                    } else {
+                        (r >> 8) as usize % max_sym.min(32)
+                    };
+                    rec[j * per + p] = v as u8;
+                }
+            }
+            if bc == 6 {
+                rec[30] = (rng.range(4)) as u8;
+            } else if bc == 7 {
+                // Realistic BC7 textures mostly use a few common control codes.
+                let idx = valid_ctrl7[rng.range(valid_ctrl7.len().min(4))];
+                rec[30] = (idx & 31) as u8;
+                rec[31] = ((idx >> 5) & 15) as u8;
+            }
+        }
+
+        let total_syms = blocks * per;
+        let mut lane_bytes: Vec<std::collections::VecDeque<u8>> = Vec::with_capacity(n_lanes);
+        for j in 0..n_lanes {
+            let mut syms = Vec::with_capacity(total_syms + 1);
+            for blk in 0..blocks {
+                for p in 0..per {
+                    syms.push(expected_records[blk * stride + j * per + p]);
+                }
+            }
+            syms.push(0);
+            let max_s = syms.iter().copied().max().unwrap_or(0);
+            let min_group = if max_s == 0 {
+                0u8
+            } else {
+                (u8::BITS - max_s.leading_zeros()) as u8 - 1
+            };
+            let shrink = widths[j].saturating_sub(min_group).min(3);
+            let group = usize::from(widths[j] - shrink);
+            // Pick the shape minimizing estimated bit cost over the lane's symbols.
+            let mut best_shape = 0u8;
+            let mut best_cost = f64::INFINITY;
+            for sh in 0..16u8 {
+                let m = group * 16 + usize::from(sh);
+                if t.freq[m][0] <= 1 {
+                    continue;
+                }
+                let mut cost = 0.0f64;
+                for &s in &syms[..syms.len().min(2048)] {
+                    let (f, _) = sym_freq_slot(t, m, s);
+                    cost -= (f as f64).log2();
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_shape = sh;
+                }
+            }
+            let mut stream = Vec::new();
+            for chunk in syms.chunks(4096) {
+                stream.extend_from_slice(&encode_fragment(
+                    t, widths[j], shrink, best_shape, true, chunk,
+                ));
+            }
+            lane_bytes.push(stream.into());
+        }
+
+        let mut interleaved = Vec::new();
+        let mut check = vec![0u8; blocks * stride];
+        lanes(
+            t,
+            widths,
+            per,
+            blocks,
+            |j| {
+                let b = lane_bytes[j].pop_front()?;
+                interleaved.push(b);
+                Some(b)
+            },
+            &mut check,
+        )
+        .expect("realistic stream must schedule cleanly");
+        assert_eq!(check, expected_records);
+        (interleaved, expected_records)
+    }
+
+    fn verify_all_backends_lanes(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        src: &[u8],
+        label: &str,
+    ) {
+        let stride = widths.len() * per;
+        let mut rec_scalar = vec![0xAAu8; blocks * stride];
+        let mut next = src.iter().copied();
+        let res_scalar = lanes(t, widths, per, blocks, |_| next.next(), &mut rec_scalar);
+
+        let mut rec_dispatch = vec![0x77u8; blocks * stride];
+        let res_dispatch = lanes_decode(t, widths, per, blocks, src, &mut rec_dispatch);
+        assert_eq!(
+            res_dispatch, res_scalar,
+            "{label}: lanes_decode result mismatch vs scalar"
+        );
+        if res_scalar.is_ok() {
+            assert_eq!(
+                rec_dispatch, rec_scalar,
+                "{label}: lanes_decode output bytes differ from scalar"
+            );
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[allow(clippy::incompatible_msrv)]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut rec_avx2 = vec![0x55u8; blocks * stride];
+                let res_avx2 =
+                    unsafe { simd::lanes_avx2(t, widths, per, blocks, src, &mut rec_avx2) };
+                assert_eq!(
+                    res_avx2, res_scalar,
+                    "{label}: AVX2 result mismatch vs scalar"
+                );
+                if res_scalar.is_ok() {
+                    assert_eq!(
+                        rec_avx2, rec_scalar,
+                        "{label}: AVX2 output bytes differ from scalar"
+                    );
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("bmi2")
+            {
+                let mut rec_avx512 = vec![0x33u8; blocks * stride];
+                let res_avx512 =
+                    unsafe { simd::lanes_avx512(t, widths, per, blocks, src, &mut rec_avx512) };
+                assert_eq!(
+                    res_avx512, res_scalar,
+                    "{label}: AVX-512 result mismatch vs scalar"
+                );
+                if res_scalar.is_ok() {
+                    assert_eq!(
+                        rec_avx512, rec_scalar,
+                        "{label}: AVX-512 output bytes differ from scalar"
+                    );
+                }
+            }
+        }
+    }
+
+    fn decode_scalar_ref(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+        let block = match bc {
+            1 | 4 => 8,
+            3 | 5 | 6 | 7 => 16,
+            _ => return Err(Error("unsupported BC format")),
+        };
+        if dst.is_empty() || !dst.len().is_multiple_of(block) {
+            return Err(Error("destination is not a whole number of blocks"));
+        }
+        let blocks = dst.len() / block;
+        let (widths, per): (&[u8], usize) = match bc {
+            1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+            5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            6 => (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+            _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        };
+        let stride = widths.len() * per;
+        RECORDS.with(|scratch| {
+            let mut records = scratch.borrow_mut();
+            records.clear();
+            records.resize(blocks * stride, 0);
+            let res = (|| {
+                let mut next = src.iter().copied();
+                lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+                let records = records.chunks_exact(stride);
+                let out = dst.chunks_exact_mut(block);
+                let t = tables;
+                match bc {
+                    1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                    3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+                    4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+                    5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+                    6 => bc6(records, out, &t.bc6),
+                    _ => bc7(records, out, t),
+                }
+            })();
+            if records.capacity() > MAX_RETAINED_RECORDS {
+                records.clear();
+                records.shrink_to(MAX_RETAINED_RECORDS);
+            }
+            res
+        })
+    }
+
+    #[test]
+    fn simd_matches_scalar_all_bc_formats() {
+        let t = Tables::builtin().unwrap();
+        for &bc in &[1u8, 3, 4, 5, 6, 7] {
+            let (block_sz, widths, per) = bc_params(bc);
+            for &blocks in &[1usize, 2, 3, 7, 15, 16, 17, 64, 255, 256, 257, 1024] {
+                for &frag_len in &[13usize, 128, 512] {
+                    let seed = 0xDEAD_BEEF
+                        ^ (u64::from(bc) << 32)
+                        ^ (blocks as u64)
+                        ^ ((frag_len as u64) << 16);
+                    let (src, expected) = build_bcpack_stream(&t, bc, blocks, seed, frag_len);
+                    verify_all_backends_lanes(
+                        &t,
+                        widths,
+                        per,
+                        blocks,
+                        &src,
+                        &format!("BC{bc} blocks={blocks} frag={frag_len}"),
+                    );
+                    let mut dst_ref = vec![0u8; blocks * block_sz];
+                    let mut dst_simd = vec![0u8; blocks * block_sz];
+                    decode_scalar_ref(bc, &src, &mut dst_ref, &t).unwrap();
+                    decode(bc, &src, &mut dst_simd, &t).unwrap();
+                    assert_eq!(
+                        dst_simd, dst_ref,
+                        "BC{bc} blocks={blocks} full decode mismatch"
+                    );
+                    assert_eq!(expected.len(), blocks * widths.len() * per);
+                }
+            }
+            // Also verify realistic compressible streams.
+            let (src, _) = build_realistic_bcpack_stream(&t, bc, 2048, 0xCAFE_BABE + u64::from(bc));
+            verify_all_backends_lanes(&t, widths, per, 2048, &src, &format!("BC{bc} realistic"));
+            let mut dst_ref = vec![0u8; 2048 * block_sz];
+            let mut dst_simd = vec![0u8; 2048 * block_sz];
+            decode_scalar_ref(bc, &src, &mut dst_ref, &t).unwrap();
+            decode(bc, &src, &mut dst_simd, &t).unwrap();
+            assert_eq!(dst_simd, dst_ref, "BC{bc} realistic full decode mismatch");
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_tail_and_truncation() {
+        let t = Tables::builtin().unwrap();
+        for &bc in &[1u8, 3, 4, 5, 6, 7] {
+            let (_, widths, per) = bc_params(bc);
+            let blocks = 24;
+            let (src, _) = build_bcpack_stream(&t, bc, blocks, 0x7777 + u64::from(bc), 19);
+
+            // Trailing extra bytes must be ignored identically.
+            for extra in [1usize, 3, 7, 8, 9, 64] {
+                let mut padded = src.clone();
+                padded.extend((0..extra).map(|i| ((i * 37) ^ 0xA5) as u8));
+                verify_all_backends_lanes(
+                    &t,
+                    widths,
+                    per,
+                    blocks,
+                    &padded,
+                    &format!("BC{bc} trailing+{extra}"),
+                );
+            }
+
+            // Every truncated prefix 0..src.len() must agree on Ok/Err and bytes.
+            for cut in 0..src.len() {
+                verify_all_backends_lanes(
+                    &t,
+                    widths,
+                    per,
+                    blocks,
+                    &src[..cut],
+                    &format!("BC{bc} truncated@{cut}/{}", src.len()),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_renorm_and_fragment_edge_cases() {
+        let t = Tables::builtin().unwrap();
+
+        // 1. Models with freq[m][b] == 1 (127 buckets in BUILTIN, e.g. m=11 b=1, m=28 b=1,2).
+        //    Craft payloads exercising every bucket b=0..8, freq==1, and x >= 0x8000_0000.
+        for &bc in &[1u8, 5, 7] {
+            let (_, widths, per) = bc_params(bc);
+            let n_lanes = widths.len();
+            let blocks = 32;
+            let total = blocks * per;
+            let mut lane_bytes: Vec<std::collections::VecDeque<u8>> = Vec::with_capacity(n_lanes);
+            for j in 0..n_lanes {
+                // Pick shapes 11..15 which have freq==1 buckets in BUILTIN.
+                let shape = (11 + (j % 5)) as u8;
+                let max_sym = 1usize << (widths[j] + 1);
+                let mut syms: Vec<u8> = (0..total)
+                    .map(|k| ((k * 7 + j * 13) % max_sym) as u8)
+                    .collect();
+                syms.push(0);
+                // Alternate short fragments (including 1-symbol fragments) and long fragments.
+                let mut stream = Vec::new();
+                let mut off = 0;
+                let mut step = 1usize;
+                while off < syms.len() {
+                    let end = (off + step).min(syms.len());
+                    stream.extend_from_slice(&encode_fragment(
+                        &t,
+                        widths[j],
+                        0,
+                        shape,
+                        true,
+                        &syms[off..end],
+                    ));
+                    off = end;
+                    step = if step == 1 {
+                        7
+                    } else if step == 7 {
+                        3
+                    } else {
+                        1
+                    };
+                }
+                lane_bytes.push(stream.into());
+            }
+            let mut interleaved = Vec::new();
+            let mut check = vec![0u8; blocks * n_lanes * per];
+            lanes(
+                &t,
+                widths,
+                per,
+                blocks,
+                |j| {
+                    let b = lane_bytes[j].pop_front()?;
+                    interleaved.push(b);
+                    Some(b)
+                },
+                &mut check,
+            )
+            .unwrap();
+            verify_all_backends_lanes(
+                &t,
+                widths,
+                per,
+                blocks,
+                &interleaved,
+                &format!("BC{bc} freq1+shortfrags"),
+            );
+        }
+
+        // 2. Non-reset fragments (reset=false), slot==0 (x=0x0200_0000), x==LOW (0x0100_0000),
+        //    x >= 0x8000_0000, and end-of-fragment byte-read-does-not-reach-carried-state!
+        //    Directly construct raw lane byte streams with crafted headers & payloads.
+        let crafted_cases: &[(&str, u8, usize, &[u8])] = &[
+            // All-zero bytes: triggers phase0 hdr=0 (reset=false, short, shape=0), len=1, payload=0x00
+            // -> x=0 <= LOW with left=0 (end_frag, reset=false)!
+            ("all_zeros_bc1", 1, 4, &[0u8; 256]),
+            ("all_zeros_bc7", 7, 4, &[0u8; 512]),
+            // High bytes (0xFF): triggers long=true, reset=true, x >= 0x8000_0000!
+            ("all_ff_bc7", 7, 8, &[0xffu8; 1024]),
+            // Alternating 0x02, 0x00, 0x00, 0x00 to trigger slot==0 (x=0x0200_0000 > LOW)!
+            (
+                "slot_zero_bc7",
+                7,
+                8,
+                &[0x00, 0x08, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00].repeat(64),
+            ),
+            // x == LOW (0x0100_0000) with left > 0 and left == 0!
+            (
+                "x_eq_low_bc1",
+                1,
+                4,
+                &[
+                    0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x10, 0x03, 0x01, 0x00, 0x00, 0x00,
+                ]
+                .repeat(32),
+            ),
+            // Empty stream
+            ("empty_bc1", 1, 1, &[]),
+            ("empty_bc7", 7, 1, &[]),
+            // Short streams 1..7 bytes (< ROUND_BYTES while 12/16 lanes want bytes!)
+            ("short3_bc7", 7, 1, &[0x10, 0x05, 0x80]),
+            (
+                "short7_bc7",
+                7,
+                1,
+                &[0x10, 0x05, 0x80, 0x00, 0x01, 0x02, 0x03],
+            ),
+            (
+                "short8_bc7",
+                7,
+                1,
+                &[0x10, 0x05, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04],
+            ),
+            (
+                "short9_bc7",
+                7,
+                1,
+                &[0x10, 0x05, 0x80, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05],
+            ),
+        ];
+        for &(name, bc, blocks, src) in crafted_cases {
+            let (_, widths, per) = bc_params(bc);
+            verify_all_backends_lanes(&t, widths, per, blocks, src, name);
+        }
+
+        // 3. Long fragment (> 256 payload bytes) with reset=false carried into a second fragment.
+        {
+            let (_, widths, per) = bc_params(7);
+            let blocks = 400;
+            let (src, _) = build_bcpack_stream(&t, 7, blocks, 0x4242, 400);
+            // Flip reset bits off in early header bytes to exercise non-reset carry-over.
+            let mut mutated = src.clone();
+            for b in mutated.iter_mut().take(16) {
+                *b &= !0x10;
+            }
+            verify_all_backends_lanes(&t, widths, per, blocks, &mutated, "BC7 long+no-reset");
+        }
+
+        // 4. Custom synthetic Tables with freq[m][0] == 1 and freq[m][b] == 1.
+        {
+            let mut custom_bytes = BUILTIN.to_vec();
+            // Rewrite model 0 (used = 2 buckets: b=0 has 1 symbol, b=1 has 1 symbol):
+            // freq[0] = 1, freq[1] = 65535 -> tiles 65536!
+            custom_bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+            custom_bytes[2..4].copy_from_slice(&65535u16.to_le_bytes());
+            // Rewrite model 1 (used = 2): freq[0] = 65535, freq[1] = 1 -> tiles 65536!
+            custom_bytes[18..20].copy_from_slice(&65535u16.to_le_bytes());
+            custom_bytes[20..22].copy_from_slice(&1u16.to_le_bytes());
+            let custom_t = Tables::parse(&custom_bytes).unwrap();
+            let (_, widths, per) = bc_params(7);
+            let mut rng = Rng(0x9999);
+            for case in 0..64 {
+                let len = 16 + rng.range(256);
+                let data: Vec<u8> = (0..len)
+                    .map(|i| {
+                        if i < 16 {
+                            0xC0 | (case as u8 & 1)
+                        } else {
+                            rng.u32() as u8
+                        }
+                    })
+                    .collect();
+                verify_all_backends_lanes(
+                    &custom_t,
+                    widths,
+                    per,
+                    4,
+                    &data,
+                    &format!("custom_tbl_{case}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_malformed_and_fuzz() {
+        let t = Tables::builtin().unwrap();
+        let mut rng = Rng(0xF00D_FACE_1234_5678);
+
+        // 2,000 random / bit-flipped / malformed inputs across all BC formats.
+        let formats = [1u8, 3, 4, 5, 6, 7];
+        for iter in 0..2000usize {
+            let bc = formats[iter % formats.len()];
+            let (_, widths, per) = bc_params(bc);
+            let blocks = 1 + rng.range(24);
+            let src: Vec<u8> = if iter % 3 == 0 {
+                // Pure random bytes (exercises malformed headers, slot==0, x==LOW, x>=2^31, early EOF).
+                let len = rng.range(512);
+                (0..len).map(|_| rng.u32() as u8).collect()
+            } else if iter % 3 == 1 {
+                // Valid stream with 1..5 random byte mutations (exercises corrupt mid-stream & non-reset).
+                let (mut s, _) =
+                    build_bcpack_stream(&t, bc, blocks, rng.next_u64() | 1, 7 + rng.range(40));
+                if !s.is_empty() {
+                    let flips = 1 + rng.range(5);
+                    for _ in 0..flips {
+                        let idx = rng.range(s.len());
+                        s[idx] ^= (1 + rng.range(255)) as u8;
+                    }
+                }
+                s
+            } else {
+                // Biased bytes (0x00, 0x01, 0x10, 0x20, 0x80, 0xFF) to hit boundary states densely.
+                const BIAS: [u8; 8] = [0x00, 0x01, 0x10, 0x20, 0x40, 0x80, 0xFE, 0xFF];
+                let len = rng.range(384);
+                (0..len).map(|_| BIAS[rng.range(BIAS.len())]).collect()
+            };
+            verify_all_backends_lanes(
+                &t,
+                widths,
+                per,
+                blocks,
+                &src,
+                &format!("fuzz_{iter}_BC{bc}"),
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    #[allow(clippy::incompatible_msrv)]
+    fn bcpack_throughput_compare() {
+        let t = Tables::builtin().unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+        #[cfg(target_arch = "x86_64")]
+        let has_avx512 = std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("bmi2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx512 = false;
+        println!("CPU features: avx2={has_avx2}, avx512={has_avx512}");
+
+        fn median_mbs(out_mb_per_trial: f64, trials: usize, mut f: impl FnMut()) -> f64 {
+            let mut vals = Vec::with_capacity(trials);
+            for _ in 0..trials {
+                let t0 = std::time::Instant::now();
+                f();
+                vals.push(out_mb_per_trial / t0.elapsed().as_secs_f64());
+            }
+            vals.sort_by(f64::total_cmp);
+            vals[trials / 2]
+        }
+
+        for &(mode_name, realistic) in &[
+            ("Real-shaped compressible (~35-47% ratio)", true),
+            ("High-entropy stress (~100-152% ratio)", false),
+        ] {
+            println!("\n=== {mode_name} (median of 5 trials, 1 core) ===");
+            println!(
+                "{:<4} | {:>7} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>8}",
+                "Fmt",
+                "Ratio",
+                "Sc lanes",
+                "AVX2 lanes",
+                "512 lanes",
+                "Sc full",
+                "SIMD full",
+                "Speedup"
+            );
+            for &bc in &[1u8, 3, 4, 5, 6, 7] {
+                let (block_sz, widths, per) = bc_params(bc);
+                let blocks = 32768; // 256 KB (BC1/4) or 512 KB (BC3/5/6/7)
+                let (src, _) = if realistic {
+                    build_realistic_bcpack_stream(&t, bc, blocks, 0xABCD_0000 + u64::from(bc))
+                } else {
+                    build_bcpack_stream(&t, bc, blocks, 0x1234_5678 + u64::from(bc), 2048)
+                };
+                let mut dst = vec![0u8; blocks * block_sz];
+                let mut rec = vec![0u8; blocks * widths.len() * per];
+                let iters = 10usize;
+                let out_mb = (blocks * block_sz * iters) as f64 / (1024.0 * 1024.0);
+
+                // Warm up
+                decode(bc, &src, &mut dst, &t).unwrap();
+
+                let sc_lanes_mbs = median_mbs(out_mb, 5, || {
+                    for _ in 0..iters {
+                        let mut next = src.iter().copied();
+                        lanes(&t, widths, per, blocks, |_| next.next(), &mut rec).unwrap();
+                        std::hint::black_box(&rec);
+                    }
+                });
+
+                let avx2_lanes_mbs = if has_avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        median_mbs(out_mb, 5, || {
+                            for _ in 0..iters {
+                                unsafe {
+                                    simd::lanes_avx2(&t, widths, per, blocks, &src, &mut rec)
+                                }
+                                .unwrap();
+                                std::hint::black_box(&rec);
+                            }
+                        })
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+
+                let avx512_lanes_mbs = if has_avx512 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        median_mbs(out_mb, 5, || {
+                            for _ in 0..iters {
+                                unsafe {
+                                    simd::lanes_avx512(&t, widths, per, blocks, &src, &mut rec)
+                                }
+                                .unwrap();
+                                std::hint::black_box(&rec);
+                            }
+                        })
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+
+                let sc_full_mbs = median_mbs(out_mb, 5, || {
+                    for _ in 0..iters {
+                        decode_scalar_ref(bc, &src, &mut dst, &t).unwrap();
+                        std::hint::black_box(&dst);
+                    }
+                });
+
+                let simd_full_mbs = median_mbs(out_mb, 5, || {
+                    for _ in 0..iters {
+                        decode(bc, &src, &mut dst, &t).unwrap();
+                        std::hint::black_box(&dst);
+                    }
+                });
+
+                let ratio = 100.0 * src.len() as f64 / dst.len() as f64;
+                println!(
+                    "BC{bc:<2} | {:>6.1}% | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>7.2}x",
+                    ratio,
+                    sc_lanes_mbs,
+                    avx2_lanes_mbs,
+                    avx512_lanes_mbs,
+                    sc_full_mbs,
+                    simd_full_mbs,
+                    simd_full_mbs / sc_full_mbs,
+                );
+            }
+        }
     }
 }
