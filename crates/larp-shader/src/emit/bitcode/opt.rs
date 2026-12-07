@@ -661,7 +661,8 @@ impl Module {
             // that goes one way leaves blocks with one way in, and LICM
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
             let mut licm_cheap: HashMap<usize, usize> = HashMap::new();
-            for _ in 0..6 {
+            let rounds = if passes & OPT_IN != 0 { 6 } else { 4 };
+            for _ in 0..rounds {
                 let mut changed = false;
                 if passes & HOIST != 0 {
                     changed |= self.hoist_handles();
@@ -1296,7 +1297,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    fn class(&self, effects: &[Effect], i: u32, deep_const_loads: bool) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -1305,22 +1306,37 @@ impl Module {
             | Op::Extract(..)
             | Op::Gep(..) => Effect::Pure,
             Op::Load(p) => {
-                // A constant table reads the same whatever is stored (walk
-                // arbitrarily deep GEP chains).
-                let mut cur = *p;
-                for _ in 0..=self.insts.len() {
-                    match cur {
-                        V::Global(g) if self.globals[g as usize].init.is_some() => {
-                            return Effect::Pure;
-                        }
-                        V::Inst(g) => match &self.insts[g as usize].op {
-                            Op::Gep(_, base, _) => cur = *base,
+                // A constant table reads the same whatever is stored; only
+                // opt-in passes walk multi-hop GEP chains so default passes
+                // stay identical to `main`.
+                if deep_const_loads {
+                    let mut cur = *p;
+                    for _ in 0..=self.insts.len() {
+                        match cur {
+                            V::Global(g) if self.globals[g as usize].init.is_some() => {
+                                return Effect::Pure;
+                            }
+                            V::Inst(g) => match &self.insts[g as usize].op {
+                                Op::Gep(_, base, _) => cur = *base,
+                                _ => break,
+                            },
                             _ => break,
+                        }
+                    }
+                    Effect::Reads
+                } else {
+                    let base = match *p {
+                        V::Inst(g) => match &self.insts[g as usize].op {
+                            Op::Gep(_, base, _) => *base,
+                            _ => *p,
                         },
-                        _ => break,
+                        _ => *p,
+                    };
+                    match base {
+                        V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                        _ => Effect::Reads,
                     }
                 }
-                Effect::Reads
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
@@ -1827,7 +1843,7 @@ impl Module {
             | Op::Extract(..)
             | Op::Gep(..) => true,
             Op::Load(p) => {
-                self.class(effects, i) == Effect::Pure
+                self.class(effects, i, true) == Effect::Pure
                     && (guaranteed
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
@@ -2182,6 +2198,7 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        let deep_const_loads = passes & OPT_IN != 0;
         let escaped = if passes & BARRIERS != 0 {
             self.escaped_globals(&tree.order)
         } else {
@@ -2336,7 +2353,7 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(&effects, i, deep_const_loads);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
                     Effect::Reads => fixed
@@ -3837,6 +3854,80 @@ mod tests {
             assert_eq!(home(&m, r), Some(then));
             assert_eq!(home(&m, h), Some(then));
             assert_eq!(home(&m, a), Some(then));
+            m.write();
+        }
+    }
+
+    #[test]
+    fn deep_const_global_load_classification_is_gated_by_opt_in() {
+        let build = || {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let (k0, k1, k10, k20, k30, k40) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(10),
+                k.m.i32(20),
+                k.m.i32(30),
+                k.m.i32(40),
+            );
+            let row_ty = k.m.array(2, i32t);
+            let mat_ty = k.m.array(2, row_ty);
+            let r0 = k.m.aggregate(row_ty, &[k10, k20]);
+            let r1 = k.m.aggregate(row_ty, &[k30, k40]);
+            let mat_init = k.m.aggregate(mat_ty, &[r0, r1]);
+            let mat = k.m.constant_global("const_mat", mat_init);
+            let vec_tbl = k.m.constant_global("const_vec", r0);
+
+            let entry = k.b;
+            let next_blk = k.m.new_block();
+            let dyn_i = k.m.call(entry, k.reads, vec![k0, k0]);
+            let dyn_j = k.m.call(entry, k.reads, vec![k1, k1]);
+
+            let p_1hop = k.m.element(entry, vec_tbl, dyn_i);
+            let ld_1hop = k.m.load(entry, p_1hop);
+
+            let row_p1 = k.m.element(entry, mat, dyn_i);
+            let elem_p1 = k.m.element(entry, row_p1, dyn_j);
+            let ld_2hop_first = k.m.load(entry, elem_p1);
+            k.m.call(entry, k.writes, vec![ld_1hop, ld_2hop_first]);
+            k.m.terminate(entry, Term::Br(next_blk));
+
+            let row_p2 = k.m.element(next_blk, mat, dyn_i);
+            let elem_p2 = k.m.element(next_blk, row_p2, dyn_j);
+            let ld_2hop_second = k.m.load(next_blk, elem_p2);
+            k.m.call(next_blk, k.writes, vec![k1, ld_2hop_second]);
+            k.m.terminate(next_blk, Term::Ret);
+
+            (k.m, entry, next_blk, ld_1hop, ld_2hop_first, ld_2hop_second)
+        };
+
+        let (m, _, _, ld_1hop, ld_2hop_first, _) = build();
+        let effects = m.effects();
+        assert_eq!(m.class(&effects, inst_id(ld_1hop), false), Effect::Pure);
+        assert_eq!(m.class(&effects, inst_id(ld_1hop), true), Effect::Pure);
+        assert_eq!(m.class(&effects, inst_id(ld_2hop_first), false), Effect::Reads);
+        assert_eq!(m.class(&effects, inst_id(ld_2hop_first), true), Effect::Pure);
+
+        // With `OPT_IN` disabled (`MODULE` / `ALL`), the 2-hop constant-global load stays
+        // `Effect::Reads` (identical to `main`) and does not merge across blocks/writes.
+        for passes in [MODULE, ALL] {
+            let (mut m, entry, next_blk, _, ld_first, ld_second) = build();
+            m.optimise(passes);
+            assert_eq!(home(&m, ld_first), Some(entry));
+            assert_eq!(home(&m, ld_second), Some(next_blk));
+            assert_eq!(stores(&m, next_blk)[0][1], ld_second);
+            m.write();
+        }
+
+        // With any `OPT_IN` pass enabled, the 2-hop constant-global load classifies as
+        // `Effect::Pure` and deduplicates across dominated blocks and intervening writes.
+        for passes in [MODULE | LICM, MODULE | BARRIERS, MODULE | HOIST, MODULE | OPT_IN] {
+            let (mut m, entry, next_blk, _, ld_first, ld_second) = build();
+            m.optimise(passes);
+            assert_eq!(home(&m, ld_first), Some(entry));
+            assert_eq!(home(&m, ld_second), None);
+            assert_eq!(stores(&m, next_blk)[0][1], ld_first);
             m.write();
         }
     }

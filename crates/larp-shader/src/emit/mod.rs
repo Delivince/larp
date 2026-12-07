@@ -188,6 +188,7 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 ///
