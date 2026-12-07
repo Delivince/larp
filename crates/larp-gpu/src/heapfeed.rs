@@ -230,17 +230,6 @@ fn coalesce_on() -> bool {
     })
 }
 
-fn coalesce_gap() -> u64 {
-    static GAP: OnceLock<u64> = OnceLock::new();
-    *GAP.get_or_init(|| {
-        std::env::var("LARP_HEAP_GAP")
-            .ok()
-            .or_else(|| std::env::var("LARP_HEAP_COALESCE_GAP").ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(COALESCE_GAP, |g| g.min(MAX_SPAN_BYTES))
-    })
-}
-
 /// A snapshotted small fed-heap write buffered in `Feed::scratch`.
 /// Every entry has `len > 0`, so `scratch_off` is strictly monotonically
 /// increasing in chronological capture order across partial flush retries.
@@ -451,11 +440,26 @@ fn compact_pending_writes(pending: &mut [SmallWrite], scratch: &mut Vec<u8>) {
 
 /// Returns whether a direct write `[rel_from, rel_to)` intersects any buffered
 /// small write or lies within `pad` bytes of one (which could be bridged during
-/// coalescing).
-fn pending_conflicts(pending: &[SmallWrite], rel_from: u64, rel_to: u64, pad: u64) -> bool {
+/// coalescing). `[min_at, max_end)` is the bounding envelope of `pending`.
+fn pending_conflicts(
+    pending: &[SmallWrite],
+    min_at: u64,
+    max_end: u64,
+    rel_from: u64,
+    rel_to: u64,
+    pad: u64,
+) -> bool {
     let lo = rel_from.saturating_sub(pad);
     let hi = rel_to.saturating_add(pad);
+    if lo >= max_end || hi <= min_at {
+        return false;
+    }
     pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
+}
+
+/// Keeps only the un-flushed tail of `writes` starting at `first_unflushed`.
+fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize) {
+    writes.drain(..first_unflushed);
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -471,6 +475,8 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
+    pending_min_at: u64,
+    pending_max_end: u64,
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
@@ -495,6 +501,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     pending_small: Vec::new(),
+    pending_min_at: u64::MAX,
+    pending_max_end: 0,
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
     block_buf: Vec::new(),
@@ -619,6 +627,19 @@ fn can_coalesce_span(
 }
 
 impl Feed {
+    fn reset_pending_bounds(&mut self) {
+        self.pending_min_at = u64::MAX;
+        self.pending_max_end = 0;
+    }
+
+    fn recompute_pending_bounds(&mut self) {
+        self.reset_pending_bounds();
+        for w in &self.pending_small {
+            self.pending_min_at = self.pending_min_at.min(w.at);
+            self.pending_max_end = self.pending_max_end.max(w.at + u64::from(w.len));
+        }
+    }
+
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
     /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
     /// buffer; remaining blocks stay in `pending_small` to resume on retry.
@@ -628,6 +649,7 @@ impl Feed {
         }
         let Some(heap) = &self.heap else {
             self.pending_small.clear();
+            self.reset_pending_bounds();
             self.scratch.clear();
             return Ok(());
         };
@@ -645,7 +667,7 @@ impl Feed {
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { coalesce_gap() };
+        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -664,8 +686,9 @@ impl Feed {
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
                     // retrying after `want.make()` emits them in exact order.
-                    writes.drain(..block.first);
+                    retain_unflushed_writes(&mut writes, block.first);
                     self.pending_small = writes;
+                    self.recompute_pending_bounds();
                     blocks.clear();
                     self.coalesced_blocks = blocks;
                     return Err(want);
@@ -710,6 +733,7 @@ impl Feed {
             writes.shrink_to(65536);
         }
         self.pending_small = writes;
+        self.reset_pending_bounds();
         blocks.clear();
         if blocks.capacity() > 65536 {
             blocks.shrink_to(65536);
@@ -767,8 +791,11 @@ impl Feed {
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
+            let at = (from - start) as u64;
+            self.pending_min_at = self.pending_min_at.min(at);
+            self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
             self.pending_small.push(SmallWrite {
-                at: (from - start) as u64,
+                at,
                 scratch_off: scratch_off as u32,
                 len: byte_len as u32,
             });
@@ -781,8 +808,17 @@ impl Feed {
         // write overlaps or lies within a bridgeable gap of buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { coalesce_gap() };
-        if !self.pending_small.is_empty() && pending_conflicts(&self.pending_small, rel_from, rel_to, pad) {
+        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        if !self.pending_small.is_empty()
+            && pending_conflicts(
+                &self.pending_small,
+                self.pending_min_at,
+                self.pending_max_end,
+                rel_from,
+                rel_to,
+                pad,
+            )
+        {
             self.flush_pending(made)?;
         }
         let len = byte_len as u64;
@@ -2170,61 +2206,45 @@ fn take_queued_pieces<T>(
 /// needed) and returns `(queued, card_buffer)` for submission `number`.
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut made: Option<Made> = None;
-    loop {
+    let (mut guard, held) = loop {
         let mut guard = feed();
         let held = std::time::Instant::now();
-        if let Err(want) = guard.flush_pending(&mut made) {
-            drop(guard);
-            count(HELD_US, held.elapsed().as_micros() as u64);
-            drop(made.take());
-            match want.make() {
-                Some(m) => {
-                    made = Some(m);
-                    continue;
-                }
-                None => {
-                    no_upload_memory();
-                    // Preserve any remaining un-flushed `pending_small` / `scratch`
-                    // so the next submission retries them once upload memory frees
-                    // up instead of silently dropping part of the batch. Compact
-                    // `scratch` so bytes from already-flushed blocks do not pin
-                    // `SCRATCH_CAP` on subsequent small writes.
-                    let mut guard = feed();
-                    let held = std::time::Instant::now();
-                    if !guard.pending_small.is_empty() {
-                        let Feed { pending_small, scratch, .. } = &mut *guard;
-                        compact_pending_writes(pending_small, scratch);
-                    }
-                    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
-                    if guard.queued.is_empty() {
-                        drop(guard);
-                        count(HELD_US, held.elapsed().as_micros() as u64);
-                        return None;
-                    }
-                    let queued = std::mem::take(&mut guard.queued);
-                    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-                    let buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
-                    drop(guard);
-                    count(HELD_US, held.elapsed().as_micros() as u64);
-                    return buffer.map(|b| (queued, b));
-                }
-            }
-        }
-        QUEUED.store(false, Ordering::Release);
-        if guard.queued.is_empty() {
-            drop(guard);
-            count(HELD_US, held.elapsed().as_micros() as u64);
-            drop(made);
-            return None;
-        }
-        let queued = std::mem::take(&mut guard.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-        let buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
+        let Err(want) = guard.flush_pending(&mut made) else {
+            break (guard, held);
+        };
         drop(guard);
         count(HELD_US, held.elapsed().as_micros() as u64);
-        drop(made);
-        return buffer.map(|b| (queued, b));
-    }
+        drop(made.take());
+        if let Some(m) = want.make() {
+            made = Some(m);
+            continue;
+        }
+        no_upload_memory();
+        // Preserve any remaining un-flushed `pending_small` / `scratch`
+        // so the next submission retries them once upload memory frees
+        // up instead of silently dropping part of the batch. Compact
+        // `scratch` so bytes from already-flushed blocks do not pin
+        // `SCRATCH_CAP` on subsequent small writes.
+        let mut guard = feed();
+        let held = std::time::Instant::now();
+        if !guard.pending_small.is_empty() {
+            let Feed { pending_small, scratch, .. } = &mut *guard;
+            compact_pending_writes(pending_small, scratch);
+        }
+        break (guard, held);
+    };
+    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+    let out = if guard.queued.is_empty() {
+        None
+    } else {
+        let queued = std::mem::take(&mut guard.queued);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+        guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
+    };
+    drop(guard);
+    count(HELD_US, held.elapsed().as_micros() as u64);
+    drop(made);
+    out
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
@@ -2417,8 +2437,7 @@ mod coalesce_tests {
         coalesce_spans_into(&mut pending, heap_start, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
         assert_eq!(blocks.len(), 5);
         // Simulate Err(want) on block index 3: keep remaining tail [3..].
-        let keep_from = blocks[3].first;
-        pending.drain(..keep_from);
+        retain_unflushed_writes(&mut pending, blocks[3].first);
         assert_eq!(pending.len(), 2);
 
         // While the Feed lock is dropped for want.make(), another thread writes
@@ -2519,14 +2538,15 @@ mod coalesce_tests {
             SmallWrite { at: 1000, scratch_off: 0, len: 64 },
             SmallWrite { at: 5000, scratch_off: 64, len: 32 },
         ];
-        // Far away from all pending writes -> no flush needed
-        assert!(!pending_conflicts(&pending, 20_000, 30_000, 512));
+        // Far away in both directions -> no flush needed (O(1) envelope skip)
+        assert!(!pending_conflicts(&pending, 1000, 5032, 20_000, 30_000, 512));
+        assert!(!pending_conflicts(&pending, 1000, 5032, 0, 400, 512));
         // Strictly outside pad (1064 + 512 = 1576) -> no conflict
-        assert!(!pending_conflicts(&pending, 1576, 4488, 512));
+        assert!(!pending_conflicts(&pending, 1000, 5032, 1576, 4488, 512));
         // Within pad of [1000, 1064) -> conflict
-        assert!(pending_conflicts(&pending, 1500, 4000, 512));
+        assert!(pending_conflicts(&pending, 1000, 5032, 1500, 4000, 512));
         // Direct overlap with [5000, 5032) even with pad == 0 -> conflict
-        assert!(pending_conflicts(&pending, 5016, 12_000, 0));
+        assert!(pending_conflicts(&pending, 1000, 5032, 5016, 12_000, 0));
     }
 
     #[test]
