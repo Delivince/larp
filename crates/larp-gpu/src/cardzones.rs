@@ -955,7 +955,10 @@ pub(crate) fn report() {
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
-        let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        let hz = crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(queue))
+            .map(|(_, hz)| hz)
+            .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
