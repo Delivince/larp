@@ -1042,18 +1042,71 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
 /// streaming rebuilds while keeping idle memory bounded on 6–8 GiB GPUs.
 const LIVE_SLAB_MIN: u64 = 2 << 20;
 
+/// Hard upper bound on total outstanding CPU-visible [`LiveSlab`] memory across the active
+/// cursor, cached [`Live`] snapshots, in-flight command lists (`l.hold`), and pending
+/// [`crate::host::retire`] entries (4 slabs = 8 MiB). When reached under a burst of BLAS
+/// churn while GPU completions are backed up, [`upload_live_tables`] returns `None` and
+/// [`record_jobs`] falls back to per-list `l.scratch` uploads instead of allocating more slabs.
+const LIVE_SLAB_MAX_BYTES: u64 = 4 * LIVE_SLAB_MIN;
+
+/// Hard byte budget shared by [`LiveSlabPool`] and every live [`SlabReserve`].
+struct SlabBudget {
+    max_bytes: u64,
+    outstanding: AtomicU64,
+}
+
+impl SlabBudget {
+    fn new(max_bytes: u64) -> Self {
+        Self { max_bytes, outstanding: AtomicU64::new(0) }
+    }
+
+    fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<SlabReserve> {
+        let mut cur = self.outstanding.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > self.max_bytes {
+                return None;
+            }
+            match self.outstanding.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(SlabReserve { bytes, budget: Arc::clone(self) }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn outstanding(&self) -> u64 {
+        self.outstanding.load(Ordering::Acquire)
+    }
+}
+
+/// RAII byte reservation against [`SlabBudget`], kept alive inside [`LiveSlab`] and moved
+/// alongside its `ID3D12Resource` into [`crate::host::retire`] so the budget only releases
+/// once the underlying GPU buffer is actually destroyed after in-flight submissions finish.
+struct SlabReserve {
+    bytes: u64,
+    budget: Arc<SlabBudget>,
+}
+
+impl Drop for SlabReserve {
+    fn drop(&mut self) {
+        self.budget.outstanding.fetch_sub(self.bytes, Ordering::Release);
+    }
+}
+
 /// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots.
 ///
 /// Each rebuild carves a fresh 256-byte-aligned slice via a monotonic cursor, so concurrent
 /// in-flight command lists reading older snapshots can never be overwritten. Placed in
 /// CPU-visible VRAM (`card_mapped_buffer`, i.e. `GPU_UPLOAD` / NVAPI CVV) when available so
 /// [`INSTANCES`] binary-searches `table` in VRAM instead of across PCIe, with fallback to a
-/// persistent upload buffer. Retired on drop when the last snapshot referencing it is gone.
+/// persistent upload buffer. Retired on drop alongside its [`SlabReserve`] when the cursor,
+/// last snapshot, and all in-flight lists referencing it are gone.
 struct LiveSlab {
     resource: Option<ID3D12Resource>,
+    reserve: Option<SlabReserve>,
     data: *mut u8,
     gpu: u64,
-    cap: u64,
 }
 // SAFETY: D3D12 resources are free-threaded; each caller writes only its own disjoint slice.
 unsafe impl Send for LiveSlab {}
@@ -1062,18 +1115,74 @@ unsafe impl Sync for LiveSlab {}
 
 impl Drop for LiveSlab {
     fn drop(&mut self) {
+        let reserve = self.reserve.take();
         if let Some(resource) = self.resource.take() {
-            crate::host::retire(resource);
+            // Keep `reserve` alive inside `host::retire` until the resource is actually
+            // destroyed after running GPU submissions finish.
+            crate::host::retire((resource, reserve));
         }
     }
 }
 
-struct LiveSlabCursor {
-    slab: Arc<LiveSlab>,
+struct LiveSlabCursor<S> {
+    slab: Arc<S>,
     used: u64,
+    cap: u64,
 }
 
-static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+/// Bump-allocating slab pool enforcing a hard [`SlabBudget`] ceiling across all live slabs.
+struct LiveSlabPool<S> {
+    cursor: Mutex<Option<LiveSlabCursor<S>>>,
+    budget: Arc<SlabBudget>,
+}
+
+impl<S> LiveSlabPool<S> {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            cursor: Mutex::new(None),
+            budget: Arc::new(SlabBudget::new(max_bytes)),
+        }
+    }
+
+    /// Carves a `total`-byte slice from the active slab, or reserves `cap = total.max(min_cap)`
+    /// bytes under [`SlabBudget`] and calls `make_slab(cap, reserve)` to install a fresh slab.
+    /// Returns `None` if reserving a new slab would exceed `budget.max_bytes` or allocation fails.
+    fn carve_or_alloc<F>(&self, total: u64, min_cap: u64, make_slab: F) -> Option<(Arc<S>, u64)>
+    where
+        F: FnOnce(u64, SlabReserve) -> Option<S>,
+    {
+        let existing = {
+            let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            cur.as_mut().and_then(|c| {
+                let end = c.used.checked_add(total)?;
+                if end <= c.cap {
+                    let at = c.used;
+                    c.used = end;
+                    Some((c.slab.clone(), at))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(pair) = existing {
+            return Some(pair);
+        }
+        let cap = total.max(min_cap);
+        let reserve = self.budget.try_reserve(cap)?;
+        let slab = Arc::new(make_slab(cap, reserve)?);
+        let old = {
+            let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            cur.replace(LiveSlabCursor { slab: slab.clone(), used: total, cap })
+        };
+        drop(old);
+        Some((slab, 0))
+    }
+}
+
+fn live_slab_pool() -> &'static LiveSlabPool<LiveSlab> {
+    static POOL: std::sync::OnceLock<LiveSlabPool<LiveSlab>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| LiveSlabPool::new(LIVE_SLAB_MAX_BYTES))
+}
 
 /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`],
 /// built once when [`BOTTOMS`] changes and reused across every top-level build until the next
@@ -1085,51 +1194,27 @@ struct LiveGpu {
 }
 
 /// Carves a disjoint slice from the active [`LiveSlab`] (allocating a new slab only when the
-/// current one is full) and populates it with `table` and `offsets`.
+/// current one is full and within [`LIVE_SLAB_MAX_BYTES`]) and populates it with `table` and
+/// `offsets`.
 ///
-/// Memory lifetime bound: `upload_live_tables` only runs in [`live`] when a top-level build
-/// observes a newer [`BOTTOMS`] generation (not on every individual BLAS insertion). Even with
-/// 2,000 live bottom levels (~40 KiB per snapshot), a single 2 MiB slab holds ~51 rebuilds
-/// (~15+ frames at 1–3 TLAS rebuilds/frame). Recorded command lists hold the underlying
-/// `ID3D12Resource` via `l.keep(res)`, and once the cursor and last [`Live`] referencing a slab
-/// drop, `LiveSlab::drop` calls `host::retire` so the resource is released as soon as running
-/// submissions finish — keeping resident slab memory bounded to the active slab plus any slab
-/// retired by in-flight frames (typically <= 2 slabs / 4 MiB).
+/// Hard memory bound: total outstanding CPU-visible slab memory is capped in code at
+/// [`LIVE_SLAB_MAX_BYTES`] (8 MiB) via [`SlabBudget`]. Each [`LiveSlab`] holds a [`SlabReserve`]
+/// that stays alive while referenced by the active cursor, cached [`Live`] snapshots, in-flight
+/// command lists (`l.hold`), and [`crate::host::retire`]. If a burst of BLAS churn fills the
+/// 8 MiB budget while GPU completions are delayed, this returns `None` and [`record_jobs`]
+/// safely falls back to per-list `l.scratch` uploads until older slabs retire.
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
-    let existing = {
-        let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-        cur.as_mut().and_then(|c| {
-            let end = c.used.checked_add(total)?;
-            if end <= c.slab.cap {
-                let at = c.used;
-                c.used = end;
-                Some((c.slab.clone(), at))
-            } else {
-                None
-            }
-        })
-    };
-    let (slab, slice_at) = match existing {
-        Some(pair) => pair,
-        None => {
-            let host = host()?;
-            let cap = total.max(LIVE_SLAB_MIN);
-            let (resource, data) = host
-                .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
-                .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
-            crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { resource.GetGPUVirtualAddress() };
-            let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
-            let old = {
-                let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
-            };
-            drop(old);
-            (slab, 0)
-        }
-    };
+    let (slab, slice_at) = live_slab_pool().carve_or_alloc(total, LIVE_SLAB_MIN, |cap, reserve| {
+        let host = host()?;
+        let (resource, data) = host
+            .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+            .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+        crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        Some(LiveSlab { resource: Some(resource), reserve: Some(reserve), data, gpu })
+    })?;
     // SAFETY: `[slice_at, slice_at + total)` is exclusively carved for this snapshot inside
     // `slab.data` (`cap >= slice_at + total`), and both slices fit within their aligned regions.
     unsafe {
@@ -3381,7 +3466,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (table_gpu, offsets_gpu) = if let Some(gpu) = &live.gpu
                 && let Some(res) = &gpu.slab.resource
             {
+                // Retain the `LiveSlab` (and its `SlabReserve` budget) until this command list
+                // completes on the GPU, alongside `l.keep(res)`.
                 l.keep(res);
+                l.hold(Box::new(gpu.slab.clone()));
                 (gpu.table_gpu, gpu.offsets_gpu)
             } else {
                 let bytes = (live.table.len() as u64 * 8).max(16);
@@ -5441,7 +5529,8 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod live_parts_tests {
     use super::{
-        all_distinct_by, live_parts, live_table_layout, needs_pool_barrier, resolve_job_flags,
+        LIVE_SLAB_MAX_BYTES, LIVE_SLAB_MIN, LiveSlabPool, SlabReserve, all_distinct_by, live_parts,
+        live_table_layout, needs_pool_barrier, resolve_job_flags,
     };
 
     #[test]
@@ -5620,5 +5709,61 @@ mod live_parts_tests {
         assert_eq!(resolve_job_flags(false, 0x25, None), (0x05, true));
         assert_eq!(resolve_job_flags(false, 0x25, Some((true, true))), (0x05, true));
         assert_eq!(resolve_job_flags(false, 0x25, Some((false, false))), (0x05, true));
+    }
+
+    #[test]
+    fn live_slab_pool_enforces_hard_byte_cap_under_held_generations() {
+        struct FakeSlab {
+            _reserve: SlabReserve,
+        }
+
+        let pool = LiveSlabPool::<FakeSlab>::new(LIVE_SLAB_MAX_BYTES);
+        let mut held_in_flight = Vec::new();
+        let mut allocs = 0usize;
+        let mut fallbacks = 0usize;
+
+        // Stress 64 consecutive `BOTTOMS` generations (512 KiB each -> 4 slices per 2 MiB slab),
+        // holding every slab snapshot alive as if GPU completions are backed up.
+        let slice_bytes = 512u64 << 10;
+        for _ in 0..64 {
+            match pool.carve_or_alloc(slice_bytes, LIVE_SLAB_MIN, |_cap, reserve| {
+                allocs += 1;
+                Some(FakeSlab { _reserve: reserve })
+            }) {
+                Some((slab, _off)) => held_in_flight.push(slab),
+                None => fallbacks += 1,
+            }
+            assert!(
+                pool.budget.outstanding() <= LIVE_SLAB_MAX_BYTES,
+                "outstanding {} exceeded cap {}",
+                pool.budget.outstanding(),
+                LIVE_SLAB_MAX_BYTES
+            );
+        }
+
+        // Exactly 4 slabs (8 MiB, 16 slices) fit under the cap; the remaining 48 generations
+        // cleanly fall back to `None` instead of allocating unbounded slabs.
+        assert_eq!(allocs, 4);
+        assert_eq!(held_in_flight.len(), 16);
+        assert_eq!(fallbacks, 48);
+        assert_eq!(pool.budget.outstanding(), LIVE_SLAB_MAX_BYTES);
+
+        // Retire the oldest 2 slabs (first 8 slices) as GPU submissions complete: outstanding
+        // drops by 4 MiB and fresh generations resume carving without exceeding the cap.
+        held_in_flight.drain(..8);
+        assert_eq!(pool.budget.outstanding(), LIVE_SLAB_MAX_BYTES - 2 * LIVE_SLAB_MIN);
+        let resumed = pool.carve_or_alloc(slice_bytes, LIVE_SLAB_MIN, |_cap, reserve| {
+            allocs += 1;
+            Some(FakeSlab { _reserve: reserve })
+        });
+        assert!(resumed.is_some());
+        assert_eq!(allocs, 5);
+        assert!(pool.budget.outstanding() <= LIVE_SLAB_MAX_BYTES);
+
+        // Once all in-flight snapshots and the active cursor drop, outstanding returns to 0.
+        drop(resumed);
+        held_in_flight.clear();
+        *pool.cursor.lock().unwrap() = None;
+        assert_eq!(pool.budget.outstanding(), 0);
     }
 }
