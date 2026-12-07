@@ -1080,18 +1080,31 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>) -> usize {
     let shards = shards();
     let mut held: Vec<std::sync::MutexGuard<'static, Shard>> = shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
     let generation = next_generation();
-    let mut any = false;
+    let mut queues = Vec::with_capacity(held.len());
     for s in held.iter_mut() {
         let q = std::mem::take(&mut s.queued);
         take_queued_pieces(&q, |x| (x.arena, x.pieces), |arena| s.staging.taken(arena, number));
-        any |= !q.is_empty();
-        feed_queued.extend(q);
+        queues.push(q);
     }
     drop(held);
-    if any {
-        feed_queued.sort_unstable_by_key(|q| q.seq);
-    }
+    merge_in_seq(feed_queued, queues, |q| q.seq);
     generation
+}
+
+/// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`]
+/// order: the order the copies were numbered in, whichever queue holds them,
+/// so a later copy of the same bytes lands later on the card. Each queue is
+/// in that order already (numbered and pushed under its own lock); the
+/// numbers are unique, so an unstable sort keeps no tie.
+fn merge_in_seq<T>(into: &mut Vec<T>, queues: impl IntoIterator<Item = Vec<T>>, seq: impl Fn(&T) -> u64) {
+    let mut any = false;
+    for q in queues {
+        any |= !q.is_empty();
+        into.extend(q);
+    }
+    if any {
+        into.sort_unstable_by_key(|x| seq(x));
+    }
 }
 
 /// A range queued under the feed's lock whose bytes are taken with it let
@@ -3272,5 +3285,112 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    /// A queued copy as the order sees it: its number, where it lands on the
+    /// card, and the byte it writes (its step, to tell the writes apart).
+    #[derive(Clone, Copy, Debug)]
+    struct Card {
+        seq: u64,
+        at: usize,
+        len: usize,
+        value: u8,
+    }
+
+    fn apply(card: &mut [u8], copies: &[Card]) {
+        for c in copies {
+            card[c.at..c.at + c.len].fill(c.value);
+        }
+    }
+
+    /// Copies numbered across the feed and three shards in one fixed
+    /// interleaving, with overlapping card ranges: the merged queue gives the
+    /// card the bytes of the interleaving applied in order, where the queues
+    /// taken one after the other (no merge by number) would not.
+    #[test]
+    fn copies_from_separate_shards_reach_the_card_in_the_order_they_were_numbered() {
+        // (queue: 0 the feed, 1..=3 shards; card offset; length)
+        let steps: [(usize, usize, usize); 12] = [
+            (1, 0, 32),
+            (2, 8, 16),
+            (0, 4, 8),
+            (3, 0, 4),
+            (1, 12, 8),
+            (2, 0, 64),
+            (3, 30, 10),
+            (0, 16, 16),
+            (1, 31, 1),
+            (3, 2, 4),
+            (2, 40, 8),
+            (1, 44, 20),
+        ];
+        let mut queues: [Vec<Card>; 4] = Default::default();
+        let mut in_order = Vec::new();
+        for (step, &(queue, at, len)) in steps.iter().enumerate() {
+            let c = Card { seq: next_seq(), at, len, value: step as u8 + 1 };
+            queues[queue].push(c);
+            in_order.push(c);
+        }
+
+        let mut expected = [0u8; 64];
+        apply(&mut expected, &in_order);
+
+        let [feed, a, b, c] = queues;
+        let mut unmerged = feed.clone();
+        unmerged.extend(a.iter().chain(&b).chain(&c).copied());
+        let mut naive = [0u8; 64];
+        apply(&mut naive, &unmerged);
+        assert_ne!(naive, expected, "the steps must overlap so that the order shows");
+
+        let mut drained = feed;
+        merge_in_seq(&mut drained, [a, b, c], |c| c.seq);
+        assert_eq!(drained.len(), steps.len());
+        assert!(drained.windows(2).all(|w| w[0].seq < w[1].seq));
+        let values: Vec<u8> = drained.iter().map(|c| c.value).collect();
+        assert_eq!(values, (1..=steps.len() as u8).collect::<Vec<_>>());
+        let mut card = [0u8; 64];
+        apply(&mut card, &drained);
+        assert_eq!(card, expected);
+    }
+
+    /// Threads numbering their copies under their own shard's lock, as
+    /// `written_sharded` does, all to one overlapping range: the merged queue
+    /// is in one strictly rising order, keeps each thread's own order, loses
+    /// nothing, and leaves on the card the copy numbered last.
+    #[test]
+    fn copies_numbered_under_shard_locks_on_many_threads_merge_into_one_order() {
+        const THREADS: usize = 8;
+        const EACH: usize = 2_000;
+        let shards: Vec<Mutex<Vec<(Card, usize, usize)>>> = (0..THREADS / 2).map(|_| Mutex::new(Vec::new())).collect();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let shard = &shards[t % shards.len()];
+                s.spawn(move || {
+                    for i in 0..EACH {
+                        let mut q = shard.lock().unwrap();
+                        let c = Card { seq: next_seq(), at: (i % 7) * 2, len: 8, value: (t * 31 + i) as u8 };
+                        q.push((c, t, i));
+                    }
+                });
+            }
+        });
+        let mut queues: Vec<Vec<(Card, usize, usize)>> = shards.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        let mut drained = queues.remove(0);
+        merge_in_seq(&mut drained, queues, |x| x.0.seq);
+
+        assert_eq!(drained.len(), THREADS * EACH);
+        assert!(drained.windows(2).all(|w| w[0].0.seq < w[1].0.seq));
+        let mut next = [0usize; THREADS];
+        for &(_, t, i) in &drained {
+            assert_eq!(i, next[t], "thread {t}'s copies out of its own order");
+            next[t] += 1;
+        }
+        let copies: Vec<Card> = drained.iter().map(|x| x.0).collect();
+        let mut card = [0u8; 24];
+        apply(&mut card, &copies);
+        for (byte, &got) in card.iter().enumerate() {
+            let last = copies.iter().filter(|c| (c.at..c.at + c.len).contains(&byte)).max_by_key(|c| c.seq);
+            assert_eq!(got, last.map_or(0, |c| c.value), "byte {byte}");
+        }
     }
 }
