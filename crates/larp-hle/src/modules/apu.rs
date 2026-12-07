@@ -160,6 +160,11 @@ struct Inner {
     /// shutdown-drain tests deterministically exercise queued work after shutdown.
     #[cfg(test)]
     pause_gate: (Mutex<bool>, Condvar),
+    /// Test-only hook invoked in `XApuEnqueueCommand` right before acquiring
+    /// `control`, so concurrent-producer tests can confirm a competing producer
+    /// has reached the enqueue attempt while the first holds the critical section.
+    #[cfg(test)]
+    before_enqueue_hook: Mutex<Option<Arc<dyn Fn(&CommandId) + Send + Sync>>>,
     /// Test-only hook invoked right after ticket assignment and right before
     /// per-stream queue insertion so concurrent-producer ordering tests can
     /// force an interleaving window deterministically.
@@ -489,6 +494,8 @@ pub extern "system" fn XApuConnect(
         #[cfg(test)]
         pause_gate: (Mutex::new(false), Condvar::new()),
         #[cfg(test)]
+        before_enqueue_hook: Mutex::new(None),
+        #[cfg(test)]
         after_ticket_hook: Mutex::new(None),
     });
     let mut workers = Vec::with_capacity(n_workers);
@@ -593,6 +600,14 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         _ => return INVALID_COMMAND,
     };
+
+    #[cfg(test)]
+    {
+        let hook = lock_mutex(&inner.before_enqueue_hook).clone();
+        if let Some(hook) = hook {
+            hook(&id);
+        }
+    }
 
     // Keep ticket assignment and per-stream FIFO queue insertion inside one
     // `control` critical section so concurrent `XApuEnqueueCommand` callers
@@ -1855,42 +1870,98 @@ mod tests {
         // SAFETY: `handle` stays live until `XApuDisconnect` below.
         let inner = Arc::clone(&unsafe { &*handle }.inner);
 
-        // Case 1: Producer 1 enqueues ACTIVATE (ticket 0) on stream 0 and pauses
-        // right between ticket assignment and queue push while Producer 2 races
-        // to enqueue PROCESS on stream 0. If `control` were released before the
-        // queue push, Producer 2 would push PROCESS ahead of ACTIVATE, failing
-        // with `INVALID_STREAM`.
-        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let hook_gate = Arc::clone(&gate);
-        *lock_mutex(&inner.after_ticket_hook) = Some(Arc::new(move |ticket| {
-            if ticket == 0 {
-                let (lock, cv) = &*hook_gate;
-                let mut state = lock_mutex(lock);
-                state.0 = true;
-                cv.notify_all();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
-                while !state.1 {
-                    let rest = deadline.saturating_duration_since(std::time::Instant::now());
-                    if rest.is_zero() {
-                        break;
-                    }
-                    let (guard, _) = cv.wait_timeout(state, rest).unwrap_or_else(|e| e.into_inner());
-                    state = guard;
+        struct Handshake {
+            p1_has_ticket: bool,
+            p2_reached_enqueue: bool,
+            p2_saw_control_locked: bool,
+            p2_completed_enqueue: bool,
+        }
+
+        let install_handshake = |inner: &Arc<Inner>, p1_ticket: u64, p2_seq: u32| {
+            let gate = Arc::new((
+                Mutex::new(Handshake {
+                    p1_has_ticket: false,
+                    p2_reached_enqueue: false,
+                    p2_saw_control_locked: false,
+                    p2_completed_enqueue: false,
+                }),
+                Condvar::new(),
+            ));
+
+            // Producer 2 runs this hook right before acquiring `inner.control`.
+            // It proves Producer 2 reached the enqueue attempt while Producer 1
+            // is paused inside the critical section, and checks non-blockingly
+            // that `inner.control` is still held by Producer 1.
+            let before_gate = Arc::clone(&gate);
+            let before_inner = Arc::clone(inner);
+            *lock_mutex(&inner.before_enqueue_hook) = Some(Arc::new(move |id| {
+                if id.sequence == p2_seq {
+                    let control_locked =
+                        matches!(before_inner.control.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+                    let (lock, cv) = &*before_gate;
+                    let mut state = lock_mutex(lock);
+                    state.p2_saw_control_locked = control_locked;
+                    state.p2_reached_enqueue = true;
+                    cv.notify_all();
                 }
-                assert!(
-                    !state.1,
-                    "producer 2 must not enqueue ahead of producer 1 before ticket 0 is pushed"
-                );
-            }
-        }));
+            }));
+
+            // Producer 1 pauses after ticket assignment and before queue push
+            // until Producer 2 has explicitly signaled arrival at the enqueue
+            // path (no fixed sleep as proof of ordering).
+            let after_gate = Arc::clone(&gate);
+            *lock_mutex(&inner.after_ticket_hook) = Some(Arc::new(move |ticket| {
+                if ticket == p1_ticket {
+                    let (lock, cv) = &*after_gate;
+                    let mut state = lock_mutex(lock);
+                    state.p1_has_ticket = true;
+                    cv.notify_all();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !state.p2_reached_enqueue {
+                        let rest = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rest.is_zero() {
+                            break;
+                        }
+                        let (guard, _) = cv.wait_timeout(state, rest).unwrap_or_else(|e| e.into_inner());
+                        state = guard;
+                    }
+                    assert!(
+                        state.p2_reached_enqueue,
+                        "timed out waiting for producer 2 (seq {p2_seq}) to reach XApuEnqueueCommand"
+                    );
+                    assert!(
+                        state.p2_saw_control_locked,
+                        "producer 2 (seq {p2_seq}) observed `control` unlocked before producer 1 pushed ticket {p1_ticket}"
+                    );
+                    assert!(
+                        !state.p2_completed_enqueue,
+                        "producer 2 (seq {p2_seq}) completed enqueue before producer 1 pushed ticket {p1_ticket}"
+                    );
+                }
+            }));
+
+            gate
+        };
+
+        let clear_handshake = |inner: &Arc<Inner>| {
+            *lock_mutex(&inner.before_enqueue_hook) = None;
+            *lock_mutex(&inner.after_ticket_hook) = None;
+        };
 
         let handle_addr = handle as usize;
         let base_addr = base as usize;
-        let p2_gate = Arc::clone(&gate);
+
+        // Case 1: Producer 1 enqueues ACTIVATE (ticket 0) on stream 0 and pauses
+        // between ticket assignment and queue push until Producer 2 explicitly
+        // reaches `XApuEnqueueCommand` for PROCESS on stream 0. If `control`
+        // were released before the queue push, Producer 2 would observe it
+        // unlocked and could push PROCESS ahead of ACTIVATE (`INVALID_STREAM`).
+        let gate1 = install_handshake(&inner, 0, 2);
+        let p2_gate1 = Arc::clone(&gate1);
         let p2 = std::thread::spawn(move || {
-            let (lock, cv) = &*p2_gate;
+            let (lock, cv) = &*p2_gate1;
             let mut state = lock_mutex(lock);
-            while !state.0 {
+            while !state.p1_has_ticket {
                 state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             drop(state);
@@ -1911,27 +1982,35 @@ mod tests {
                 output_length: OUT_STRIDE as u32,
                 output: (base_addr + 0x1000) as *mut u8,
             };
+            let mut p2_total = 0u32;
             assert_eq!(
                 XApuEnqueueCommand(
                     handle_addr as *mut Connection,
                     (&raw const proc_cmd).cast(),
-                    std::ptr::null_mut(),
+                    &mut p2_total,
                 ),
                 S_OK
             );
             let mut state = lock_mutex(lock);
-            state.1 = true;
+            state.p2_completed_enqueue = true;
             cv.notify_all();
+            p2_total
         });
 
         let mut act = activate(0, 2, 1.0);
         act.id.sequence = 1;
+        let mut p1_total = 0u32;
         assert_eq!(
-            XApuEnqueueCommand(handle, (&raw const act).cast(), std::ptr::null_mut()),
+            XApuEnqueueCommand(handle, (&raw const act).cast(), &mut p1_total),
             S_OK
         );
-        p2.join().unwrap();
-        *lock_mutex(&inner.after_ticket_hook) = None;
+        let p2_total = p2.join().unwrap();
+        clear_handshake(&inner);
+        assert_eq!((p1_total, p2_total), (1, 2));
+        {
+            let state = lock_mutex(&gate1.0);
+            assert!(state.p2_reached_enqueue && state.p2_saw_control_locked && state.p2_completed_enqueue);
+        }
 
         let r0 = dequeue_blocking(handle);
         let r1 = dequeue_blocking(handle);
@@ -1941,37 +2020,15 @@ mod tests {
         assert_eq!((k1, e1, s1, f1), (PROCESS, S_OK, 2, 960));
 
         // Case 2: On the now-active stream 0, Producer 1 enqueues PROCESS
-        // (ticket 2) while Producer 2 races to enqueue DEACTIVATE. PROCESS must
+        // (ticket 2) and waits for Producer 2 to reach `XApuEnqueueCommand` for
+        // DEACTIVATE before releasing the critical section. PROCESS must
         // execute before DEACTIVATE rather than failing with `INVALID_STREAM`.
-        let gate2 = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let hook_gate2 = Arc::clone(&gate2);
-        *lock_mutex(&inner.after_ticket_hook) = Some(Arc::new(move |ticket| {
-            if ticket == 2 {
-                let (lock, cv) = &*hook_gate2;
-                let mut state = lock_mutex(lock);
-                state.0 = true;
-                cv.notify_all();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(40);
-                while !state.1 {
-                    let rest = deadline.saturating_duration_since(std::time::Instant::now());
-                    if rest.is_zero() {
-                        break;
-                    }
-                    let (guard, _) = cv.wait_timeout(state, rest).unwrap_or_else(|e| e.into_inner());
-                    state = guard;
-                }
-                assert!(
-                    !state.1,
-                    "producer 2 must not enqueue ahead of producer 1 before ticket 0 is pushed"
-                );
-            }
-        }));
-
+        let gate2 = install_handshake(&inner, 2, 4);
         let p2_gate2 = Arc::clone(&gate2);
         let p2 = std::thread::spawn(move || {
             let (lock, cv) = &*p2_gate2;
             let mut state = lock_mutex(lock);
-            while !state.0 {
+            while !state.p1_has_ticket {
                 state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             drop(state);
@@ -1982,17 +2039,19 @@ mod tests {
                 options: 0,
                 context: 4,
             };
+            let mut p2_total = 0u32;
             assert_eq!(
                 XApuEnqueueCommand(
                     handle_addr as *mut Connection,
                     &raw const deact,
-                    std::ptr::null_mut(),
+                    &mut p2_total,
                 ),
                 S_OK
             );
             let mut state = lock_mutex(lock);
-            state.1 = true;
+            state.p2_completed_enqueue = true;
             cv.notify_all();
+            p2_total
         });
 
         let proc_cmd = Process {
@@ -2012,12 +2071,18 @@ mod tests {
             output_length: OUT_STRIDE as u32,
             output: base.wrapping_add(0x1000 + OUT_STRIDE),
         };
+        let mut p1_total = 0u32;
         assert_eq!(
-            XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()),
+            XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), &mut p1_total),
             S_OK
         );
-        p2.join().unwrap();
-        *lock_mutex(&inner.after_ticket_hook) = None;
+        let p2_total = p2.join().unwrap();
+        clear_handshake(&inner);
+        assert_eq!((p1_total, p2_total), (3, 4));
+        {
+            let state = lock_mutex(&gate2.0);
+            assert!(state.p2_reached_enqueue && state.p2_saw_control_locked && state.p2_completed_enqueue);
+        }
 
         let r2 = dequeue_blocking(handle);
         let r3 = dequeue_blocking(handle);
