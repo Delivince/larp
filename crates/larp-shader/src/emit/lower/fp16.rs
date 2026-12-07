@@ -447,7 +447,7 @@ mod tests {
         u64::from_le_bytes(sfi0.data.try_into().expect("SFI0 len"))
     }
 
-    fn device(warp: bool) -> Result<Host, String> {
+    fn device_sm66(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -482,8 +482,17 @@ mod tests {
             if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
                 return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
             }
+            Ok(Host { device })
+        }
+    }
+
+    fn device(warp: bool) -> Result<Host, String> {
+        let host = device_sm66(warp)?;
+        let err = |e: windows::core::Error| e.message().to_string();
+        // SAFETY: plain D3D12 call with valid out pointer.
+        unsafe {
             let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-            device
+            host.device
                 .CheckFeatureSupport(
                     D3D12_FEATURE_D3D12_OPTIONS4,
                     (&raw mut o4).cast(),
@@ -493,8 +502,8 @@ mod tests {
             if !o4.Native16BitShaderOpsSupported.as_bool() {
                 return Err("Native16BitShaderOpsSupported is false".to_owned());
             }
-            Ok(Host { device })
         }
+        Ok(host)
     }
 
     fn buffer(
@@ -725,15 +734,95 @@ mod tests {
             }
             ran += 1;
         }
-        assert!(ran > 0, "no SM 6.6 + native16 device");
+        if ran == 0 {
+            eprintln!("no SM 6.6 + native16 device; skipped");
+        }
+    }
+
+    fn run_fallback_cases(
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+        mut check: impl FnMut(&str, usize, u32),
+    ) {
+        let _one = super::super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device_sm66(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let got = run(&host, shader, cases).unwrap_or_else(|e| panic!("{label}: {e}"));
+            for (idx, &val) in got.iter().enumerate() {
+                check(label, idx, val);
+            }
+            ran += 1;
+        }
+        if ran == 0 {
+            eprintln!("no SM 6.6 device; skipped");
+        }
+    }
+
+    fn scalar_math_words() -> Vec<u32> {
+        let mut words = vec![
+            vop2(0x32, 5, vgpr(1), 2), // v_add_f16 v5, v1, v2 (0x3c03 + 0x4000 = 0x4202 = 3.00390625)
+            vop2(0x35, 6, vgpr(5), 3), // v_mul_f16 v6, v5, v3 (* 0.5h = 1.501953125 = 0x3e01)
+        ];
+        words.extend_from_slice(&vop3(0x34b, 7, vgpr(6), vgpr(2), vgpr(3))); // v_fma_f16 (* 2.0h + 0.5h = 3.50390625 = 0x4301)
+        words.extend_from_slice(&vop3(0x139, 8, vgpr(7), vgpr(1), 0)); // v_max_f16(3.50390625, 1.0029296875) = 0x4301
+        words.extend_from_slice(&vop3(0x13a, 9, vgpr(8), vgpr(4), 0)); // v_min_f16(3.50390625, 4.0) = 0x4301
+        words.push(vop1(0x054, 10, vgpr(9))); // v_rcp_f16(0x4301)
+        words.push(vop1(0x055, 11, vgpr(10))); // v_sqrt_f16
+        words.push(vop1(0x00b, 0, vgpr(11))); // v_cvt_f32_f16 v0, v11
+        words
+    }
+
+    fn cvt_omod_clamp_words() -> Vec<u32> {
+        let mut words = vop3_mod(0x18a, 5, vgpr(1), 0, 0, 0, 0, 1, true).to_vec();
+        words.push(vop1(0x00b, 0, vgpr(5)));
+        words
+    }
+
+    fn packed_chain_words() -> Vec<u32> {
+        [
+            vop3(0x12f, 5, vgpr(1), vgpr(2), 0), // v_cvt_pkrtz_f16_f32 v5, v1, v2
+            vop3p(0x00e, 6, vgpr(5), vgpr(3), vgpr(4), 0, 7), // v_pk_fma_f16 v6, v5, v3, v4
+            vop3p(0x00f, 7, vgpr(6), vgpr(3), 0, 0, 3), // v_pk_add_f16 v7, v6, v3
+            vop3(0x311, 0, vgpr(7), vgpr(5), 0), // v_pack_b32_f16 v0, v7.lo, v5.lo
+        ]
+        .concat()
+    }
+
+    fn fma_mix_cmp_cndmask_words() -> Vec<u32> {
+        let mut words = Vec::new();
+        // v_fma_mixlo_f16 v5, v1(f16), v2(f16), v3(f32): opsel_hi = 0b011 = 3 -> v1.lo * v2.lo + v3(f32)
+        words.extend_from_slice(&vop3p(0x021, 5, vgpr(1), vgpr(2), vgpr(3), 0, 3));
+        // v_fma_mixhi_f16 v5, v1(f16.hi), v2(f16.hi), v3(f32): opsel = 0b011 = 3, opsel_hi = 3
+        words.extend_from_slice(&vop3p(0x022, 5, vgpr(1), vgpr(2), vgpr(3), 3, 3));
+        // v_mov_b32 v6, v5
+        words.push(vop1(0x001, 6, vgpr(5)));
+        // v_cmp_lt_f16 vcc, v6.lo, v6.hi (opsel = 0b010 = 2 for src1.hi)
+        words.extend_from_slice(&vop3p_cmp_lt_f16(0x6A, vgpr(6), vgpr(6), 2));
+        // v_cndmask_b32 v7, v5, v1, vcc
+        words.extend_from_slice(&vop3(0x101, 7, vgpr(5), vgpr(1), 0x6A));
+        // v_cmp_lg_f16 vcc, v7.lo, v7.lo (ordered != -> false)
+        words.extend_from_slice(&vop3(0x0cd, 0x6A, vgpr(7), vgpr(7), 0));
+        // v_cndmask_b32 v0, v7, v6, vcc (picks v7)
+        words.extend_from_slice(&vop3(0x101, 0, vgpr(7), vgpr(6), 0x6A));
+        words
     }
 
     #[test]
     fn scalar_native_f16_ops_and_signed_zero_validate_and_run() {
         // 1) Scalar arithmetic chain: add -> mul -> fma -> max -> min -> rcp -> sqrt -> cvt_f16_f32 (omod=1, clamp) -> cvt_f32_f16.
-        let mut words = Vec::new();
-        words.push(vop2(0x32, 5, vgpr(1), 2)); // v_add_f16 v5, v1, v2
-        words.push(vop2(0x35, 6, vgpr(5), 3)); // v_mul_f16 v6, v5, v3
+        let mut words = vec![
+            vop2(0x32, 5, vgpr(1), 2), // v_add_f16 v5, v1, v2
+            vop2(0x35, 6, vgpr(5), 3), // v_mul_f16 v6, v5, v3
+        ];
         words.extend_from_slice(&vop3(0x34b, 7, vgpr(6), vgpr(2), vgpr(3))); // v_fma_f16 v7, v6, v2, v3
         words.extend_from_slice(&vop3(0x139, 8, vgpr(7), vgpr(1), 0)); // v_max_f16 v8, v7, v1
         words.extend_from_slice(&vop3(0x13a, 9, vgpr(8), vgpr(4), 0)); // v_min_f16 v9, v8, v4
@@ -746,15 +835,7 @@ mod tests {
         assert_ne!(sfi0_flags(&chain.dxil) & 0x4_0000, 0);
 
         // Compute chain with non-zero inputs: separately verify v_cvt_f16_f32(omod=1, clamp) + v_cvt_f32_f16 and arithmetic chain.
-        let mut math_words = Vec::new();
-        math_words.push(vop2(0x32, 5, vgpr(1), 2)); // v_add_f16 v5, v1, v2 (0x3c03 + 0x4000 = 0x4202 = 3.00390625)
-        math_words.push(vop2(0x35, 6, vgpr(5), 3)); // v_mul_f16 v6, v5, v3 (* 0.5h = 1.501953125 = 0x3e01)
-        math_words.extend_from_slice(&vop3(0x34b, 7, vgpr(6), vgpr(2), vgpr(3))); // v_fma_f16 (* 2.0h + 0.5h = 3.50390625 = 0x4301)
-        math_words.extend_from_slice(&vop3(0x139, 8, vgpr(7), vgpr(1), 0)); // v_max_f16(3.50390625, 1.0029296875) = 0x4301
-        math_words.extend_from_slice(&vop3(0x13a, 9, vgpr(8), vgpr(4), 0)); // v_min_f16(3.50390625, 4.0) = 0x4301
-        math_words.push(vop1(0x054, 10, vgpr(9))); // v_rcp_f16(0x4301)
-        math_words.push(vop1(0x055, 11, vgpr(10))); // v_sqrt_f16
-        math_words.push(vop1(0x00b, 0, vgpr(11))); // v_cvt_f32_f16 v0, v11
+        let math_words = scalar_math_words();
         let math = with_host_native16(true, || build_cs(&math_words));
         assert_ne!(sfi0_flags(&math.dxil) & 0x4_0000, 0);
         run_cases(
@@ -768,9 +849,7 @@ mod tests {
         );
 
         // v_cvt_f16_f32 with omod=*2 (1) and clamp -> v_cvt_f32_f16.
-        let mut cvt_words = Vec::new();
-        cvt_words.extend_from_slice(&vop3_mod(0x18a, 5, vgpr(1), 0, 0, 0, 0, 1, true));
-        cvt_words.push(vop1(0x00b, 0, vgpr(5)));
+        let cvt_words = cvt_omod_clamp_words();
         let cvt = with_host_native16(true, || build_cs(&cvt_words));
         assert_ne!(sfi0_flags(&cvt.dxil) & 0x4_0000, 0);
         run_cases(
@@ -789,6 +868,8 @@ mod tests {
         // Signed-zero ordering for v_max_f16 / v_min_f16.
         let max_z = with_host_native16(true, || build_cs(&vop3(0x139, 0, vgpr(1), vgpr(2), 0)));
         let min_z = with_host_native16(true, || build_cs(&vop3(0x13a, 0, vgpr(1), vgpr(2), 0)));
+        assert_ne!(sfi0_flags(&max_z.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&min_z.dxil) & 0x4_0000, 0);
         run_cases(&max_z, &[[0x8000, 0x0000, 0, 0]], |label, _, got| {
             assert_eq!(got & 0xFFFF, 0x0000, "{label}: max(-0.0h, +0.0h) must be +0.0h");
         });
@@ -799,12 +880,7 @@ mod tests {
 
     #[test]
     fn packed_native_f16_chain_validates_and_runs() {
-        let mut words = Vec::new();
-        words.extend_from_slice(&vop3(0x12f, 5, vgpr(1), vgpr(2), 0)); // v_cvt_pkrtz_f16_f32 v5, v1, v2
-        words.extend_from_slice(&vop3p(0x00e, 6, vgpr(5), vgpr(3), vgpr(4), 0, 7)); // v_pk_fma_f16 v6, v5, v3, v4
-        words.extend_from_slice(&vop3p(0x00f, 7, vgpr(6), vgpr(3), 0, 0, 3)); // v_pk_add_f16 v7, v6, v3
-        words.extend_from_slice(&vop3(0x311, 0, vgpr(7), vgpr(5), 0)); // v_pack_b32_f16 v0, v7.lo, v5.lo
-
+        let words = packed_chain_words();
         let sh = with_host_native16(true, || build_cs(&words));
         assert_ne!(sfi0_flags(&sh.dxil) & 0x4_0000, 0);
         // v1=1.0, v2=2.0 -> v5=(1.0h, 2.0h)
@@ -823,22 +899,7 @@ mod tests {
 
     #[test]
     fn fma_mix_cmp_mov_and_cndmask_native_f16_validate_and_run() {
-        let mut words = Vec::new();
-        // v_fma_mixlo_f16 v5, v1(f16), v2(f16), v3(f32): opsel_hi = 0b011 = 3 -> v1.lo * v2.lo + v3(f32)
-        words.extend_from_slice(&vop3p(0x021, 5, vgpr(1), vgpr(2), vgpr(3), 0, 3));
-        // v_fma_mixhi_f16 v5, v1(f16.hi), v2(f16.hi), v3(f32): opsel = 0b011 = 3, opsel_hi = 3
-        words.extend_from_slice(&vop3p(0x022, 5, vgpr(1), vgpr(2), vgpr(3), 3, 3));
-        // v_mov_b32 v6, v5
-        words.push(vop1(0x001, 6, vgpr(5)));
-        // v_cmp_lt_f16 vcc, v6.lo, v6.hi (opsel = 0b010 = 2 for src1.hi)
-        words.extend_from_slice(&vop3p_cmp_lt_f16(0x6A, vgpr(6), vgpr(6), 2));
-        // v_cndmask_b32 v7, v5, v1, vcc
-        words.extend_from_slice(&vop3(0x101, 7, vgpr(5), vgpr(1), 0x6A));
-        // v_cmp_lg_f16 vcc, v7.lo, v7.lo (ordered != -> false)
-        words.extend_from_slice(&vop3(0x0cd, 0x6A, vgpr(7), vgpr(7), 0));
-        // v_cndmask_b32 v0, v7, v6, vcc (picks v7)
-        words.extend_from_slice(&vop3(0x101, 0, vgpr(7), vgpr(6), 0x6A));
-
+        let words = fma_mix_cmp_cndmask_words();
         let sh = with_host_native16(true, || build_cs(&words));
         assert_ne!(sfi0_flags(&sh.dxil) & 0x4_0000, 0);
         // v1 = (1.0h, 2.0h) = 0x4000_3c00, v2 = (2.0h, 3.0h) = 0x4200_4000, v3 = 0.5f32
@@ -893,6 +954,25 @@ mod tests {
     }
 
     #[test]
+    fn unknown_round16_join_falls_back_non_native() {
+        // Two-arm conditional join: taken arm stays Round16::Default, fallthrough arm sets
+        // MODE bits 3:2 to RTZ (3), so the join block enters with Round16::Unknown.
+        let pk_add = vop3p(0x00f, 0, vgpr(6), vgpr(3), 0, 0, 3);
+        let words = [
+            0xBF00_0000 | 0x06 << 16 | 128 << 8, // s_cmp_eq_u32 s0, 0
+            0xBF80_0000 | 4 << 16 | 2,           // s_cbranch_scc0 +2 (skip RTZ setreg)
+            S_SETREG_IMM32_MODE_R2,
+            3,
+            vop1(0x00a, 5, vgpr(1)),             // v_cvt_f16_f32 v5, v1
+            vop2(0x32, 6, vgpr(5), 2),           // v_add_f16 v6, v5, v2
+            pk_add[0],                           // v_pk_add_f16 v0, v6, v3
+            pk_add[1],
+        ];
+        let sh = with_host_native16(true, || build_cs(&words));
+        assert_eq!(sfi0_flags(&sh.dxil) & 0x4_0000, 0);
+    }
+
+    #[test]
     fn disabled_host_native16_emits_no_16bit_flag() {
         let words = [
             vop2(0x32, 5, vgpr(1), 2),
@@ -900,5 +980,73 @@ mod tests {
         ];
         let sh = with_host_native16(false, || build_cs(&words));
         assert_eq!(sfi0_flags(&sh.dxil) & 0x4_0000, 0);
+    }
+
+    #[test]
+    fn disabled_host_native16_fallback_runs_and_matches_expected() {
+        let math_words = scalar_math_words();
+        let math = with_host_native16(false, || build_cs(&math_words));
+        assert_eq!(sfi0_flags(&math.dxil) & 0x4_0000, 0);
+        run_fallback_cases(
+            &math,
+            &[[0x3c03, 0x4000, 0x3800, 0x4400]],
+            |label, _, got| {
+                let f = f32::from_bits(got);
+                let want = (1.0f32 / (3.5f32 + 1.0f32 / 256.0f32)).sqrt();
+                assert!(
+                    (f - want).abs() < 2e-3,
+                    "{label}: fallback scalar math chain gave {f}, want {want}"
+                );
+            },
+        );
+
+        let cvt_words = cvt_omod_clamp_words();
+        let cvt = with_host_native16(false, || build_cs(&cvt_words));
+        assert_eq!(sfi0_flags(&cvt.dxil) & 0x4_0000, 0);
+        run_fallback_cases(
+            &cvt,
+            &[
+                [0.25f32.to_bits(), 0, 0, 0],
+                [0.75f32.to_bits(), 0, 0, 0],
+                [(-0.5f32).to_bits(), 0, 0, 0],
+            ],
+            |label, idx, got| {
+                let want = [0.5f32, 1.0f32, 0.0f32][idx].to_bits();
+                assert_eq!(got, want, "{label}: fallback v_cvt_f16_f32 omod+clamp case {idx}");
+            },
+        );
+
+        let max_z = with_host_native16(false, || build_cs(&vop3(0x139, 0, vgpr(1), vgpr(2), 0)));
+        let min_z = with_host_native16(false, || build_cs(&vop3(0x13a, 0, vgpr(1), vgpr(2), 0)));
+        assert_eq!(sfi0_flags(&max_z.dxil) & 0x4_0000, 0);
+        assert_eq!(sfi0_flags(&min_z.dxil) & 0x4_0000, 0);
+        run_fallback_cases(&max_z, &[[0x8000, 0x0000, 0, 0]], |label, _, got| {
+            assert_eq!(got & 0xFFFF, 0x0000, "{label}: fallback max(-0.0h, +0.0h) must be +0.0h");
+        });
+        run_fallback_cases(&min_z, &[[0x8000, 0x0000, 0, 0]], |label, _, got| {
+            assert_eq!(got & 0xFFFF, 0x8000, "{label}: fallback min(-0.0h, +0.0h) must be -0.0h");
+        });
+
+        let packed_words = packed_chain_words();
+        let packed = with_host_native16(false, || build_cs(&packed_words));
+        assert_eq!(sfi0_flags(&packed.dxil) & 0x4_0000, 0);
+        run_fallback_cases(
+            &packed,
+            &[[1.0f32.to_bits(), 2.0f32.to_bits(), 0x4200_4000, 0x3c00_3800]],
+            |label, _, got| {
+                assert_eq!(got, 0x3c00_4480, "{label}: fallback packed f16 chain");
+            },
+        );
+
+        let mix_words = fma_mix_cmp_cndmask_words();
+        let mix = with_host_native16(false, || build_cs(&mix_words));
+        assert_eq!(sfi0_flags(&mix.dxil) & 0x4_0000, 0);
+        run_fallback_cases(
+            &mix,
+            &[[0x4000_3c00, 0x4200_4000, 0.5f32.to_bits(), 0]],
+            |label, _, got| {
+                assert_eq!(got, 0x4000_3c00, "{label}: fallback mix + cmp + mov + cndmask");
+            },
+        );
     }
 }

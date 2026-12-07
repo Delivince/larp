@@ -194,6 +194,12 @@ pub fn run(
     if pipelines {
         Host::new().map_err(anyhow::Error::msg)?;
     }
+    // `LARP_HOST_NATIVE16=1`: translate as for a host supporting SM 6.2
+    // native 16-bit shader ops (`OPTIONS4`); `0` forces the non-native
+    // fallback even when `--pipelines` probes a capable card.
+    if std::env::var_os("LARP_HOST_NATIVE16").is_some() {
+        larp_shader::emit::set_host_native16(larp_core::switch::on("LARP_HOST_NATIVE16"));
+    }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());

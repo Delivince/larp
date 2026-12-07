@@ -11802,7 +11802,7 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         let native = self.native_f16() && v.sdwa.is_none();
-        let native_rne = native && !matches!(self.mode16, Round16::Explicit(1..=3));
+        let native_rne = native && matches!(self.mode16, Round16::Default | Round16::Explicit(0));
         if name == "v_cvt_f32_f16" {
             if native {
                 let h = self.half_f16_src(inst, 0)?;
@@ -12219,7 +12219,7 @@ impl<'a> Lower<'a> {
         let f32t = self.s.t.f32;
         if float
             && self.native_f16()
-            && !matches!(self.mode16, Round16::Explicit(1..=3))
+            && matches!(self.mode16, Round16::Default | Round16::Explicit(0))
             && v.sdwa.is_none()
         {
             return self.packed16_native(inst, op, guard, n);
