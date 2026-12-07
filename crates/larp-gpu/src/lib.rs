@@ -140,9 +140,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, apply_host_native16, native16_env_override, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_report, probe_device_native16, resolve_host_native16,
-    set_borderless,
+    WindowMessageHandler, alt_enter, apply_host_native16, dispatch_presenter_message,
+    native16_env_override, on_alt_enter, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, probe_device_native16, resolve_host_native16, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
