@@ -61,6 +61,22 @@ const TITLE: [Words; 25] = [
     [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
+/// Distinct 16x-promoted forms of the anisotropic entries in [`TITLE`]
+/// (`TITLE[10]`, `TITLE[14]`, `TITLE[16]`/`TITLE[17]`, `TITLE[18]`), primed
+/// immediately after [`TITLE`] at places `25..29` so static 16x anisotropy
+/// (`LARP_STATIC_ANISO_16`) gets deterministic driver places with zero
+/// per-run fallback. Append only.
+const TITLE_ANISO16: [Words; 4] = [
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x10, 0x1, 0x0, 0x0, 0x41400000],
+];
+
+fn seeded_at(place: usize) -> Option<&'static Words> {
+    TITLE.get(place).or_else(|| place.checked_sub(TITLE.len()).and_then(|i| TITLE_ANISO16.get(i)))
+}
+
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
 struct Made {
@@ -80,8 +96,8 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let mut roots = Vec::with_capacity(TITLE.len() + TITLE_ANISO16.len());
+    for w in TITLE.iter().chain(&TITLE_ANISO16) {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
@@ -94,36 +110,55 @@ pub(crate) fn prime(device: &ID3D12Device) {
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let _ = MADE.set(Mutex::new(Made {
+        samplers: TITLE.iter().chain(&TITLE_ANISO16).copied().collect(),
+        _roots: roots,
+    }));
+}
+
+fn places_in(
+    made: &mut Vec<Words>,
+    samplers: &[StaticSampler],
+    mut on_new: impl FnMut(&Words),
+) -> (Vec<u8>, bool) {
+    let mut name = b"sampler places".to_vec();
+    let mut run_own = false;
+    for s in samplers {
+        let w = words(s);
+        let place = made.iter().position(|m| *m == w).unwrap_or_else(|| {
+            on_new(&w);
+            made.push(w);
+            made.len() - 1
+        });
+        name.extend((place as u32).to_le_bytes());
+        if seeded_at(place) != Some(&w) {
+            name.extend(run().to_le_bytes());
+            run_own = true;
+        }
+    }
+    (name, run_own)
 }
 
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
-/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
-/// name: a later run never reads the blob. Call before the root signature is
-/// made.
+/// For a sampler not in [`TITLE`] or [`TITLE_ANISO16`] the place is this run's
+/// own, and so is the name: a later run never reads the blob. Call before the
+/// root signature is made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let mut name = b"sampler places".to_vec();
-    for s in samplers {
-        let w = words(s);
-        let place = made.samplers.iter().position(|m| *m == w).unwrap_or_else(|| {
-            tracing::warn!(sampler = ?w, "static samplers: one not in the list, its pipelines are compiled at every start");
-            match root_with(device, &w) {
-                Ok(root) => made._roots.push(root),
-                Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
-            }
-            made.samplers.push(w);
-            made.samplers.len() - 1
-        });
-        name.extend((place as u32).to_le_bytes());
-        if TITLE.get(place) != Some(&w) {
-            name.extend(run().to_le_bytes());
-            RUN_OWN.set(true);
+    let Made { samplers: made_samplers, _roots: roots } = &mut *made;
+    let (name, run_own) = places_in(made_samplers, samplers, |w| {
+        tracing::warn!(sampler = ?w, "static samplers: one not in the list, its pipelines are compiled at every start");
+        match root_with(device, w) {
+            Ok(root) => roots.push(root),
+            Err(e) => tracing::warn!(error = %e, "static samplers: refused"),
         }
+    });
+    if run_own {
+        RUN_OWN.set(true);
     }
     name
 }
@@ -237,8 +272,59 @@ mod tests {
 
     #[test]
     fn the_titles_samplers_are_distinct() {
-        let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
-        assert_eq!(distinct.len(), TITLE.len());
+        let all: Vec<_> = TITLE.iter().chain(&TITLE_ANISO16).collect();
+        let distinct: std::collections::HashSet<_> = all.iter().copied().collect();
+        assert_eq!(distinct.len(), all.len());
+    }
+
+    #[test]
+    fn promoted_title_anisotropic_samplers_get_deterministic_places_and_isolate_blob_names() {
+        let mut made: Vec<Words> = TITLE.iter().chain(&TITLE_ANISO16).copied().collect();
+        assert!(made.starts_with(&TITLE), "identity() keeps b\"title places\"");
+
+        // Every original TITLE sampler keeps its original 0..25 place with zero run() fallback.
+        for (i, w) in TITLE.iter().enumerate() {
+            let (name, run_own) = places_in(&mut made, &[sampler(w)], |_| panic!("unexpected new sampler"));
+            assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
+            assert!(!run_own);
+        }
+
+        // Every anisotropic TITLE entry promoted to 16x hits TITLE_ANISO16 (places 25..29)
+        // with zero run() fallback, and produces a distinct VICBLOB1 blob name from its
+        // unpromoted form.
+        let mut promoted_count = 0usize;
+        for (i, w) in TITLE.iter().enumerate() {
+            let orig = sampler(w);
+            let promoted = crate::sampler::promote_static_sampler(&orig, true);
+            if !crate::sampler::is_anisotropic_filter(orig.filter) {
+                assert_eq!(promoted, orig);
+                continue;
+            }
+            promoted_count += 1;
+            assert_eq!(promoted.max_anisotropy, 16);
+
+            let (orig_places, orig_run_own) = places_in(&mut made, &[orig], |_| panic!("unexpected new sampler"));
+            let (prom_places, prom_run_own) = places_in(&mut made, &[promoted], |_| panic!("unexpected new sampler"));
+            assert!(!orig_run_own);
+            assert!(!prom_run_own, "promoted TITLE[{i}] fell back to run()");
+            assert_ne!(orig_places, prom_places, "promoted TITLE[{i}] must use a distinct place");
+            assert_eq!(prom_places.len(), 14 + 4, "no 16-byte run() suffix");
+
+            let orig_blob = super::super::blobs::name("graphics", &orig_places, &[b"dxil"], "state");
+            let prom_blob = super::super::blobs::name("graphics", &prom_places, &[b"dxil"], "state");
+            assert_ne!(orig_blob, prom_blob, "VICBLOB1 names must isolate 2/4/8x from 16x");
+        }
+        assert_eq!(promoted_count, 5, "all 5 anisotropic entries in TITLE covered");
+        assert_eq!(made.len(), TITLE.len() + TITLE_ANISO16.len());
+
+        // An unlisted sampler still falls back to run().
+        let mut other = TITLE[0];
+        other[4] = 0.25f32.to_bits();
+        let mut added = 0usize;
+        let (other_places, other_run_own) = places_in(&mut made, &[sampler(&other)], |_| added += 1);
+        assert_eq!(added, 1);
+        assert!(other_run_own);
+        assert_eq!(other_places.len(), 14 + 4 + 16);
     }
 
     /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
