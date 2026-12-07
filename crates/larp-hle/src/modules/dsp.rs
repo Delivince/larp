@@ -262,13 +262,85 @@ pub struct Dsp {
     workers: Vec<JoinHandle<()>>,
 }
 
-/// Live streams by pointer, mapped to the connection that owns them (#3123).
+/// One registered stream: the connection that owns it, whether it is still live,
+/// and the allocation kept so its address can never be reused (#3123).
+struct Slot {
+    owner: usize,
+    live: bool,
+    /// The allocation is kept rather than freed so the allocator can never hand
+    /// this address to a later stream. The heavy contents (`StreamInner`,
+    /// convolution IR/FFT state, `Status`, and `DspPool` ref) are dropped on
+    /// deactivation, so what is retained is the fixed-size shell only.
+    ///
+    /// A raw pointer, not a `Box`: the registry only ever holds the address, and
+    /// the connection releases these on disconnect after joining all workers.
+    retained: *mut Stream,
+}
+
+// SAFETY: the registry never dereferences these except when retiring or
+// disconnecting under `LIVE`; they are addresses held so the allocator cannot
+// recycle them while the connection lives.
+unsafe impl Send for Slot {}
+unsafe impl Sync for Slot {}
+
+/// Live and retired streams by pointer, mapped to their owning connection (#3123).
 /// This is the ownership record: `XDspDeactivate` receives only the stream
-/// pointer, which an earlier call may already have freed, so it cannot be
+/// pointer, which an earlier call may already have retired, so it cannot be
 /// dereferenced to find the connection or to tell whether the stream is live.
 ///
-/// The pointers are addresses only, never dereferenced through this map.
-static LIVE: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Default::default);
+/// An address is not an identity on its own: freeing a deactivated stream lets
+/// the allocator hand the same address to a later stream, so a replayed pointer
+/// would otherwise match that new stream and deactivate it (ABA). Retiring a
+/// stream keeps its shell address pinned out of circulation for the lifetime of
+/// the connection, so a replayed pointer always lands on the dead tombstone and
+/// is rejected with `E_INVALIDARG`.
+static LIVE: LazyLock<Mutex<HashMap<usize, Slot>>> = LazyLock::new(Default::default);
+
+/// Registers the stream at `raw` on `dsp`. Takes ownership of the allocation and
+/// keeps it, so the address stays reserved. Returns `false`, having freed the
+/// stream, when the connection has no free slot.
+fn register(dsp: &Dsp, raw: *mut Stream) -> bool {
+    let (address, dsp_key) = (raw as usize, dsp as *const Dsp as usize);
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let used = live
+        .values()
+        .filter(|slot| slot.owner == dsp_key && slot.live)
+        .count() as u32;
+    if used >= dsp.max_streams {
+        drop(live);
+        // SAFETY: the stream was just made and is registered nowhere.
+        drop(unsafe { Box::from_raw(raw) });
+        return false;
+    }
+    live.insert(
+        address,
+        Slot {
+            owner: dsp_key,
+            live: true,
+            retained: raw,
+        },
+    );
+    true
+}
+
+/// Atomically marks the stream at `raw` dead in `LIVE` and extracts its heavy
+/// worker/convolution/status state (`DspPool` + `StreamInner`), leaving only the
+/// fixed-size `Stream` shell pinned at `raw` until `XDspDisconnect` so the
+/// allocator can never recycle `raw`'s address while the connection is open.
+/// Returns `None` without dereferencing `raw` if `raw` is unknown or already dead.
+fn retire(raw: *mut Stream) -> Option<(Option<Arc<DspPool>>, Option<Arc<StreamInner>>)> {
+    let address = raw as usize;
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = live.get_mut(&address)?;
+    if !slot.live {
+        return None;
+    }
+    slot.live = false;
+    // SAFETY: `slot.live` was true, so `slot.retained` was created by
+    // `XDspActivate`, has not been retired before, and is exclusively owned here.
+    let stream = unsafe { &mut *slot.retained };
+    Some((stream.pool.take(), stream.inner.take()))
+}
 
 /// What activation describes.
 #[repr(C, packed)]
@@ -338,15 +410,15 @@ impl Drop for StreamInner {
 }
 
 pub struct Stream {
-    #[allow(dead_code)] // the owning connection; deactivation is decided by the registry
+    #[allow(dead_code)] // kept for the allocation's shape; ownership is the registry's
     dsp: *mut Dsp,
-    pool: Arc<DspPool>,
+    pool: Option<Arc<DspPool>>,
     frames: u32,
     channels: u32,
     has_convolution: bool,
     has_workers: bool,
     next_ticket: u32,
-    inner: Arc<StreamInner>,
+    inner: Option<Arc<StreamInner>>,
 }
 
 /// One block of work.
@@ -401,9 +473,12 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
+    let dsp_key = dsp as usize;
     // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected
     // once, after its streams.
     let dsp = unsafe { Box::from_raw(dsp) };
+    // Shut down and join all worker threads first so no worker can access any
+    // stream state when we release retained stream shells below.
     {
         let mut sched = dsp.pool.sched.lock().unwrap_or_else(|e| e.into_inner());
         sched.shutdown = true;
@@ -411,6 +486,24 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     dsp.pool.cv.notify_all();
     for worker in dsp.workers {
         let _ = worker.join();
+    }
+    // Release every address this connection reserved, live or retired (#3123),
+    // so the registry does not outlive the connection and retained shells are
+    // finally returned to the allocator.
+    let owned: Vec<*mut Stream> = {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let owned = live
+            .iter()
+            .filter(|(_, slot)| slot.owner == dsp_key)
+            .map(|(_, slot)| slot.retained)
+            .collect();
+        live.retain(|_, slot| slot.owner != dsp_key);
+        owned
+    };
+    for stream in owned {
+        // SAFETY: each allocation was made by `XDspActivate` on this connection,
+        // all workers have joined, and the registry just released ownership.
+        drop(unsafe { Box::from_raw(stream) });
     }
     S_OK
 }
@@ -479,33 +572,21 @@ pub extern "system" fn XDspActivate(
     });
     let new = Box::new(Stream {
         dsp,
-        pool,
+        pool: Some(pool),
         frames: desc.frames,
         channels: desc.channels,
         has_convolution,
         has_workers,
         next_ticket: 0,
-        inner,
+        inner: Some(inner),
     });
     let raw = Box::into_raw(new);
-    let (stream_key, dsp_key) = (raw as usize, dsp as usize);
-    {
-        // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
-        let dsp_ref = unsafe { &*dsp };
-        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        // The registry is the accounting: a stream holds a slot for as long as it
-        // is registered, so the limit is the number of live streams on this
-        // connection (#3123).
-        let used = live.values().filter(|&&owner| owner == dsp_key).count() as u32;
-        if used >= dsp_ref.max_streams {
-            drop(live);
-            // SAFETY: the stream was just made and is registered nowhere.
-            drop(unsafe { Box::from_raw(raw) });
-            return E_OUTOFMEMORY;
-        }
-        live.insert(stream_key, dsp_key);
+    // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
+    if !register(unsafe { &*dsp }, raw) {
+        return E_OUTOFMEMORY;
     }
-    // SAFETY: checked non-null; the stream is live and registered above.
+    // SAFETY: checked non-null; the stream is live and registered above, and the
+    // registry holds the allocation.
     unsafe {
         status.write(status_ptr.cast_const());
         stream.write(raw);
@@ -521,16 +602,16 @@ fn deactivate_stream_with_timeout(stream: *mut Stream, timeout: Duration) -> HRE
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    // Validate ownership before any dereference: the pointer may already have been
-    // freed by an earlier deactivation of the same stream (#3123).
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if live.remove(&(stream as usize)).is_none() {
+    // Atomically validate ownership and retire the stream before any dereference:
+    // a replayed pointer lands on the dead tombstone and is rejected (#3123),
+    // while `retire` leaves the fixed-size shell pinned until `XDspDisconnect`
+    // and hands us the heavy worker/convolution/status state to drain and drop.
+    let Some((pool, inner)) = retire(stream) else {
         return E_INVALIDARG;
-    }
-    drop(live);
-    // SAFETY: made by `XDspActivate`; the registry held this pointer, so it is
-    // deactivated once and its slot was taken.
-    let stream = unsafe { Box::from_raw(stream) };
+    };
+    let (Some(pool), Some(inner)) = (pool, inner) else {
+        return S_OK;
+    };
     // Drain any in-flight DSP worker jobs before returning, bounded by worker
     // liveness and `timeout`. Before releasing `stream.state`, mark
     // `st.deactivated = true` so any still-running worker that finishes after
@@ -538,9 +619,9 @@ fn deactivate_stream_with_timeout(stream: *mut Stream, timeout: Duration) -> HRE
     // zero writes to caller-owned `job.output` or `stream.status`.
     {
         let deadline = Instant::now() + timeout;
-        let mut st = stream.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
         while !st.pending.is_empty() || st.running {
-            if stream.pool.live_workers.load(Ordering::Acquire) == 0 {
+            if pool.live_workers.load(Ordering::Acquire) == 0 {
                 tracing::warn!(
                     pending = st.pending.len(),
                     running = st.running,
@@ -558,8 +639,7 @@ fn deactivate_stream_with_timeout(stream: *mut Stream, timeout: Duration) -> HRE
                 break;
             }
             let wait = remaining.min(Duration::from_millis(50));
-            let (guard, _) = stream
-                .inner
+            let (guard, _) = inner
                 .idle_cv
                 .wait_timeout(st, wait)
                 .unwrap_or_else(|e| e.into_inner());
@@ -568,6 +648,12 @@ fn deactivate_stream_with_timeout(stream: *mut Stream, timeout: Duration) -> HRE
         st.deactivated = true;
         st.pending.clear();
         st.running = false;
+    }
+    // Eagerly release the impulse response and FFT working set if no timed-out
+    // worker is still inside `conv.process`; otherwise the worker drops it with
+    // the last `Arc<StreamInner>` when it finishes Phase 1.
+    if let Ok(mut conv_guard) = inner.convolution.try_lock() {
+        *conv_guard = None;
     }
     S_OK
 }
@@ -584,12 +670,15 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let (Some(pool), Some(inner)) = (stream.pool.as_ref(), stream.inner.as_ref()) else {
+        return E_INVALIDARG;
+    };
 
     let next = stream.next_ticket.wrapping_add(1);
     stream.next_ticket = next;
     // SAFETY: `status` stays allocated until `XDspDeactivate` finishes.
     unsafe {
-        std::ptr::write_volatile(&mut (*stream.inner.status).submitted, next);
+        std::ptr::write_volatile(&mut (*inner.status).submitted, next);
     }
 
     let use_async_conv = stream.has_convolution
@@ -610,7 +699,7 @@ pub extern "system" fn XDspSubmitCommand(
             silence_samples: 0,
         };
         let need_sched = {
-            let mut st = stream.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.pending.push_back(job);
             if !st.running {
                 st.running = true;
@@ -620,13 +709,13 @@ pub extern "system" fn XDspSubmitCommand(
             }
         };
         if need_sched {
-            stream.pool.enqueue(Arc::clone(&stream.inner));
+            pool.enqueue(Arc::clone(inner));
         }
     } else {
         // Check if this stream already has async work in flight; if so, queue
         // completion behind it so `status.completed` never overtakes an earlier ticket.
         let queued_behind = if stream.has_workers {
-            let mut st = stream.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.running || !st.pending.is_empty() {
                 let silence_samples = if command.output.is_null() {
                     0
@@ -652,7 +741,7 @@ pub extern "system" fn XDspSubmitCommand(
             if !command.output.is_null() {
                 if stream.has_convolution && !command.input.is_null() {
                     let mut conv_guard =
-                        stream.inner.convolution.lock().unwrap_or_else(|e| e.into_inner());
+                        inner.convolution.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(conv) = conv_guard.as_mut() {
                         // SAFETY: mono 1024-sample convolution stream.
                         let (input, output) = unsafe {
@@ -672,9 +761,9 @@ pub extern "system" fn XDspSubmitCommand(
             // SAFETY: the status block is read by title code on other threads;
             // the release fence ensures output samples are visible before `completed`.
             unsafe {
-                std::ptr::write_volatile(&mut (*stream.inner.status).result, S_OK);
+                std::ptr::write_volatile(&mut (*inner.status).result, S_OK);
                 fence(Ordering::Release);
-                std::ptr::write_volatile(&mut (*stream.inner.status).completed, next);
+                std::ptr::write_volatile(&mut (*inner.status).completed, next);
             }
         }
     }
@@ -946,7 +1035,7 @@ mod tests {
 
         // Fault ticket 1 inside the DSP worker; it must zero output and publish E_FAIL,
         // while keeping the worker alive so ticket 2 succeeds and `XDspDeactivate` finishes.
-        let inner = unsafe { Arc::clone(&(*stream).inner) };
+        let inner = unsafe { Arc::clone((&*stream).inner.as_ref().unwrap()) };
         *inner.before_job_hook.lock().unwrap() = Some(Arc::new(|ticket| {
             if ticket == 1 {
                 panic!("simulated DSP convolution panic");
@@ -1037,7 +1126,7 @@ mod tests {
             }
             assert_eq!(d.pool.live_workers.load(Ordering::Acquire), 0);
             let stream_ref = &*stream;
-            let mut st = stream_ref.inner.state.lock().unwrap();
+            let mut st = stream_ref.inner.as_ref().unwrap().state.lock().unwrap();
             st.running = true;
         }
 
@@ -1083,7 +1172,7 @@ mod tests {
         // overwrite ticket 2's output samples.
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let hook_gate = Arc::clone(&gate);
-        let inner = unsafe { Arc::clone(&(*stream).inner) };
+        let inner = unsafe { Arc::clone((&*stream).inner.as_ref().unwrap()) };
         *inner.before_job_hook.lock().unwrap() = Some(Arc::new(move |ticket| {
             if ticket == 1 {
                 let (lock, cv) = &*hook_gate;
@@ -1209,7 +1298,7 @@ mod tests {
         // times out and returns, while `live_workers > 0`.
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let hook_gate = Arc::clone(&gate);
-        let inner = unsafe { Arc::clone(&(*stream).inner) };
+        let inner = unsafe { Arc::clone((&*stream).inner.as_ref().unwrap()) };
         *inner.before_job_hook.lock().unwrap() = Some(Arc::new(move |ticket| {
             if ticket == 1 {
                 let (lock, cv) = &*hook_gate;
@@ -1347,6 +1436,61 @@ mod tests {
 
         let fresh = [activate_one(dsp), activate_one(dsp)];
         for stream in fresh {
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// A pointer address is not a stream identity (#3123): once A is deactivated,
+    /// its shell stays pinned as a tombstone until `XDspDisconnect`, so a later
+    /// stream C cannot reuse A's address and replaying stale A is rejected
+    /// without touching C or B.
+    #[test]
+    fn replayed_handle_after_address_recycling_does_not_free_the_new_stream() {
+        let (dsp, streams) = connect_and_activate(2);
+        let (a, b) = (streams[0], streams[1]);
+
+        assert_eq!(XDspDeactivate(a), S_OK);
+        // Heavyweight worker/convolution state must be dropped at retirement,
+        // leaving only the pinned tombstone shell.
+        assert!(unsafe { (&*a).inner.is_none() && (&*a).pool.is_none() });
+
+        let c = activate_one(dsp);
+        assert_ne!(c as usize, a as usize, "a deactivated stream's address was reused");
+
+        // Replaying stale A's handle must land on the dead tombstone and be rejected,
+        // without affecting C or B.
+        assert_eq!(XDspDeactivate(a), E_INVALIDARG);
+        assert_eq!(XDspDeactivate(a), E_INVALIDARG);
+
+        assert_eq!(XDspDeactivate(c), S_OK);
+        assert_eq!(XDspDeactivate(b), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// The address of a deactivated stream is never handed to a later stream on
+    /// the same connection (#3123), which is what makes the registry key stable.
+    #[test]
+    fn deactivated_stream_addresses_are_never_reused() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                1,
+                2,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+        let mut seen: Vec<usize> = Vec::new();
+        for _ in 0..32 {
+            let stream = activate_one(dsp);
+            let address = stream as usize;
+            assert!(!seen.contains(&address), "address {address:#x} was reused");
+            seen.push(address);
             assert_eq!(XDspDeactivate(stream), S_OK);
         }
         assert_eq!(XDspDisconnect(dsp), S_OK);
