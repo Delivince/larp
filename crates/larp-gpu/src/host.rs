@@ -12980,6 +12980,20 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     read_title(src, dst)
 }
 
+/// [`read_into`] by one copy in place with nothing asked first
+/// ([`crate::safecopy::copy_known`]), for small structures the title has
+/// just written for its own code to read: false if a page faulted (part of
+/// `dst` may be written), and the caller reads through [`read_into`].
+#[track_caller]
+pub(crate) fn read_into_known(src: *const u8, dst: &mut [u8]) -> bool {
+    if crate::regions::touches_taken(src as usize, dst.len()) {
+        crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(src as usize, dst.len());
+    crate::safecopy::copy_known(src, dst.as_mut_ptr(), dst.len())
+}
+
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for
 /// the one reader that is meant to read them, the upload of a taken
 /// buffer's bytes to its copy on the card (`crate::shadow`).
