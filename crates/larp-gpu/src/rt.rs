@@ -109,6 +109,61 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+/// Parse an opt-in boolean environment variable (`1`, `on`, `true`, `yes` enable;
+/// unset or any other value stays off).
+fn rt_env_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Force `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`) on top-level
+/// acceleration structures (`LARP_RT_FAST_BUILD_TLAS`, opt-in default OFF):
+/// applied in [`header`] so `prebuild` and `build` agree on TLAS and scratch sizes.
+#[inline]
+fn fast_build_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rt_env_opt_in(std::env::var("LARP_RT_FAST_BUILD_TLAS").ok().as_deref());
+        if on {
+            tracing::info!("opt-in PREFER_FAST_BUILD enabled for top-level RT structures (LARP_RT_FAST_BUILD_TLAS)");
+        }
+        on
+    })
+}
+
+/// Force `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`) on dynamic/refittable
+/// bottom-level acceleration structures (`ALLOW_UPDATE` or `PERFORM_UPDATE`,
+/// `LARP_RT_FAST_BUILD_DYNAMIC_BLAS`, opt-in default OFF): applied in [`header`] so
+/// `prebuild`, initial `build`, and `PERFORM_UPDATE` always agree on BLAS and scratch
+/// sizes, leaving static world BLASes on `PREFER_FAST_TRACE`.
+#[inline]
+fn fast_build_dynamic_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rt_env_opt_in(std::env::var("LARP_RT_FAST_BUILD_DYNAMIC_BLAS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "opt-in PREFER_FAST_BUILD enabled for dynamic bottom-level RT structures (LARP_RT_FAST_BUILD_DYNAMIC_BLAS)"
+            );
+        }
+        on
+    })
+}
+
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+const PREFER_FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+const PREFER_FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+
+#[inline]
+fn effective_flags(top: bool, raw_flags: u32, fast_tlas: bool, fast_dynamic_blas: bool) -> u32 {
+    let flags = raw_flags & 0x3F;
+    let force_fast = (top && fast_tlas)
+        || (!top && fast_dynamic_blas && flags & (ALLOW_UPDATE | PERFORM_UPDATE) != 0);
+    if force_fast { (flags & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD } else { flags }
+}
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -2547,7 +2602,13 @@ fn header(at: u64) -> Result<Header, Refusal> {
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    let top = kind == 0;
+    Ok(Header {
+        top,
+        flags: effective_flags(top, flags, fast_build_tlas(), fast_build_dynamic_blas()),
+        count,
+        descs,
+    })
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -5189,5 +5250,47 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn effective_flags_overrides_tlas_and_dynamic_blas_only_when_enabled() {
+        use super::{
+            ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
+            effective_flags, rt_env_opt_in,
+        };
+
+        assert!(rt_env_opt_in(Some("1")));
+        assert!(rt_env_opt_in(Some(" on ")));
+        assert!(rt_env_opt_in(Some("TRUE")));
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(!rt_env_opt_in(off), "{off:?}");
+        }
+
+        let dynamic_raw = ALLOW_UPDATE | ALLOW_COMPACTION | PREFER_FAST_TRACE | 0x80;
+        let static_raw = ALLOW_COMPACTION | PREFER_FAST_TRACE | 0x80;
+
+        // Disabled: only masks to 0x3F.
+        assert_eq!(effective_flags(true, dynamic_raw, false, false), dynamic_raw & 0x3F);
+        assert_eq!(effective_flags(false, dynamic_raw, false, false), dynamic_raw & 0x3F);
+
+        // TLAS enabled: clears PREFER_FAST_TRACE and sets PREFER_FAST_BUILD on TLAS only.
+        assert_eq!(
+            effective_flags(true, dynamic_raw, true, false),
+            ((dynamic_raw & 0x3F) & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_flags(false, dynamic_raw, true, false), dynamic_raw & 0x3F);
+
+        // Dynamic BLAS enabled: ALLOW_UPDATE and PERFORM_UPDATE BLASes force PREFER_FAST_BUILD;
+        // static BLASes stay on PREFER_FAST_TRACE.
+        assert_eq!(
+            effective_flags(false, dynamic_raw, false, true),
+            ((dynamic_raw & 0x3F) & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        let update_raw = PERFORM_UPDATE | PREFER_FAST_TRACE;
+        assert_eq!(
+            effective_flags(false, update_raw, false, true),
+            (update_raw & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD
+        );
+        assert_eq!(effective_flags(false, static_raw, false, true), static_raw & 0x3F);
     }
 }
