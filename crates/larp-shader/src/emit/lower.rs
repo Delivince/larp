@@ -5044,6 +5044,49 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
+    /// `LARP_NATIVE_F16_RNE`: [`Self::f16_bits`] of `rtz == false` in about 18 operations. A bare
+    /// `fptrunc` rounds toward zero on AMD's driver (measured on an RX 9060 XT), so the value is first
+    /// rounded to the half grid by the f32 adder, which rounds to nearest even: with `e` the exponent of
+    /// |f| (at least that of the least normal half, 2^-14), `(|f| + 2^(e+13)) - 2^(e+13)` is |f| rounded
+    /// to 10 fraction bits (to 2^-24 below the normal range), exactly a half; `fptrunc` of it is exact.
+    /// |f| from 65520 up to infinity is infinity (the sum would go past the largest half); a NaN goes
+    /// through the adder and `fptrunc` and keeps the top of its payload, quieted.
+    fn f16_bits_native_rne(&mut self, f: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.as_int(f);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let m = k(self, 0x7F80_0000);
+        let ex = self.s.m.bin(c, Bin::And, a, m);
+        let least = k(self, 0x3880_0000);
+        let low = self.s.m.cmp(c, pred::IULT, ex, least);
+        let ex = self.s.m.select(c, low, least, ex);
+        let thirteen = k(self, 13 << 23);
+        let kb = self.s.m.bin(c, Bin::Add, ex, thirteen);
+        let kf = self.as_float(kb);
+        let af = self.as_float(a);
+        let t = self.s.m.bin(c, Bin::Add, af, kf);
+        let r = self.s.m.bin(c, Bin::Sub, t, kf);
+        let (half, i16t) = (self.s.m.half(), self.s.m.int(16));
+        let h = self.s.m.cast(c, Cast::FpTrunc, r, half);
+        let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.flags |= flags::NATIVE_16;
+        let h = self.s.m.cast(c, Cast::ZExt, h, self.s.t.i32);
+        // 65520 <= |f| <= infinity (not a NaN): infinity.
+        let from = k(self, 0x477F_F000u32.wrapping_neg());
+        let off = self.s.m.bin(c, Bin::Add, a, from);
+        let span = k(self, 0x7F80_0001 - 0x477F_F000);
+        let over = self.s.m.cmp(c, pred::IULT, off, span);
+        let inf = k(self, 0x7C00);
+        let h = self.s.m.select(c, over, inf, h);
+        let k16 = k(self, 16);
+        let sign = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, sign, m);
+        self.s.m.bin(c, Bin::Or, h, sign)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
@@ -5051,6 +5094,9 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if !rtz && super::native_f16_rne() {
+            return self.f16_bits_native_rne(f);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

@@ -90,6 +90,8 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    /// IEEE binary16 (`half`).
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -169,6 +171,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -343,6 +346,9 @@ impl Module {
             _ => {}
         }
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
@@ -933,6 +939,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
@@ -1520,5 +1527,32 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+    /// The native narrowing (`LARP_NATIVE_F16_RNE`): `fptrunc` to half, bits as i16, widened.
+    /// The clean-up keeps it and `usage` reports the 16-bit types; a module without them reports none.
+    #[test]
+    fn native_half_narrowing_is_kept_and_reported() {
+        let mut m = Module::default();
+        let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+        let sink_ty = m.func_ty(void, vec![i32t]);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let src_ty = m.func_ty(f32t, vec![]);
+        let src = m.function("dx.op.src", src_ty, Some(Attr::ReadNone), false);
+        let x = m.call(b, src, vec![]);
+        assert!(!m.usage().native16);
+        let (half, i16t) = (m.half(), m.int(16));
+        let h = m.cast(b, Cast::FpTrunc, x, half);
+        let h = m.cast(b, Cast::Bitcast, h, i16t);
+        let w = m.cast(b, Cast::ZExt, h, i32t);
+        let _ = m.call(b, sink, vec![w]);
+        m.terminate(b, Term::Ret);
+        m.optimise(opt::MODULE);
+        assert!(m.usage().native16);
+        let casts = m.insts.iter().filter(|i| matches!(i.op, Op::Cast(..))).count();
+        assert_eq!(casts, 3);
+        let _ = m.write();
     }
 }
