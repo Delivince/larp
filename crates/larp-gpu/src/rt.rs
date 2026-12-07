@@ -2003,9 +2003,12 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 /// of ours knows as readable: through the kernel that is a system call
 /// each, some 430 ns on a desktop CPU against a few ns for the copy. So
 /// they are copied in place first ([`crate::safecopy::copy_known`]); a page
-/// that is not readable faults into that routine's failure return, and the
-/// kernel reads the range as before. `LARP_RT_READ_IN_PLACE=0` reads
-/// through the kernel only.
+/// that is not readable (or a guard page) faults into that routine's failure
+/// return, and the range is read as before ([`crate::host::read_into`]). A
+/// range reaching below what this thread's stack has committed, or a run
+/// whose fault handler could not be installed, is read as before too.
+/// `LARP_RT_READ_IN_PLACE=0` restores the previous read path for every
+/// read.
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
@@ -2013,22 +2016,27 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    if read_in_place() && crate::host::read_into_known(at as *const u8, bytes) {
-        #[cfg(feature = "diagnostics")]
-        check_in_place(at, bytes);
-        return Some(v);
+    if read_in_place() {
+        return match crate::host::read_into_known(at as *const u8, bytes) {
+            crate::host::KnownRead::InPlace => {
+                #[cfg(feature = "diagnostics")]
+                check_in_place(at, bytes);
+                Some(v)
+            }
+            crate::host::KnownRead::Read(read) => read.then_some(v),
+        };
     }
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
 /// Whether [`read`] copies in place first (`LARP_RT_READ_IN_PLACE`, on
-/// unless `0`).
+/// unless `0`, which restores the previous read path).
 fn read_in_place() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_read_in_place(std::env::var("LARP_RT_READ_IN_PLACE").ok().as_deref());
         if !on {
-            tracing::info!("host ray tracing: the builder hooks read title memory through the kernel only (LARP_RT_READ_IN_PLACE=0)");
+            tracing::info!("host ray tracing: the builder hooks read title memory by the previous path (LARP_RT_READ_IN_PLACE=0)");
         }
         on
     })
@@ -2038,13 +2046,14 @@ fn parse_read_in_place(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
 }
 
-/// Diagnostics: the bytes [`read`] copied in place against the kernel's
-/// read of the same range; the first differences are said.
+/// Diagnostics: the bytes [`read`] copied in place against a read of the
+/// same range through the kernel only ([`crate::host::read_kernel_only`],
+/// never in place); the first differences are said.
 #[cfg(feature = "diagnostics")]
 fn check_in_place(at: u64, got: &[u8]) {
     static DIFFERING: AtomicU64 = AtomicU64::new(0);
     let mut kernel = vec![0u8; got.len()];
-    if crate::host::read_into(at as *const u8, &mut kernel)
+    if crate::host::read_kernel_only(at as *const u8, &mut kernel)
         && kernel != got
         && DIFFERING.fetch_add(1, Ordering::Relaxed) < 8
     {
