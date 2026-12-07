@@ -15847,3 +15847,97 @@ mod walked_tests {
         assert!(!walked.first(Value(1), &[(0, false)]));
     }
 }
+
+/// [`Lower::f16_bits_native_rne`]'s operations, in the same order, on the CPU: `(|x| + 2^(e+13)) - 2^(e+13)` rounds
+/// `|x|` onto the f16 grid with the f32 adder (round to nearest even), so the `fptrunc` after it is exact and its
+/// rounding mode (RTZ on AMD, RNE elsewhere) does not matter. The emitted float add and sub carry no fast-math
+/// flags (the DXIL `BINOP` record is `[a, b, opcode]`, see `bitcode.rs`), so the host may not reassociate them.
+#[cfg(test)]
+mod native_rne_tests {
+    /// The emitted sequence. `fptrunc` of the (exact) grid value is taken as `reference_rne`, which is exact on it.
+    fn native_rne(x: u32) -> u16 {
+        let a = x & 0x7FFF_FFFF;
+        let ex = (a & 0x7F80_0000).max(0x3880_0000);
+        let kf = f32::from_bits(ex + (13 << 23));
+        let r = (f32::from_bits(a) + kf) - kf;
+        let mut h = u32::from(reference_rne(r.to_bits()));
+        if a.wrapping_add(0x477F_F000u32.wrapping_neg()) < 0x7F80_0001 - 0x477F_F000 {
+            h = 0x7C00;
+        }
+        (h | ((x >> 16) & 0x8000)) as u16
+    }
+
+    /// f32 to f16, round to nearest even, on the bits (the IEEE conversion).
+    fn reference_rne(x: u32) -> u16 {
+        let sign = ((x >> 16) & 0x8000) as u16;
+        let a = x & 0x7FFF_FFFF;
+        if a > 0x7F80_0000 {
+            return sign | 0x7E00 | ((a >> 13) & 0x3FF) as u16;
+        }
+        if a >= 0x477F_F000 {
+            return sign | 0x7C00;
+        }
+        if a < 0x3880_0000 {
+            // f16 denormal (or zero): |x| / 2^-24 rounded to nearest even.
+            let v = f64::from(f32::from_bits(a)) * f64::from(1u32 << 24);
+            let n = v.round_ties_even() as u16;
+            return sign | n;
+        }
+        let m = a & 0x007F_FFFF;
+        let e = (a >> 23) - 112;
+        let mut h = (e << 10) | (m >> 13);
+        let rest = m & 0x1FFF;
+        if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+            h += 1;
+        }
+        sign | h as u16
+    }
+
+    fn check(x: u32) {
+        let f = f32::from_bits(x);
+        if f.is_nan() {
+            return;
+        }
+        assert_eq!(native_rne(x), reference_rne(x), "{x:#010x} ({f:e})");
+    }
+
+    /// Every f16 value, its halfway points to its neighbours and one f32 ulp either side, both signs; the
+    /// largest finite, the overflow edge (65504, 65519.99, 65520), the smallest normal and the denormals.
+    #[test]
+    fn edges_match_ieee_rne() {
+        for h in 0u32..0x7C00 {
+            let lo = if h < 0x400 { h as f32 * 2f32.powi(-24) } else { half_value(h) };
+            let hi = if h + 1 < 0x400 { (h + 1) as f32 * 2f32.powi(-24) } else { half_value(h + 1) };
+            let mid = ((f64::from(lo) + f64::from(hi)) / 2.0) as f32;
+            for b in [lo.to_bits(), mid.to_bits()] {
+                for x in [b.wrapping_sub(1), b, b + 1] {
+                    check(x);
+                    check(x | 0x8000_0000);
+                }
+            }
+        }
+        for x in [0, 0x3380_0000, 0x3880_0000, 0x387F_FFFF, 0x477F_E000, 0x477F_EFFF, 0x477F_F000, 0x7F7F_FFFF, 0x7F80_0000] {
+            check(x);
+            check(x | 0x8000_0000);
+        }
+    }
+
+    /// A spread of all f32 bit patterns.
+    #[test]
+    fn sweep_matches_ieee_rne() {
+        let mut x = 0u32;
+        while x < 0x7F80_0001 {
+            check(x);
+            check(x | 0x8000_0000);
+            x += 4093;
+        }
+    }
+
+    fn half_value(h: u32) -> f32 {
+        if h >= 0x7C00 {
+            return 65536.0;
+        }
+        let e = (h >> 10) as i32 - 15;
+        (1.0 + (h & 0x3FF) as f32 / 1024.0) * 2f32.powi(e)
+    }
+}
