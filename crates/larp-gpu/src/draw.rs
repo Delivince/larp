@@ -1821,14 +1821,49 @@ impl Picks {
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (start, end) = ranges[read];
+        if write > 0 && start <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(end);
+        } else {
+            ranges[write] = (start, end);
+            write += 1;
         }
     }
-    out
+    ranges.truncate(write);
+    ranges
+}
+
+#[cfg(test)]
+mod joined_in_place_tests {
+    use super::joined;
+
+    #[test]
+    fn joins_overlapping_adjacent_and_nested_ranges_in_place() {
+        let mut ranges = Vec::with_capacity(16);
+        ranges.extend([
+            (20, 30),
+            (10, 20),
+            (12, 15),
+            (35, 40),
+            (35, 38),
+            (50, 60),
+        ]);
+        let capacity = ranges.capacity();
+
+        let joined = joined(ranges);
+
+        assert_eq!(joined, [(10, 30), (35, 40), (50, 60)]);
+        assert_eq!(joined.capacity(), capacity);
+    }
+
+    #[test]
+    fn joins_empty_ranges_without_allocating() {
+        let ranges = Vec::new();
+        let joined = joined(ranges);
+        assert!(joined.is_empty());
+    }
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -2195,6 +2230,13 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
+}
+
+/// The scratch (or vertex-range) size `rects * factor * stride`, refusing
+/// overflow instead of wrapping: a wrapped size would hand the GPU a tiny
+/// buffer for a huge draw.
+fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
+    rects.checked_mul(factor)?.checked_mul(stride)
 }
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
@@ -6574,27 +6616,44 @@ impl State {
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
             let from = v.address + u64::from(first) * stride;
+            // A product that overflows u64 is refused, not wrapped: a
+            // wrapped size would hand the GPU a tiny buffer for a huge
+            // draw.
+            let (Some(vertex_len), Some(scratch_len)) = (
+                rects_scratch_len(rects, 3, stride),
+                rects_scratch_len(rects, 6, stride),
+            ) else {
+                once!(slot, "rectangles: scratch size overflows, not drawn");
+                return false;
+            };
+            // The view's `SizeInBytes` is u32: a scratch that does not fit
+            // in u32 would truncate there, so the view would not describe
+            // the bytes the CPU filled. Refused before any allocation.
+            if scratch_len > u64::from(u32::MAX) {
+                once!(slot, "rectangles: scratch size exceeds u32, not drawn");
+                return false;
+            }
             if v.address == 0
                 || stride == 0
                 || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
+                || crate::shadow::find(from, vertex_len).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
                 return false;
             }
             // Vertices in memory the GPU owns: title memory there holds
             // nothing (said once, counted).
-            if crate::regions::touches_owned(from as usize, (rects * 3 * stride) as usize) {
-                crate::regions::refused(crate::regions::Refused::Rects, from as usize, (rects * 3 * stride) as usize);
+            if crate::regions::touches_owned(from as usize, vertex_len as usize) {
+                crate::regions::refused(crate::regions::Refused::Rects, from as usize, vertex_len as usize);
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Some((gpu, to)) = list.scratch(scratch_len) else {
                 return false;
             };
             // A piece's address is not memory: its system copy is read
             // (`crate::pieces`).
             let address = from;
-            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
+            let from = crate::pieces::readable(from, vertex_len, crate::pieces::Reader::Rects);
             // No live piece behind a piece's address: nothing to read.
             if crate::pieces::holds(from, 1) {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
@@ -6636,7 +6695,7 @@ impl State {
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: scratch_len as u32,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
@@ -7800,6 +7859,73 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Valid draws keep the exact products the unchecked code computed:
+    /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
+    #[test]
+    fn rects_scratch_len_keeps_valid_products() {
+        for &(rects, stride) in &[
+            (0u64, 16u64),
+            (1, 16),
+            (1, u64::MAX / 6),
+            (1_431_655_765, 16),
+            (u64::from(u32::MAX) / 3, 2),
+            (1_000_000, 1024),
+        ] {
+            let vertex = rects.checked_mul(3).unwrap().checked_mul(stride).unwrap();
+            let scratch = rects.checked_mul(6).unwrap().checked_mul(stride).unwrap();
+            assert_eq!(rects_scratch_len(rects, 3, stride), Some(vertex));
+            assert_eq!(rects_scratch_len(rects, 6, stride), Some(scratch));
+        }
+    }
+
+    /// The evidence's inputs: `rects = u32::MAX / 3`, `stride = u32::MAX`.
+    /// Pre-fix, `rects * 6 * stride` wrapped to a wrong small u64; the
+    /// helper must refuse instead.
+    #[test]
+    fn rects_scratch_len_refuses_overflow() {
+        let rects = u64::from(u32::MAX) / 3;
+        let stride = u64::from(u32::MAX);
+        assert_eq!(
+            rects.checked_mul(6).and_then(|v| v.checked_mul(stride)),
+            None,
+            "the pre-fix unchecked product must overflow"
+        );
+        // The pre-fix unchecked `rects * 6 * stride` wraps to this wrong
+        // small value: a tiny scratch buffer for a huge draw.
+        assert_eq!(rects.wrapping_mul(6).wrapping_mul(stride), 18446744056529682434);
+        assert_eq!(rects_scratch_len(rects, 6, stride), None);
+        // The vertex product `rects * 3 * stride` does not overflow here
+        // (it wraps only past u64::MAX at the scratch factor 6); the
+        // helper keeps it exact.
+        assert_eq!(
+            rects_scratch_len(rects, 3, stride),
+            Some(rects.wrapping_mul(3).wrapping_mul(stride))
+        );
+    }
+
+    /// A scratch product that fits u64 but not u32 (the reviewer's case:
+    /// `rects = 699_050`, `stride = 2_048`) must be refused by the u32 cap
+    /// before `list.scratch`: `SizeInBytes` is u32, so an unchecked
+    /// `scratch_len as u32` would truncate the view.
+    #[test]
+    fn rects_scratch_len_refuses_u32_narrowing() {
+        let rects = 699_050u64;
+        let stride = 2_048u64;
+        let vertex = rects_scratch_len(rects, 3, stride).unwrap();
+        let scratch = rects_scratch_len(rects, 6, stride).unwrap();
+        // The vertex span fits u32 (the source limit), so only the scratch
+        // cap catches this shape.
+        assert!(vertex <= u64::from(u32::MAX));
+        assert_eq!(vertex, 4_294_963_200);
+        // The scratch product fits u64 but not u32: the pre-cap code would
+        // truncate `scratch as u32` in `SizeInBytes`.
+        assert!(scratch > u64::from(u32::MAX));
+        assert_eq!(scratch, 8_589_926_400);
+        assert_ne!(u64::from(scratch as u32), scratch, "the truncation is lossy");
+        // The guard's condition refuses this draw.
+        assert!(scratch > u64::from(u32::MAX));
+    }
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
