@@ -1,6 +1,6 @@
-//! Safe 2048-point real-to-complex and complex-to-real transforms built on a
-//! 1024-point radix-2 decimation-in-time complex FFT over split SoA arrays.
-#![forbid(unsafe_code)]
+//! 2048-point real-to-complex and complex-to-real transforms built on a
+//! 1024-point radix-2 decimation-in-time complex FFT over split SoA arrays,
+//! with runtime-dispatched x86_64 AVX2+FMA kernels and a safe scalar fallback.
 
 use std::sync::OnceLock;
 

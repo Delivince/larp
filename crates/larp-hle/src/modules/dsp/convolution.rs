@@ -939,19 +939,40 @@ mod tests {
                 let mut v_rounds = [0.0; ROUNDS];
 
                 for r in 0..ROUNDS {
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..iters {
-                        conv_s.process_with_simd(std::hint::black_box(&input), &mut output, gains, false);
-                        std::hint::black_box(output[0]);
-                    }
-                    s_rounds[r] = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    let run_scalar = |conv: &mut ConvolutionState, out: &mut [f32; BLOCK_SIZE]| {
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..iters {
+                            conv.process_with_simd(
+                                std::hint::black_box(&input),
+                                out,
+                                gains,
+                                false,
+                            );
+                            std::hint::black_box(out[0]);
+                        }
+                        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+                    };
+                    let run_avx2 = |conv: &mut ConvolutionState, out: &mut [f32; BLOCK_SIZE]| {
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..iters {
+                            conv.process_with_simd(
+                                std::hint::black_box(&input),
+                                out,
+                                gains,
+                                true,
+                            );
+                            std::hint::black_box(out[0]);
+                        }
+                        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+                    };
 
-                    let t1 = std::time::Instant::now();
-                    for _ in 0..iters {
-                        conv_v.process_with_simd(std::hint::black_box(&input), &mut output, gains, true);
-                        std::hint::black_box(output[0]);
+                    if r % 2 == 0 {
+                        s_rounds[r] = run_scalar(&mut conv_s, &mut output);
+                        v_rounds[r] = run_avx2(&mut conv_v, &mut output);
+                    } else {
+                        v_rounds[r] = run_avx2(&mut conv_v, &mut output);
+                        s_rounds[r] = run_scalar(&mut conv_s, &mut output);
                     }
-                    v_rounds[r] = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
                 }
                 s_rounds.sort_by(|a, b| a.total_cmp(b));
                 v_rounds.sort_by(|a, b| a.total_cmp(b));
