@@ -794,6 +794,22 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    // When a change has no pending storage reads (e.g. a mip-level drop that
+    // only copies kept levels on the GPU), pre-create its host texture here
+    // off the submit thread before `advance` queues `Op::Copy`, so
+    // `Host::mips_send` does not stall on D3D12MA / CreateHeap.
+    let precreate = with_mips(|m| {
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let c = r.changes.iter().rev().find(|c| !c.issued)?;
+        if c.open == 0 && !c.found {
+            c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
+        } else {
+            None
+        }
+    });
+    if let Some(hosted) = precreate {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1080,6 +1096,13 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+            // Pre-create the host texture here on the IO completion thread
+            // (outside `MIPS` and `Host::submit`) so `Host::mips_send` never
+            // stalls the submit thread on D3D12MA / CreateHeap for streamed
+            // mip upgrades.
+            if hosted.made().is_none() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
