@@ -1428,6 +1428,12 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
+    // Orders prior GPU writes to the source `shadow.buffer` before reading it
+    // (either directly in `CopyTextureRegion` or via the aligned `through` copy).
+    // The destination texture's own RT/DS -> COPY_DEST synchronization is handled
+    // by the title's texture barrier (`barriers::title_groups`) or, for layer-owned
+    // textures (`copy.rest().is_some()`), by `uses(list, dst.resource, COPY_DEST)`
+    // -> `own_use`, matching the upload and texture-to-texture paths above.
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
