@@ -220,27 +220,32 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-pub fn run() -> Result<()> {
-    let exe = std::env::current_exe().context("locating larp.exe")?;
-    let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
-    let root = bin_dir.parent().unwrap_or(bin_dir);
-
-    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
-
-    // 1. logs\*.log beside larp
-    for dir in [root.join("logs"), bin_dir.join("logs")] {
+fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
+    for (dir, prefix) in [
+        (root.join("logs"), "logs"),
+        (bin_dir.join("logs"), "bin/logs"),
+    ] {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_file(format!("logs/{name}"), &p);
+                        add_text_file(entries, format!("{prefix}/{name}"), &p);
                     }
                 }
             }
         }
     }
+}
+
+pub fn run() -> Result<()> {
+    let exe = std::env::current_exe().context("locating larp.exe")?;
+    let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let root = bin_dir.parent().unwrap_or(bin_dir);
+
+    let mut entries = Vec::new();
+    add_logs(&mut entries, root, bin_dir);
+    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini
     let options = root.join("options.ini");
@@ -395,6 +400,26 @@ mod encoding_tests {
             assert_ne!(u16::from_le_bytes([zip[flags], zip[flags + 1]]) & (1 << 11), 0);
             assert_eq!(&zip[filename..filename + name.len()], name.as_bytes());
         }
+    }
+
+    #[test]
+    fn same_named_logs_keep_their_source_directories() {
+        let root = std::env::temp_dir().join(format!("larp-log-paths-{}", std::process::id()));
+        let bin = root.join("bin");
+        for (dir, data) in [(&root, "root"), (&bin, "bin")] {
+            std::fs::create_dir_all(dir.join("logs")).unwrap();
+            std::fs::write(dir.join("logs/play.log"), data).unwrap();
+        }
+        let mut entries = Vec::new();
+        super::add_logs(&mut entries, &root, &bin);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("logs/play.log".into(), b"root".to_vec()),
+                ("bin/logs/play.log".into(), b"bin".to_vec()),
+            ]
+        );
     }
 
     /// A play.log written as UTF-16 LE (with its byte order mark) goes into

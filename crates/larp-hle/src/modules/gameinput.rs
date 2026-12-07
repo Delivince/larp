@@ -32,10 +32,18 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+#[cfg(any(windows, test))]
+mod touchpad;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Whether PlayStation capacitive touchpad world-map navigation should keep
+/// the `mapmouse` camera hooks installed even under `LARP_CONTROLS=pad`.
+pub(crate) fn playstation_touchpad_map_enabled() -> bool {
+    playstation::touchpad_map_enabled()
 }
 
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
@@ -1782,11 +1790,11 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
-                    Vec::new()
+                if super::playstation::mode() == super::playstation::Mode::Off {
+                    self.ps_cache.clear();
                 } else {
-                    super::playstation::pads()
-                };
+                    super::playstation::pads_into(&mut self.ps_cache);
+                }
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
@@ -1859,27 +1867,43 @@ mod host {
 
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
-        let mut down = Vec::new();
-        if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
-                .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                // SAFETY: plain queries.
-                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                .collect();
-            down.extend(held);
+        if !focused() {
+            return Vec::new();
         }
-        down.into_iter()
-            .map(|vk| KeyState {
-                // SAFETY: plain query.
-                scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                virtual_key: vk,
-                // shortcut: no characters (code point 0);
-                // the title reads scan codes and virtual keys only.
-                ..Default::default()
-            })
-            .collect()
+        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
+        let held = (0x08..=0xFE_u8)
+            .filter(|vk| !(0x10..=0x12).contains(vk))
+            // SAFETY: plain queries.
+            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+        key_states(held)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn key_states_preserve_order_and_virtual_keys() {
+            let keys = key_states([b'A', b'B', b'Z'].into_iter());
+
+            assert_eq!(
+                keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
+                [b'A', b'B', b'Z']
+            );
+            assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+        }
+    }
+
+    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+        held.map(|vk| KeyState {
+            // SAFETY: plain query.
+            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            virtual_key: vk,
+            // shortcut: no characters (code point 0);
+            // the title reads scan codes and virtual keys only.
+            ..Default::default()
+        })
+        .collect()
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

@@ -111,9 +111,11 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
    - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
    - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
 3. Copy **both** the **`saves`** folder and the **`storage`** folder.
-4. Paste them directly into **`Larp\data\7952987A\`** so the final paths are:
-   - `Larp\data\7952987A\saves\`
-   - `Larp\data\7952987A\storage\`
+4. Paste both folders into the active data directory's `7952987A` folder:
+   - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`, because those launchers set `LARP_DATA_DIR` to the package's `data` folder.
+   - **Custom launcher / custom data directory**: `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`, where `<data_dir>` is the effective `LARP_DATA_DIR` value. Run `larp.exe config` in the same environment to see it.
+
+
 
 > [!IMPORTANT]
 > If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Larp\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
