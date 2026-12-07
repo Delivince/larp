@@ -244,35 +244,70 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
-/// Runs `job` on the overlay's own thread, in the order given: the work of
-/// making and drawing a panel, kept off the present
-/// (`crate::perf_flags::overlay_off_present`). Runs it here if the thread
-/// cannot be started.
-pub(crate) fn off_present(job: impl FnOnce() + Send + 'static) {
-    type Job = Box<dyn FnOnce() + Send>;
-    static TO: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let to = TO.get_or_init(|| {
-        let (to, from) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("larp overlay".into())
-            .spawn(move || {
-                for job in from {
-                    job();
-                }
-            })
-            .ok()
-            .map(|_| Mutex::new(to))
-    });
-    let job: Job = Box::new(job);
-    let job = match to {
-        Some(to) => match to.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
-            Ok(()) => return,
-            Err(e) => e.0,
-        },
-        None => job,
-    };
-    job();
+/// The overlay thread's lanes ([`off_present`]): the panel's making, and
+/// the drawing of a place's picture (one lane per place).
+const LANE_PANEL: usize = 0;
+const fn lane_picture(place: Place) -> usize {
+    1 + place as usize
 }
+/// Lanes in all; the last five are the tests'.
+const LANES: usize = 10;
+const _: () = assert!(1 + PLACES.len() <= LANES - 5, "the code's lanes reach the tests'");
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The overlay's thread and what it has to do: a job per lane at most,
+/// a later one in place of one not started yet.
+struct Worker {
+    jobs: Mutex<[Option<Job>; LANES]>,
+    wake: std::sync::Condvar,
+}
+
+/// Runs `job` on the overlay's own thread, off the present
+/// (`crate::perf_flags::overlay_off_present`): the work of making and
+/// drawing a panel. A lane holds one job waiting at most: a job given while
+/// another of its lane waits takes its place (only the newest panel is
+/// worth making), so nothing piles up however far the thread falls behind.
+/// A job that panics is caught there and the thread goes on. `false`:
+/// the thread could not be started, and `job` is dropped, not run here
+/// (the panel stops changing; the present never takes the work on).
+pub(crate) fn off_present(lane: usize, job: impl FnOnce() + Send + 'static) -> bool {
+    static WORKER: std::sync::OnceLock<Option<&'static Worker>> = std::sync::OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let worker: &'static Worker =
+            Box::leak(Box::new(Worker { jobs: Mutex::new([const { None }; LANES]), wake: std::sync::Condvar::new() }));
+        let started = std::thread::Builder::new().name("larp overlay".into()).spawn(move || {
+            loop {
+                let job = {
+                    let mut jobs = worker.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(job) = jobs.iter_mut().find_map(Option::take) {
+                            break job;
+                        }
+                        jobs = worker.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                    PANICKED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        match started {
+            Ok(_) => Some(worker),
+            Err(e) => {
+                tracing::warn!(error = %e, "overlay: its thread could not be started; the panel is not made anew");
+                None
+            }
+        }
+    });
+    let Some(worker) = worker else { return false };
+    worker.jobs.lock().unwrap_or_else(|e| e.into_inner())[lane % LANES] = Some(Box::new(job));
+    worker.wake.notify_one();
+    true
+}
+
+/// Jobs of the overlay's thread that panicked (caught; the thread goes on).
+static PANICKED: AtomicU64 = AtomicU64::new(0);
 
 /// The number of the panel shown at `place`, if one is.
 fn number_at(place: Place) -> Option<u64> {
@@ -1089,7 +1124,17 @@ mod copy {
             if number_at(place).is_some_and(|n| n != have)
                 && !MAKING[place as usize].swap(true, std::sync::atomic::Ordering::AcqRel)
             {
-                super::off_present(move || {
+                // Clears the flag however the job ends: done, panicked, or
+                // dropped unrun (put in place, or no thread).
+                struct Making(Place);
+                impl Drop for Making {
+                    fn drop(&mut self) {
+                        MAKING[self.0 as usize].store(false, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                let making = Making(place);
+                super::off_present(super::lane_picture(place), move || {
+                    let _making = making;
                     let made = picture(place, 0, (width, height), (fx, fy), |p| draw_panel(place, p, width, height, (fx, fy)));
                     if let Some((number, picture, inset)) = made {
                         let pitch = pitch_of(picture.width);
@@ -1099,7 +1144,6 @@ mod copy {
                         *READY[place as usize].lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(Ready { output, number, picture, inset, encoded });
                     }
-                    MAKING[place as usize].store(false, std::sync::atomic::Ordering::Release);
                 });
             }
             ready.map(|r| (r.number, r.picture, r.inset, Some(r.encoded)))
@@ -1217,17 +1261,56 @@ mod copy {
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
 
+    /// The tests' lanes of the overlay's thread (above the code's), one set
+    /// per test: the tests run at once, and a job takes the place of
+    /// another of its lane that waits. The thread takes lower lanes first.
+    const RUNS: usize = super::LANES - 5;
+    const HOLD: usize = super::LANES - 4;
+    const BURST: usize = super::LANES - 3;
+    const PANICS: usize = super::LANES - 2;
+    const AFTER_PANIC: usize = super::LANES - 1;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
     #[test]
-    fn off_present_runs_jobs_in_order_off_the_caller() {
+    fn off_present_runs_a_job_off_the_caller() {
         let (to, from) = std::sync::mpsc::channel();
-        let here = std::thread::current().id();
-        for i in 0..50 {
+        assert!(super::off_present(RUNS, move || to.send(std::thread::current().id()).expect("receiver alive")));
+        let ran_on = from.recv_timeout(WAIT).expect("the job ran");
+        assert_ne!(ran_on, std::thread::current().id());
+    }
+
+    #[test]
+    fn off_present_keeps_only_the_newest_waiting_job_of_a_lane() {
+        // The thread held on a job of another lane while five jobs of one
+        // lane come: only the last of them is still there to run.
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (started, has_started) = std::sync::mpsc::channel();
+        assert!(super::off_present(HOLD, move || {
+            started.send(()).expect("receiver alive");
+            let _ = held.recv_timeout(WAIT);
+        }));
+        has_started.recv_timeout(WAIT).expect("the holding job started");
+        let (to, from) = std::sync::mpsc::channel();
+        for i in 0..5 {
             let to = to.clone();
-            super::off_present(move || to.send((i, std::thread::current().id())).expect("receiver alive"));
+            assert!(super::off_present(BURST, move || to.send(i).expect("receiver alive")));
         }
-        let got: Vec<_> = (0..50).map(|_| from.recv_timeout(std::time::Duration::from_secs(5)).expect("a job ran")).collect();
-        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), (0..50).collect::<Vec<_>>());
-        assert!(got.iter().all(|g| g.1 != here));
+        drop(to);
+        hold.send(()).expect("the holding job waits");
+        assert_eq!(from.recv_timeout(WAIT), Ok(4));
+        assert!(from.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "an older job of the lane ran");
+    }
+
+    #[test]
+    fn off_present_goes_on_after_a_job_panics() {
+        let before = super::PANICKED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(super::off_present(PANICS, || panic!("a job that panics (expected by the test)")));
+        let (to, from) = std::sync::mpsc::channel();
+        // (A higher lane: the panicking job runs first.)
+        assert!(super::off_present(AFTER_PANIC, move || to.send(std::thread::current().id()).expect("receiver alive")));
+        let ran_on = from.recv_timeout(WAIT).expect("a job after the panic ran");
+        assert_ne!(ran_on, std::thread::current().id(), "the job after the panic ran on the caller");
+        assert!(super::PANICKED.load(std::sync::atomic::Ordering::Relaxed) > before);
     }
 
     fn row(spans: &[(u16, &str)]) -> Row {

@@ -325,7 +325,7 @@ mod sampler {
             // unless the panel was put away or shown anew meanwhile.
             let figures = s.clone();
             drop(held);
-            super::super::off_present(move || {
+            super::super::off_present(super::super::LANE_PANEL, move || {
                 let panel = figures.panel().fit(figures.columns);
                 {
                     let mut held = lock();
