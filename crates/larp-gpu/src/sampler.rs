@@ -5,40 +5,103 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-fn aniso_16_enabled_from(value: Option<&std::ffi::OsStr>) -> bool {
-    let Some(s) = value.and_then(|v| v.to_str()) else { return true };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Aniso16Setting {
+    Auto,
+    On,
+    Off,
+}
+
+fn aniso_16_setting_from(value: Option<&std::ffi::OsStr>) -> Aniso16Setting {
+    let Some(s) = value.and_then(|v| v.to_str()) else {
+        return Aniso16Setting::Auto;
+    };
     let trimmed = s.trim();
-    !(trimmed == "0"
+    if trimmed.is_empty() {
+        Aniso16Setting::Auto
+    } else if trimmed == "0"
         || trimmed.eq_ignore_ascii_case("false")
         || trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("no"))
-}
-
-fn aniso_16_active() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| aniso_16_enabled_from(std::env::var_os("LARP_ANISO_16").as_deref()));
-    enabled && crate::dlss::wanted() && crate::dlss::on()
-}
-
-fn static_aniso_16_enabled_from(
-    static_val: Option<&std::ffi::OsStr>,
-    dynamic_val: Option<&std::ffi::OsStr>,
-) -> bool {
-    match static_val {
-        Some(v) => aniso_16_enabled_from(Some(v)),
-        None => aniso_16_enabled_from(dynamic_val),
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Aniso16Setting::Off
+    } else {
+        Aniso16Setting::On
     }
 }
 
-pub(crate) fn static_aniso_16_active() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| {
-        static_aniso_16_enabled_from(
+fn static_aniso_16_setting_from(
+    static_val: Option<&std::ffi::OsStr>,
+    dynamic_val: Option<&std::ffi::OsStr>,
+) -> Aniso16Setting {
+    match aniso_16_setting_from(static_val) {
+        Aniso16Setting::Auto => aniso_16_setting_from(dynamic_val),
+        explicit => explicit,
+    }
+}
+
+fn aniso_16_active_for(
+    setting: Aniso16Setting,
+    wanted: bool,
+    upscaler: u32,
+    on_wine: bool,
+) -> bool {
+    match setting {
+        Aniso16Setting::Off => false,
+        Aniso16Setting::On => wanted && upscaler != crate::dlss::OWN,
+        Aniso16Setting::Auto => wanted && upscaler == crate::dlss::DLSS && !on_wine,
+    }
+}
+
+fn aniso_16_active() -> bool {
+    static SETTING: std::sync::OnceLock<Aniso16Setting> = std::sync::OnceLock::new();
+    let setting = *SETTING.get_or_init(|| aniso_16_setting_from(std::env::var_os("LARP_ANISO_16").as_deref()));
+    aniso_16_active_for(setting, crate::dlss::wanted(), crate::dlss::upscaler(), crate::host::on_wine())
+}
+
+fn static_aniso_16_setting() -> Aniso16Setting {
+    static SETTING: std::sync::OnceLock<Aniso16Setting> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| {
+        static_aniso_16_setting_from(
             std::env::var_os("LARP_STATIC_ANISO_16").as_deref(),
             std::env::var_os("LARP_ANISO_16").as_deref(),
         )
-    });
-    enabled && crate::dlss::wanted() && crate::dlss::on()
+    })
+}
+
+fn static_aniso_16_prime_needed_for(
+    setting: Aniso16Setting,
+    wanted: bool,
+    may_use_dlss: bool,
+    may_use_external: bool,
+) -> bool {
+    match setting {
+        Aniso16Setting::Off => false,
+        Aniso16Setting::Auto => wanted && may_use_dlss,
+        Aniso16Setting::On => wanted && may_use_external,
+    }
+}
+
+/// Whether `pipeline::samplers::prime` should eagerly prime `TITLE_ANISO16`
+/// root signatures at device init (before NGX prepares). Keeps only the
+/// original `TITLE` samplers primed when static 16x promotion is disabled or
+/// cannot activate for the requested upscaler.
+pub(crate) fn static_aniso_16_prime_needed() -> bool {
+    static_aniso_16_prime_needed_for(
+        static_aniso_16_setting(),
+        crate::dlss::wanted(),
+        crate::dlss::asked_may_use_dlss(),
+        crate::dlss::asked_may_use_external(),
+    )
+}
+
+pub(crate) fn static_aniso_16_active() -> bool {
+    aniso_16_active_for(
+        static_aniso_16_setting(),
+        crate::dlss::wanted(),
+        crate::dlss::upscaler(),
+        crate::host::on_wine(),
+    )
 }
 
 /// Whether a D3D12 filter code uses anisotropic filtering (standard,
@@ -179,31 +242,147 @@ mod tests {
         w[2] = 1;
         assert_eq!(console_with_aniso_16(&w, true).MaxAnisotropy, 1);
 
-        assert!(aniso_16_enabled_from(None));
-        assert!(aniso_16_enabled_from(Some(OsStr::new("1"))));
-        assert!(aniso_16_enabled_from(Some(OsStr::new("on"))));
-        assert!(!aniso_16_enabled_from(Some(OsStr::new("0"))));
-        assert!(!aniso_16_enabled_from(Some(OsStr::new(" 0 "))));
-        assert!(!aniso_16_enabled_from(Some(OsStr::new("false"))));
-        assert!(!aniso_16_enabled_from(Some(OsStr::new("OFF"))));
-        assert!(!aniso_16_enabled_from(Some(OsStr::new("no"))));
+        assert_eq!(aniso_16_setting_from(None), Aniso16Setting::Auto);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new(""))), Aniso16Setting::Auto);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("  \t "))), Aniso16Setting::Auto);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("1"))), Aniso16Setting::On);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("on"))), Aniso16Setting::On);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("TRUE"))), Aniso16Setting::On);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("yes"))), Aniso16Setting::On);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("0"))), Aniso16Setting::Off);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new(" 0 "))), Aniso16Setting::Off);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("false"))), Aniso16Setting::Off);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("OFF"))), Aniso16Setting::Off);
+        assert_eq!(aniso_16_setting_from(Some(OsStr::new("no"))), Aniso16Setting::Off);
     }
 
     #[test]
     fn static_aniso_16_inherits_dynamic_toggle_and_allows_override() {
-        assert!(static_aniso_16_enabled_from(None, None));
-        assert!(static_aniso_16_enabled_from(None, Some(OsStr::new("1"))));
-        assert!(!static_aniso_16_enabled_from(None, Some(OsStr::new("0"))));
-        assert!(!static_aniso_16_enabled_from(None, Some(OsStr::new("false"))));
-        assert!(!static_aniso_16_enabled_from(None, Some(OsStr::new("off"))));
-        assert!(!static_aniso_16_enabled_from(None, Some(OsStr::new("no"))));
+        assert_eq!(static_aniso_16_setting_from(None, None), Aniso16Setting::Auto);
+        assert_eq!(
+            static_aniso_16_setting_from(Some(OsStr::new("  ")), None),
+            Aniso16Setting::Auto
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(None, Some(OsStr::new("1"))),
+            Aniso16Setting::On
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(Some(OsStr::new("")), Some(OsStr::new("0"))),
+            Aniso16Setting::Off
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(None, Some(OsStr::new("0"))),
+            Aniso16Setting::Off
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(None, Some(OsStr::new("false"))),
+            Aniso16Setting::Off
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(None, Some(OsStr::new("off"))),
+            Aniso16Setting::Off
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(None, Some(OsStr::new("no"))),
+            Aniso16Setting::Off
+        );
 
-        assert!(!static_aniso_16_enabled_from(Some(OsStr::new("0")), None));
-        assert!(!static_aniso_16_enabled_from(Some(OsStr::new("false")), Some(OsStr::new("1"))));
-        assert!(!static_aniso_16_enabled_from(Some(OsStr::new("OFF")), Some(OsStr::new("on"))));
-        assert!(!static_aniso_16_enabled_from(Some(OsStr::new("no")), Some(OsStr::new("1"))));
-        assert!(static_aniso_16_enabled_from(Some(OsStr::new("1")), Some(OsStr::new("0"))));
-        assert!(static_aniso_16_enabled_from(Some(OsStr::new("on")), Some(OsStr::new("false"))));
+        assert_eq!(
+            static_aniso_16_setting_from(Some(OsStr::new("0")), None),
+            Aniso16Setting::Off
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(Some(OsStr::new("false")), Some(OsStr::new("1"))),
+            Aniso16Setting::Off
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(Some(OsStr::new("OFF")), Some(OsStr::new("on"))),
+            Aniso16Setting::Off
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(Some(OsStr::new("no")), Some(OsStr::new("1"))),
+            Aniso16Setting::Off
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(Some(OsStr::new("1")), Some(OsStr::new("0"))),
+            Aniso16Setting::On
+        );
+        assert_eq!(
+            static_aniso_16_setting_from(Some(OsStr::new("on")), Some(OsStr::new("false"))),
+            Aniso16Setting::On
+        );
+    }
+
+    #[test]
+    fn aniso_16_active_gating_narrows_auto_to_native_windows_dlss_and_allows_explicit_opt_in() {
+        use crate::dlss::{DITTO, DLSS, FSR, OWN};
+
+        for upscaler in [DLSS, FSR, DITTO, OWN] {
+            for on_wine in [false, true] {
+                for wanted in [false, true] {
+                    // Explicit Off always disables regardless of platform/upscaler.
+                    assert!(
+                        !aniso_16_active_for(Aniso16Setting::Off, wanted, upscaler, on_wine),
+                        "Off: wanted={wanted} upscaler={upscaler} on_wine={on_wine}"
+                    );
+                    // Explicit On enables on any external upscaler (DLSS/FSR/DittoSR),
+                    // including under Wine/Proton, but stays off when upscaler is OWN or unwanted.
+                    let expect_on = wanted && upscaler != OWN;
+                    assert_eq!(
+                        aniso_16_active_for(Aniso16Setting::On, wanted, upscaler, on_wine),
+                        expect_on,
+                        "On: wanted={wanted} upscaler={upscaler} on_wine={on_wine}"
+                    );
+                    // Auto narrows default-ON strictly to native Windows DLSS.
+                    let expect_auto = wanted && upscaler == DLSS && !on_wine;
+                    assert_eq!(
+                        aniso_16_active_for(Aniso16Setting::Auto, wanted, upscaler, on_wine),
+                        expect_auto,
+                        "Auto: wanted={wanted} upscaler={upscaler} on_wine={on_wine}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_aniso_16_prime_needed_gates_eager_root_signature_priming() {
+        for wanted in [false, true] {
+            for may_use_dlss in [false, true] {
+                for may_use_external in [false, true] {
+                    assert!(
+                        !static_aniso_16_prime_needed_for(
+                            Aniso16Setting::Off,
+                            wanted,
+                            may_use_dlss,
+                            may_use_external,
+                        ),
+                        "Off must never prime TITLE_ANISO16"
+                    );
+                    assert_eq!(
+                        static_aniso_16_prime_needed_for(
+                            Aniso16Setting::Auto,
+                            wanted,
+                            may_use_dlss,
+                            may_use_external,
+                        ),
+                        wanted && may_use_dlss,
+                        "Auto primes only when DLSS may be used"
+                    );
+                    assert_eq!(
+                        static_aniso_16_prime_needed_for(
+                            Aniso16Setting::On,
+                            wanted,
+                            may_use_dlss,
+                            may_use_external,
+                        ),
+                        wanted && may_use_external,
+                        "On primes when any external upscaler may be used"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

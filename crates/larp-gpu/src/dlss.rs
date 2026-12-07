@@ -289,6 +289,18 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Whether the requested upscaler setting may resolve to DLSS (`DEFAULT` or
+/// explicit `DLSS`). Used at device init before NGX preparation completes.
+pub(crate) fn asked_may_use_dlss() -> bool {
+    matches!(ASKED_UPSCALER.load(Relaxed), DEFAULT | DLSS)
+}
+
+/// Whether the requested upscaler setting allows any external upscaler
+/// (`DEFAULT`, `DLSS`, `FSR`, or `DITTO`).
+pub(crate) fn asked_may_use_external() -> bool {
+    ASKED_UPSCALER.load(Relaxed) != OWN
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
