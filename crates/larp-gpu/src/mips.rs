@@ -2082,6 +2082,17 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 {
                     loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
                 }
+                if d.upload.is_none()
+                    && let Some(loading) = record.loaded.as_mut()
+                {
+                    // No upload memory was cut for this detile: tell sent
+                    // at once, the same telling [`publish_detiled`] makes
+                    // — a reader before the first drain must not find the
+                    // record with neither `unsent` nor `sent`
+                    // ([`level_image`]'s readers take the card, which
+                    // holds what a NO_UPLOAD hand-out's holds).
+                    loading.sent = true;
+                }
                 ops.extend(d.upload);
                 ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             }
@@ -2314,8 +2325,11 @@ fn run_detile(job: &Job) {
 }
 
 /// A finished job's publication, on the detile thread or the placing
-/// thread's fallback: `unsent` into the record with its landing gone, its
-/// ops queued — and only while the same live loaded record is still
+/// thread's fallback: `unsent` into the record with its landing gone — a
+/// job with no upload told sent at once, in the same step, so no reader
+/// the landing wakes finds a record with neither `unsent` nor `sent`
+/// (the Shows only tells the registry at its later drain) — and its ops
+/// queued, and only while the same live loaded record is still
 /// there. The pre-check at [`run_detile`]'s start is a cheap skip; this
 /// is the guarantee: a handle released while its detile ran is owed
 /// nothing (its record can no longer be found), so its ops are dropped —
@@ -2325,6 +2339,7 @@ fn publish_detiled(handle: u64, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
     with_mips(|m| match record(m, handle) {
         Ok(r) => match r.loaded.as_mut() {
             Some(l) => {
+                let no_upload = unsent.is_none();
                 if let Some(u) = unsent {
                     l.unsent = Some(u);
                 }
@@ -2332,10 +2347,30 @@ fn publish_detiled(handle: u64, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
                 // waits for it (a waiter that took the landing's `Arc`
                 // before is woken by the caller's telling all the same).
                 l.landing = None;
+                // With an upload, the reader goes to the record's
+                // `unsent` from here. Without one — the upload could not
+                // be cut, or no piece of the level set was in the
+                // snapshot — the drain's `sent` is what moves a reader
+                // of [`level_image`] to the card, and the Shows only
+                // drains at a later submission: a reader woken by the
+                // landing's telling would, before then, find nothing to
+                // wait for and no upload to read. So a job with no
+                // upload is told sent in the same step its landing goes:
+                // from this moment the record always says one of the
+                // two things a reader acts on (`unsent`, or `sent`), and
+                // the undrained stretch is never observable. What such
+                // a texture on the card holds is what a NO_UPLOAD
+                // hand-out's holds — the defined result of a detile
+                // whose upload could not be made. The drain's later
+                // `sent` says the same twice.
+                if no_upload {
+                    l.sent = true;
+                }
                 // The Shows is always among the ops (with no upload
-                // too): the drain's `sent` for it is what lets
-                // [`level_image`] read the texture on the card from then
-                // on.
+                // too): at the drain it tells the registry
+                // (`texevents::handle_sent`) and remakes the showing
+                // slots — there its `sent` is a second telling of what
+                // the record was already told above.
                 queue(ops);
                 true
             }
@@ -2374,8 +2409,9 @@ fn detile_failed(handle: u64) {
 /// The ops a loaded detile queues, and what of it goes in the record: its
 /// upload first where upload memory was cut for it (with the `Unsent` the
 /// record keeps until the drain), and its `Shows` always — with no upload
-/// too, whose `sent` at the drain is what moves a reader from the record's
-/// `unsent` to the card.
+/// too, whose Shows at the drain tells the registry and remakes the
+/// showing slots (the record itself is told sent at its publication,
+/// [`publish_detiled`]).
 fn loaded_ops(handle: u64, upload: Option<Op>, base: *const u8, hosted: &Arc<Hosted>) -> (Vec<Op>, Option<Unsent>) {
     let unsent = match &upload {
         Some(Op::Upload { buffer, copies, .. }) => Some(Unsent { _buffer: buffer.clone(), base, copies: copies.clone() }),
@@ -2551,6 +2587,39 @@ mod loaded_detile_tests {
             (l.landing.is_some(), l.sent, l.unsent.is_some())
         });
         assert_eq!(seen, (false, true, false), "no wait, and the defined no-upload read");
+        super::field_names(handle, false);
+    }
+
+    /// A no-upload job leaves its reader no gap: its publication tells
+    /// sent in the same step it tells the landing, so a waiter the
+    /// landing wakes reads the card from then on — never a record with
+    /// neither `unsent` nor `sent`, though the drain holding its Shows
+    /// may still be submissions away.
+    #[test]
+    fn a_no_upload_publication_leaves_no_gap_for_its_reader() {
+        let handle = a_loaded_record(Some(Arc::new(Land::fresh())));
+        let land = super::with_mips(|m| {
+            let r = super::record(m, handle).expect("the record");
+            r.loaded.as_ref().expect("the loaded record").landing.clone().expect("the landing")
+        });
+        let waiter = {
+            let land = land.clone();
+            std::thread::spawn(move || land.wait())
+        };
+        // A moment for the waiter to reach its wait (not needed for the
+        // result: a waiter that has not reached it reads the told flag
+        // at once), then the publication of a job whose detile made no
+        // upload, and the telling after it — no drain in between.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(publish_detiled(handle, Vec::new(), None), "published while it lives");
+        land.land();
+        waiter.join().expect("a woken waiter");
+        let seen = super::with_mips(|m| {
+            let r = super::record(m, handle).expect("the record");
+            let l = r.loaded.as_ref().expect("the loaded record");
+            (l.landing.is_some(), l.unsent.is_some(), l.sent)
+        });
+        assert_eq!(seen, (false, false, true), "no gap: the woken reader reads the card");
         super::field_names(handle, false);
     }
 
