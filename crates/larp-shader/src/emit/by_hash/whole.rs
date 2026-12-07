@@ -88,6 +88,26 @@
     // of values made of scalars (0x268, 0x670, 0x3d84; be6c 0x64c, 0x1380, 0x13a4, 0x1de0).
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // The remaining unreplaced tiled shadow variants (`CS_ShadowRenderTiledMisc*` and
+    // `CS_ShadowRenderTiledCascadesAlpha*`): 8 x 16 (`56f3`, two console waves) or 16 x 16
+    // (four console waves), no LDS, no `s_barrier`. Their wave-wide values are the same kinds
+    // as above: first-lane tile-word reads (0xc4-0x120) and `s_bcnt1_i32_b64` wave votes
+    // deciding extra depth samples, alpha-weight masks, and the bit-14 epilogue (e.g.
+    // `65de` 0x2aac/0x4cc0, `31d7` 0x16bc/0x40b4/0x4e94/0x788c, `ab54` 0x17d0/0x4ec4/0x9c08,
+    // `b4b0` 0x4214/0x7fc8/0xb840/0xf5e0, `d7db` 0x1860/0x4f84/0x13308). Without `LanePairs`,
+    // the three PPPC variants (`b4b0`, `abd7`, `d7db`) fall back to approximate per-half-wave
+    // local waves, and the other seven take the stripped exchanged form (45-89 group barriers
+    // behind per-console-wave early-outs, the same form `804b` left in #391 / #1249).
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
