@@ -639,6 +639,20 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn bin_const_count(&self, target: Bin, rhs: u64) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(
+                    self.insts[i as usize].op,
+                    Op::Bin(op, _, k) if op == target && self.int_k(k).is_some_and(|(_, v)| v == rhs)
+                )
+            })
+            .count()
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
