@@ -102,8 +102,9 @@ const POLL_EVERY_MS: u64 = 50;
 /// The next size: small, medium, off, and small again.
 pub fn toggle() {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
+    // Under the sampler's lock, which the panel's job holds from its check to
+    // its show ([`sampler::publish`]), so that a panel being made as it is
+    // hidden is not shown after.
     let _sampler = sampler::lock();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
     if now == Size::Off {
@@ -328,17 +329,7 @@ mod sampler {
             drop(held);
             let queued = super::super::off_present(super::super::LANE_PANEL, move || {
                 let panel = figures.panel().fit(figures.columns);
-                {
-                    let mut held = lock();
-                    let t = TOGGLES.load(Ordering::Acquire);
-                    match held.as_mut() {
-                        Some(s) if Size::of(t) == Size::Medium && s.session == figures.session => {
-                            s.columns = s.columns.max(panel.columns);
-                        }
-                        _ => return,
-                    }
-                }
-                super::super::show_in_corner(panel);
+                publish(figures.session, panel, || ());
             });
             if let Err(job) = queued {
                 job();
@@ -348,6 +339,40 @@ mod sampler {
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
+    }
+
+    /// Shows `panel`, made from the figures of `session`, unless the panel was
+    /// put away or shown anew since. The check and the show are made under
+    /// the sampler's lock, which F9 and the menu hold while they change the
+    /// size and hide the panel: a panel is not shown after it was put away.
+    /// (The lock order is the sampler's, then the overlay's own, as theirs.)
+    /// `between` runs after the check and before the show: nothing, but for
+    /// the tests, which put the other side there.
+    pub(super) fn publish(session: u32, panel: Panel, between: impl FnOnce()) {
+        let mut held = lock();
+        match held.as_mut() {
+            Some(s) if Size::of(TOGGLES.load(Ordering::Acquire)) == Size::Medium && s.session == session => {
+                s.columns = s.columns.max(panel.columns);
+            }
+            _ => return,
+        }
+        between();
+        super::super::show_in_corner(panel);
+    }
+
+    /// A sampler of `session` with nothing yet (for the tests).
+    #[cfg(test)]
+    pub(super) fn made(session: u32) -> Sampler {
+        Sampler {
+            session,
+            last: Instant::now(),
+            times: VecDeque::new(),
+            minute: VecDeque::new(),
+            minute_ms: 0.0,
+            refreshed: None,
+            presents: VecDeque::new(),
+            columns: COLUMNS,
+        }
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -594,5 +619,82 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sampler::{lock, made, publish};
+    use super::{Ordering, TOGGLES, toggle};
+    use crate::overlay::{Panel, Place, SLOTS};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// The tests share the sampler, F9's count and the corner: one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// How long the held job waits for the other side to get ahead of it.
+    const LONG_ENOUGH: Duration = Duration::from_millis(300);
+
+    fn panel() -> Panel {
+        Panel { columns: 30, rows: Vec::new() }
+    }
+
+    fn corner_shown() -> bool {
+        SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire)
+    }
+
+    /// The panel at medium size (F9 pressed twice), its sampler of its session, the corner empty.
+    fn medium_and_empty() -> u32 {
+        TOGGLES.store(2, Ordering::Release);
+        crate::overlay::hide_corner();
+        let session = super::session(2);
+        *lock() = Some(made(session));
+        session
+    }
+
+    #[test]
+    fn a_panel_put_away_between_the_check_and_the_show_stays_away() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        let (checked, is_checked) = channel();
+        let (toggled, is_toggled) = channel();
+        let job = std::thread::spawn(move || {
+            publish(session, panel(), || {
+                checked.send(()).expect("receiver alive");
+                // F9 gets this long to turn the panel off before the show; held by
+                // the sampler's lock it cannot, and is done after.
+                let _ = is_toggled.recv_timeout(LONG_ENOUGH);
+            });
+        });
+        is_checked.recv_timeout(Duration::from_secs(5)).expect("the check passed");
+        let f9 = std::thread::spawn(move || {
+            toggle();
+            let _ = toggled.send(());
+        });
+        job.join().expect("the job");
+        f9.join().expect("F9");
+        assert_eq!(super::size(), super::Size::Off);
+        assert!(!corner_shown(), "the panel was shown after F9 put it away");
+    }
+
+    #[test]
+    fn a_panel_of_a_session_gone_is_not_shown_in_the_next() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        // Off, small, and medium again: the next session, its sampler made anew.
+        for _ in 0..3 {
+            toggle();
+        }
+        assert_eq!(super::size(), super::Size::Medium);
+        let next = super::session(TOGGLES.load(Ordering::Acquire));
+        assert_ne!(next, session);
+        *lock() = Some(made(next));
+        crate::overlay::hide_corner();
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown");
+        // (And its own session's panel is shown.)
+        publish(next, panel(), || ());
+        assert!(corner_shown());
+        crate::overlay::hide_corner();
     }
 }
