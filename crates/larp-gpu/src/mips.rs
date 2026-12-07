@@ -2165,33 +2165,45 @@ static STAGED: AtomicUsize = AtomicUsize::new(0);
 /// own queue's uploads.
 const STAGED_BUDGET_MAX: usize = 256 << 20;
 
-/// The least a host still reserves for staged snapshots: under it the
-/// budget stops shrinking, so a small snapshot has somewhere to go on any
-/// host, and a bigger texture's detile falls back to the placing thread
-/// whole ([`staged_fits`]).
-const STAGED_BUDGET_MIN: usize = 32 << 20;
-
-/// The share of the available physical RAM the snapshots may take: an
-/// eighth of what the system has free right now, so the same ceiling is
-/// the whole [`STAGED_BUDGET_MAX`] on a host with pages to spare and
-/// small on one without (a 4 GiB machine with 1 GiB free stages 128 MiB,
-/// and a texture bigger than the budget detiles on the placing thread,
-/// as it always did).
+/// The share of the memory the host still has free that the snapshots may
+/// take: an eighth of the lesser of the free physical RAM and the commit
+/// headroom, so the cap is bound by what was measured, all the way to
+/// zero (a 4 GiB machine with 1 GiB free stages 128 MiB; with 64 MiB
+/// free, 8; with none, nothing defers), and a texture bigger than the
+/// cap's room detiles on the placing thread whole ([`staged_fits`]).
 const STAGED_BUDGET_SHARE: u64 = 8;
 
-/// The staged budget now: the ceiling cut to the host's available
-/// physical RAM (`crate::host::available_physical_ram`, the same probe
-/// `ram_idle_ms` scales its timeouts by; `GlobalMemoryStatusEx` under
-/// Wine's numbers too). Where the probe fails, the ceiling stands.
+/// The staged budget now: an eighth of the lesser of the host's available
+/// physical RAM and its commit headroom (`crate::host::
+/// available_physical_ram` and `crate::host::available_commit_headroom`;
+/// `GlobalMemoryStatusEx` under Wine numbers both — the same probe
+/// `ram_idle_ms` scales its timeouts by), under the ceiling
+/// [`STAGED_BUDGET_MAX`]. Physical free RAM alone would miss a commit
+/// charge already standing against it, which is what pushes a host into
+/// the pagefile. A probe that failed measures nothing, and nothing is
+/// reserved on a measurement that failed: where neither probe answered,
+/// the budget is zero — the detile stays on the placing thread, as on
+/// `main`.
 fn staged_cap() -> usize {
-    match crate::host::available_physical_ram() {
-        Some(avail) => {
-            usize::try_from(avail / STAGED_BUDGET_SHARE)
-                .unwrap_or(STAGED_BUDGET_MAX)
-                .clamp(STAGED_BUDGET_MIN, STAGED_BUDGET_MAX)
-        }
-        None => STAGED_BUDGET_MAX,
-    }
+    staged_cap_for(
+        crate::host::available_physical_ram(),
+        crate::host::available_commit_headroom(),
+    )
+}
+
+/// [`staged_cap`]'s arithmetic, pure, so the bounds hold in a test: an
+/// eighth of the least the probes measured, under the ceiling — no
+/// floor — and zero where nothing was measured, which stages nothing.
+fn staged_cap_for(phys: Option<u64>, commit: Option<u64>) -> usize {
+    let measured = match (phys, commit) {
+        (Some(p), Some(c)) => p.min(c),
+        (Some(p), None) => p,
+        (None, Some(c)) => c,
+        (None, None) => 0,
+    };
+    usize::try_from(measured / STAGED_BUDGET_SHARE)
+        .unwrap_or(STAGED_BUDGET_MAX)
+        .min(STAGED_BUDGET_MAX)
 }
 
 /// Whether `add` staged bytes fit (`staged`: the total staged now, `cap`:
@@ -2380,8 +2392,8 @@ fn loaded_ops(handle: u64, upload: Option<Op>, base: *const u8, hosted: &Arc<Hos
 #[cfg(test)]
 mod loaded_detile_tests {
     use super::{
-        detile_failed, publish_detiled, send_or_take, staged_cap, staged_fits, Land, STAGED, STAGED_BUDGET_MAX,
-        STAGED_BUDGET_MIN,
+        detile_failed, publish_detiled, send_or_take, staged_cap, staged_cap_for, staged_fits, Land, STAGED,
+        STAGED_BUDGET_MAX,
     };
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
@@ -2392,7 +2404,7 @@ mod loaded_detile_tests {
     /// detile must not push every later one onto the placing thread.
     #[test]
     fn the_snapshot_budget_refuses_only_what_does_not_fit() {
-        let cap = staged_cap();
+        let cap = STAGED_BUDGET_MAX;
         assert!(staged_fits(0, 256 << 20, cap));
         assert!(!staged_fits(1, 256 << 20, cap));
         assert!(staged_fits((256 << 20) - 1, 1, cap));
@@ -2406,7 +2418,7 @@ mod loaded_detile_tests {
     /// the budget ends where it began.
     #[test]
     fn the_snapshot_budget_leaves_no_trace_behind_a_refusal() {
-        let cap = staged_cap();
+        let cap = STAGED_BUDGET_MAX;
         let was = STAGED.load(Relaxed);
         let staged = STAGED.fetch_add(1 << 20, Relaxed);
         assert!(staged_fits(staged, 1 << 20, cap));
@@ -2552,16 +2564,45 @@ mod loaded_detile_tests {
         assert!(!publish_detiled(handle, Vec::new(), None), "a gone handle is owed nothing");
     }
 
-    /// The snapshot cap never leaves a host without somewhere for a small
-    /// snapshot, and never grows past the ceiling: it tracks the host's
-    /// available RAM within those bounds.
+    /// The cap's arithmetic: an eighth of the least the probes measured,
+    /// under the ceiling — never past it, and bound all the way down: a
+    /// small measurement makes a small cap (no floor), none at all makes
+    /// a zero cap, and a zero cap stages nothing.
     #[test]
-    fn the_snapshot_cap_tracks_available_ram_within_bounds() {
-        let cap = staged_cap();
-        assert!((STAGED_BUDGET_MIN..=STAGED_BUDGET_MAX).contains(&cap), "cap {cap} in bounds");
-        assert!(staged_fits(0, STAGED_BUDGET_MIN, cap));
-        assert!(staged_fits(0, cap, cap));
-        assert!(!staged_fits(0, cap + 1, cap));
+    fn the_cap_is_an_eighth_of_the_least_measurement_under_the_ceiling() {
+        let m = 1u64 << 20;
+        assert_eq!(staged_cap_for(Some(4 * 1024 * m), Some(2 * 1024 * m)) as u64, 256 * m, "the ceiling");
+        assert_eq!(staged_cap_for(Some(2 * 1024 * m), Some(4 * 1024 * m)) as u64, 256 * m, "the ceiling");
+        assert_eq!(
+            staged_cap_for(Some(2 * 1024 * m), Some(2 * 1024 * m)) as u64,
+            256 * m,
+            "the ceiling"
+        );
+        assert_eq!(staged_cap_for(Some(1024 * m), Some(1024 * m)) as u64, 128 * m);
+        // The low end is bound too: under pressure the cap shrinks to the
+        // measurement, and nothing is owed a floor.
+        assert_eq!(staged_cap_for(Some(64 * m), Some(64 * m)) as u64, 8 * m);
+        assert_eq!(staged_cap_for(Some(16 * m), Some(512 * m)) as u64, 2 * m);
+        assert_eq!(staged_cap_for(Some(0), Some(1 << 30)), 0, "nothing free, nothing stages");
+        // The lesser of the two probes leads: commit pressure bounds the
+        // reserve as physical pressure does.
+        assert_eq!(staged_cap_for(Some(1 << 30), Some(128 * m)) as u64, 16 * m);
+        // A probe that failed measures nothing: what the other measured
+        // still bounds, and what neither measured reserves nothing — the
+        // detile stays on the placing thread, as on main.
+        assert_eq!(staged_cap_for(Some(1 << 30), None) as u64, 128 * m);
+        assert_eq!(staged_cap_for(None, Some(512 * m)) as u64, 64 * m);
+        assert_eq!(staged_cap_for(None, None), 0, "no measurement, no reserve");
+        // The fits arithmetic agrees with a zero cap.
+        assert!(!staged_fits(0, 1, staged_cap_for(None, None)));
+        assert!(!staged_fits(0, 1, 0));
+    }
+
+    /// The live probes, on this host: whatever it has free, the cap never
+    /// passes the ceiling.
+    #[test]
+    fn the_live_cap_never_passes_the_ceiling() {
+        assert!(staged_cap() <= STAGED_BUDGET_MAX);
     }
 }
 
