@@ -563,8 +563,8 @@ fn lanes(
     Ok(())
 }
 
-/// Decodes `src` into `records` using runtime-dispatched AVX-512 / AVX2 SIMD
-/// when available, falling back to [`lanes`] on other CPUs.
+/// Decodes `src` into `records` using runtime-dispatched AVX2 SIMD when
+/// available, falling back to [`lanes`] on other CPUs.
 fn lanes_decode(
     t: &Tables,
     widths: &[u8],
@@ -574,21 +574,9 @@ fn lanes_decode(
     records: &mut [u8],
 ) -> Result<(), Error> {
     #[cfg(target_arch = "x86_64")]
-    #[allow(clippy::incompatible_msrv)]
-    // AVX-512 intrinsics stabilized in 1.89; toolchain is 1.98.1.
-    {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("bmi2")
-        {
-            // SAFETY: CPU feature support was checked immediately above.
-            return unsafe { simd::lanes_avx512(t, widths, per, blocks, src, records) };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 support was checked immediately above.
-            return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) };
-        }
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked immediately above.
+        return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) };
     }
     let mut next = src.iter().copied();
     lanes(t, widths, per, blocks, |_| next.next(), records)
@@ -718,301 +706,6 @@ mod simd {
                 }
             }
         }
-    }
-
-    #[allow(clippy::incompatible_msrv)] // AVX-512 intrinsics stabilized in 1.89; toolchain is 1.98.1.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,bmi2")]
-    pub(super) unsafe fn lanes_avx512(
-        t: &Tables,
-        widths: &[u8],
-        per: usize,
-        blocks: usize,
-        src: &[u8],
-        records: &mut [u8],
-    ) -> Result<(), Error> {
-        let n_lanes = widths.len();
-        debug_assert!(n_lanes == 12 || n_lanes == 16);
-        debug_assert!(per == 1 || per == 2);
-        let stride = n_lanes * per;
-        let active_mask: u16 = if n_lanes == 16 { 0xffff } else { 0x0fff };
-
-        let mut width_arr = [0u8; 16];
-        width_arr[..n_lanes].copy_from_slice(widths);
-
-        let mut phase = [0u8; 16];
-        let mut lane_s = Align64([[0u16; 16]; 8]);
-        let mut s0 = _mm256_setzero_si256();
-        let mut s1 = _mm256_setzero_si256();
-        let mut s2 = _mm256_setzero_si256();
-        let mut s3 = _mm256_setzero_si256();
-        let mut s4 = _mm256_setzero_si256();
-        let mut s5 = _mm256_setzero_si256();
-        let mut s6 = _mm256_setzero_si256();
-        let mut s7 = _mm256_setzero_si256();
-
-        let mut stalled: u16 = 0;
-        let mut need: u16 = active_mask;
-        let mut has_latch: u16 = 0;
-        let mut out_valid: u16 = 0;
-        let mut in_phase3: u16 = 0;
-        let mut reset_mask: u16 = 0;
-        let mut long_mask: u16 = 0;
-
-        let mut x = _mm512_setzero_si512();
-        let mut left = _mm512_setzero_si512();
-        let mut model_shl4 = _mm512_setzero_si512();
-        let mut latch = _mm512_setzero_si512();
-        let mut out_bytes = _mm_setzero_si128();
-        let mut row_syms = _mm_setzero_si128();
-        let mut row0 = _mm_setzero_si128();
-
-        let v_zero = _mm512_setzero_si512();
-        let v_one = _mm512_set1_epi32(1);
-        let v_low = _mm512_set1_epi32(LOW as i32);
-        let v_0xffff = _mm512_set1_epi32(0xffff);
-        let v_8000 = _mm256_set1_epi16(0x8000u16 as i16);
-        let v_zero256 = _mm256_setzero_si256();
-        let base_sym_lut = unsafe { _mm_loadu_si128(BASE_SYM_LUT.as_ptr().cast()) };
-
-        let sf_ptr: *const i32 = t.simd_start_freq.as_ptr().cast();
-        let rc_ptr: *const i32 = t.simd_recip.as_ptr().cast();
-
-        let total_pos = blocks * per;
-        let mut pos = 0usize;
-        let mut done: u16 = 0;
-        let mut idle = 0u32;
-        let mut src_pos = 0usize;
-
-        while pos < total_pos {
-            let step_mask = active_mask & !stalled;
-            let p3_mask = step_mask & in_phase3;
-            let non_p3 = step_mask & !in_phase3;
-
-            // 1. Header / length transitions (rare, <1% of rounds).
-            if non_p3 != 0 {
-                let mut m = non_p3 & has_latch;
-                if m != 0 {
-                    let mut latch_arr = [0u32; 16];
-                    let mut left_arr = [0u32; 16];
-                    let mut model_arr = [0u32; 16];
-                    let mut updated_models = false;
-                    unsafe {
-                        _mm512_storeu_si512(latch_arr.as_mut_ptr().cast(), latch);
-                        _mm512_storeu_si512(left_arr.as_mut_ptr().cast(), left);
-                        _mm512_storeu_si512(model_arr.as_mut_ptr().cast(), model_shl4);
-                    }
-                    while m != 0 {
-                        let j = m.trailing_zeros() as usize;
-                        let bit = 1u16 << j;
-                        m ^= bit;
-                        let b = latch_arr[j] as u8;
-                        has_latch &= !bit;
-                        need |= bit;
-                        match phase[j] {
-                            0 => {
-                                let group = width_arr[j] - (b >> 6);
-                                let model = usize::from(group * 16 + (b & 15));
-                                model_arr[j] = (model as u32) << 4;
-                                let s = &t.simd_start_m1_bias[model];
-                                for k in 0..8 {
-                                    lane_s.0[k][j] = s[k];
-                                }
-                                updated_models = true;
-                                if b & 0x10 != 0 {
-                                    reset_mask |= bit;
-                                } else {
-                                    reset_mask &= !bit;
-                                }
-                                if b & 0x20 != 0 {
-                                    long_mask |= bit;
-                                } else {
-                                    long_mask &= !bit;
-                                }
-                                left_arr[j] = 0;
-                                phase[j] = 1;
-                            }
-                            1 if long_mask & bit != 0 => {
-                                left_arr[j] = u32::from(b);
-                                phase[j] = 2;
-                            }
-                            1 => {
-                                left_arr[j] = u32::from(b) + 1;
-                                phase[j] = 3;
-                                in_phase3 |= bit;
-                            }
-                            _ => {
-                                left_arr[j] = (u32::from(b) << 8 | left_arr[j]) + 257;
-                                phase[j] = 3;
-                                in_phase3 |= bit;
-                            }
-                        }
-                    }
-                    unsafe {
-                        left = _mm512_loadu_si512(left_arr.as_ptr().cast());
-                        if updated_models {
-                            model_shl4 = _mm512_loadu_si512(model_arr.as_ptr().cast());
-                            s0 = _mm256_load_si256(lane_s.0[0].as_ptr().cast());
-                            s1 = _mm256_load_si256(lane_s.0[1].as_ptr().cast());
-                            s2 = _mm256_load_si256(lane_s.0[2].as_ptr().cast());
-                            s3 = _mm256_load_si256(lane_s.0[3].as_ptr().cast());
-                            s4 = _mm256_load_si256(lane_s.0[4].as_ptr().cast());
-                            s5 = _mm256_load_si256(lane_s.0[5].as_ptr().cast());
-                            s6 = _mm256_load_si256(lane_s.0[6].as_ptr().cast());
-                            s7 = _mm256_load_si256(lane_s.0[7].as_ptr().cast());
-                        }
-                    }
-                }
-            }
-
-            // 2. Hot rANS step across all active phase-3 lanes in parallel.
-            if p3_mask != 0 {
-                let lt_low = _mm512_cmplt_epu32_mask(x, v_low);
-                let consume = p3_mask & lt_low & has_latch;
-                left = _mm512_mask_sub_epi32(left, consume, left, v_one);
-                let x_shifted = _mm512_or_si512(_mm512_slli_epi32(x, 8), latch);
-                let x_cur = _mm512_mask_mov_epi32(x, consume, x_shifted);
-                has_latch &= !consume;
-
-                let left_nz = _mm512_cmpneq_epu32_mask(left, v_zero);
-                let gt_low = _mm512_cmpgt_epu32_mask(x_cur, v_low);
-                let decode_mask = p3_mask & gt_low;
-                let carry_mask = p3_mask & !gt_low & left_nz;
-                let end_frag = p3_mask & !gt_low & !left_nz;
-
-                need = (need & !p3_mask) | (p3_mask & (left_nz | end_frag) & !has_latch);
-
-                if decode_mask != 0 {
-                    let slot16 = _mm512_cvtepi32_epi16(x_cur);
-                    let slot_b = _mm256_xor_si256(slot16, v_8000);
-                    let c0 = _mm256_cmpgt_epi16(slot_b, s0);
-                    let c1 = _mm256_cmpgt_epi16(slot_b, s1);
-                    let c2 = _mm256_cmpgt_epi16(slot_b, s2);
-                    let c3 = _mm256_cmpgt_epi16(slot_b, s3);
-                    let c4 = _mm256_cmpgt_epi16(slot_b, s4);
-                    let c5 = _mm256_cmpgt_epi16(slot_b, s5);
-                    let c6 = _mm256_cmpgt_epi16(slot_b, s6);
-                    let c7 = _mm256_cmpgt_epi16(slot_b, s7);
-                    let s01 = _mm256_add_epi16(c0, c1);
-                    let s23 = _mm256_add_epi16(c2, c3);
-                    let s45 = _mm256_add_epi16(c4, c5);
-                    let s67 = _mm256_add_epi16(c6, c7);
-                    let neg_b16 =
-                        _mm256_add_epi16(_mm256_add_epi16(s01, s23), _mm256_add_epi16(s45, s67));
-                    let b16 = _mm256_sub_epi16(v_zero256, neg_b16);
-                    let b32 = _mm512_cvtepu16_epi32(b16);
-
-                    let idx = _mm512_or_si512(model_shl4, b32);
-                    // SAFETY: `model_shl4` is in `0..128 << 4` and `b32` in `0..=8`, so all 16
-                    // indices are in `0..2048` (within `simd_start_freq` and `simd_recip`).
-                    let (sf, rc) = unsafe {
-                        (
-                            _mm512_i32gather_epi32::<4>(idx, sf_ptr),
-                            _mm512_i32gather_epi32::<4>(idx, rc_ptr),
-                        )
-                    };
-
-                    let slot32 = _mm512_and_si512(x_cur, v_0xffff);
-                    let eff_start = _mm512_and_si512(sf, v_0xffff);
-                    let eff_freq = _mm512_srli_epi32(sf, 16);
-                    let offset = _mm512_sub_epi32(slot32, eff_start);
-
-                    let prod_even = _mm512_mul_epu32(offset, rc);
-                    let prod_odd =
-                        _mm512_mul_epu32(_mm512_srli_epi64(offset, 32), _mm512_srli_epi64(rc, 32));
-                    let q_even = _mm512_srli_epi64(prod_even, 32);
-                    let q_mul = _mm512_mask_blend_epi32(0xAAAA, q_even, prod_odd);
-                    let unit_k = _mm512_cmpeq_epi32_mask(rc, v_one);
-                    let q = _mm512_mask_mov_epi32(q_mul, unit_k, offset);
-
-                    let q_bytes = _mm512_cvtepi32_epi8(q);
-                    let b_bytes = _mm512_cvtepi32_epi8(b32);
-                    let base_sym = _mm_shuffle_epi8(base_sym_lut, b_bytes);
-                    let sym_bytes = _mm_add_epi8(base_sym, q_bytes);
-                    out_bytes = _mm_mask_mov_epi8(out_bytes, decode_mask, sym_bytes);
-                    out_valid |= decode_mask;
-
-                    // Algebraic identity mod 2^32:
-                    // `(x >> 16) * f + (offset - q * f) == ((x >> 16) - q) * f + offset`.
-                    let x_dec = _mm512_add_epi32(
-                        _mm512_mullo_epi32(
-                            _mm512_sub_epi32(_mm512_srli_epi32(x_cur, 16), q),
-                            eff_freq,
-                        ),
-                        offset,
-                    );
-
-                    let x_after_carry = _mm512_mask_mov_epi32(x, carry_mask, x_cur);
-                    x = _mm512_mask_mov_epi32(x_after_carry, decode_mask, x_dec);
-                } else {
-                    x = _mm512_mask_mov_epi32(x, carry_mask, x_cur);
-                }
-
-                if end_frag != 0 {
-                    let zero_x = end_frag & reset_mask;
-                    x = _mm512_maskz_mov_epi32(!zero_x, x);
-                    in_phase3 &= !end_frag;
-                    let mut em = end_frag;
-                    while em != 0 {
-                        let j = em.trailing_zeros() as usize;
-                        phase[j] = 0;
-                        em &= em - 1;
-                    }
-                }
-            }
-
-            // 3. Round-robin byte schedule (up to ROUND_BYTES = 8 bytes/round).
-            let waiting = out_valid & done;
-            let want = need & !waiting;
-            let total_wants = want.count_ones() as usize;
-            let src_rem = src.len() - src_pos;
-            let (can_take, take_mask, overflow) =
-                if total_wants <= ROUND_BYTES && total_wants <= src_rem {
-                    (total_wants, want, 0u16)
-                } else {
-                    let ct = total_wants.min(ROUND_BYTES).min(src_rem);
-                    let take = _pdep_u32((1u32 << ct) - 1, u32::from(want)) as u16;
-                    let ov = if ct == ROUND_BYTES && total_wants > ROUND_BYTES {
-                        want ^ take
-                    } else {
-                        0
-                    };
-                    (ct, take, ov)
-                };
-
-            if can_take > 0 {
-                let raw = read_u64_tail(src, src_pos);
-                let src_u32 = _mm512_cvtepu8_epi32(_mm_cvtsi64_si128(raw as i64));
-                latch = _mm512_mask_expand_epi32(latch, take_mask, src_u32);
-                has_latch |= take_mask;
-                src_pos += can_take;
-            }
-
-            stalled = waiting | overflow;
-
-            // 4. Deliver decoded symbols into current row; flush when all lanes finish `pos`.
-            let deliver = out_valid & !stalled;
-            if deliver != 0 {
-                row_syms = _mm_mask_mov_epi8(row_syms, deliver, out_bytes);
-                out_valid &= !deliver;
-                done |= deliver;
-                if done == active_mask {
-                    unsafe {
-                        flush_row(records, n_lanes, per, stride, pos, &mut row0, row_syms);
-                    }
-                    pos += 1;
-                    done = 0;
-                }
-                idle = 0;
-            } else if can_take > 0 {
-                idle = 0;
-            } else {
-                idle += 1;
-                if idle > 3 {
-                    return Err(Error("the stream ends early or is corrupt"));
-                }
-            }
-        }
-        Ok(())
     }
 
     #[target_feature(enable = "avx2")]
@@ -2519,41 +2212,18 @@ mod tests {
         }
 
         #[cfg(target_arch = "x86_64")]
-        #[allow(clippy::incompatible_msrv)]
-        {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                let mut rec_avx2 = vec![0x55u8; blocks * stride];
-                let res_avx2 =
-                    unsafe { simd::lanes_avx2(t, widths, per, blocks, src, &mut rec_avx2) };
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut rec_avx2 = vec![0x55u8; blocks * stride];
+            let res_avx2 = unsafe { simd::lanes_avx2(t, widths, per, blocks, src, &mut rec_avx2) };
+            assert_eq!(
+                res_avx2, res_scalar,
+                "{label}: AVX2 result mismatch vs scalar"
+            );
+            if res_scalar.is_ok() {
                 assert_eq!(
-                    res_avx2, res_scalar,
-                    "{label}: AVX2 result mismatch vs scalar"
+                    rec_avx2, rec_scalar,
+                    "{label}: AVX2 output bytes differ from scalar"
                 );
-                if res_scalar.is_ok() {
-                    assert_eq!(
-                        rec_avx2, rec_scalar,
-                        "{label}: AVX2 output bytes differ from scalar"
-                    );
-                }
-            }
-            if std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512bw")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-                && std::arch::is_x86_feature_detected!("bmi2")
-            {
-                let mut rec_avx512 = vec![0x33u8; blocks * stride];
-                let res_avx512 =
-                    unsafe { simd::lanes_avx512(t, widths, per, blocks, src, &mut rec_avx512) };
-                assert_eq!(
-                    res_avx512, res_scalar,
-                    "{label}: AVX-512 result mismatch vs scalar"
-                );
-                if res_scalar.is_ok() {
-                    assert_eq!(
-                        rec_avx512, rec_scalar,
-                        "{label}: AVX-512 output bytes differ from scalar"
-                    );
-                }
             }
         }
     }
@@ -2903,21 +2573,13 @@ mod tests {
 
     #[test]
     #[ignore = "benchmark"]
-    #[allow(clippy::incompatible_msrv)]
     fn bcpack_throughput_compare() {
         let t = Tables::builtin().unwrap();
         #[cfg(target_arch = "x86_64")]
         let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
         let has_avx2 = false;
-        #[cfg(target_arch = "x86_64")]
-        let has_avx512 = std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("bmi2");
-        #[cfg(not(target_arch = "x86_64"))]
-        let has_avx512 = false;
-        println!("CPU features: avx2={has_avx2}, avx512={has_avx512}");
+        println!("CPU features: avx2={has_avx2}");
 
         fn median_mbs(out_mb_per_trial: f64, trials: usize, mut f: impl FnMut()) -> f64 {
             let mut vals = Vec::with_capacity(trials);
@@ -2936,15 +2598,8 @@ mod tests {
         ] {
             println!("\n=== {mode_name} (median of 5 trials, 1 core) ===");
             println!(
-                "{:<4} | {:>7} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>8}",
-                "Fmt",
-                "Ratio",
-                "Sc lanes",
-                "AVX2 lanes",
-                "512 lanes",
-                "Sc full",
-                "SIMD full",
-                "Speedup"
+                "{:<4} | {:>7} | {:>10} | {:>10} | {:>10} | {:>10} | {:>8}",
+                "Fmt", "Ratio", "Sc lanes", "AVX2 lanes", "Sc full", "SIMD full", "Speedup"
             );
             for &bc in &[1u8, 3, 4, 5, 6, 7] {
                 let (block_sz, widths, per) = bc_params(bc);
@@ -2991,27 +2646,6 @@ mod tests {
                     0.0
                 };
 
-                let avx512_lanes_mbs = if has_avx512 {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        median_mbs(out_mb, 5, || {
-                            for _ in 0..iters {
-                                unsafe {
-                                    simd::lanes_avx512(&t, widths, per, blocks, &src, &mut rec)
-                                }
-                                .unwrap();
-                                std::hint::black_box(&rec);
-                            }
-                        })
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
-
                 let sc_full_mbs = median_mbs(out_mb, 5, || {
                     for _ in 0..iters {
                         decode_scalar_ref(bc, &src, &mut dst, &t).unwrap();
@@ -3028,11 +2662,10 @@ mod tests {
 
                 let ratio = 100.0 * src.len() as f64 / dst.len() as f64;
                 println!(
-                    "BC{bc:<2} | {:>6.1}% | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>7.2}x",
+                    "BC{bc:<2} | {:>6.1}% | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>7.2}x",
                     ratio,
                     sc_lanes_mbs,
                     avx2_lanes_mbs,
-                    avx512_lanes_mbs,
                     sc_full_mbs,
                     simd_full_mbs,
                     simd_full_mbs / sc_full_mbs,
