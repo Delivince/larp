@@ -14,7 +14,8 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::{Arc, Condvar, Mutex};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use opus_pure::OpusDecoder;
@@ -26,6 +27,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const QUEUE_FULL: HRESULT = 0x8AC8_1000_u32 as i32;
 /// No result yet, which titles poll for.
@@ -138,6 +140,9 @@ pub struct Connection {
     event: HANDLE,
     inner: Arc<Inner>,
     workers: Vec<JoinHandle<()>>,
+    has_workers: bool,
+    /// Scratch PCM buffer reused when running synchronously (`LARP_AUDIO_ASYNC=0`).
+    sync_scratch: Mutex<Vec<f32>>,
 }
 
 struct Inner {
@@ -170,6 +175,10 @@ struct Inner {
     /// force an interleaving window deterministically.
     #[cfg(test)]
     after_ticket_hook: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
+    /// Test-only hook invoked inside the worker's `catch_unwind` boundary before
+    /// `execute_work_item` so panic-recovery tests can fault a specific ticket.
+    #[cfg(test)]
+    before_execute_hook: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
 }
 
 struct Control {
@@ -227,10 +236,86 @@ fn lock_mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn worker_count(streams: usize) -> usize {
-    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+/// Parses `LARP_AUDIO_ASYNC`: `0`, `off`, `false`, or `no` disables async
+/// XAPU/CHAD worker offloading and falls back to synchronous mixer execution.
+pub(super) fn parse_async_audio(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Whether async XAPU/CHAD worker offloading is enabled (`LARP_AUDIO_ASYNC`,
+/// on by default; set to `0`/`off`/`false`/`no` to run synchronously).
+pub(super) fn async_audio_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_async_audio(std::env::var("LARP_AUDIO_ASYNC").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "audio: async worker offload disabled (LARP_AUDIO_ASYNC=0), running XAPU/CHAD synchronously"
+            );
+        }
+        on
+    })
+}
+
+fn worker_count_for(cpus: usize, streams: usize, async_enabled: bool) -> usize {
+    if !async_enabled {
+        return 0;
+    }
     let target = (cpus / 3).clamp(2, 4);
     target.min(streams.max(1))
+}
+
+fn worker_count(streams: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    worker_count_for(cpus, streams, async_audio_enabled())
+}
+
+fn execute_work_item_catching_panic(
+    inner: &Inner,
+    slot: &StreamSlot,
+    stream: usize,
+    item: &WorkItem,
+    pcm_scratch: &mut Vec<f32>,
+) -> ApuResult {
+    match catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(test)]
+        {
+            let hook = lock_mutex(&inner.before_execute_hook).clone();
+            if let Some(hook) = hook {
+                hook(item.ticket);
+            }
+        }
+        execute_work_item(inner, slot, stream, item, pcm_scratch)
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            let kind = item.id.kind;
+            tracing::error!(
+                stream,
+                ticket = item.ticket,
+                kind,
+                "audio decoder worker panicked; publishing E_FAIL so subsequent results continue draining"
+            );
+            ApuResult {
+                id: item.id,
+                state: 0,
+                state_data: 0,
+                usec: 0,
+                error: E_FAIL,
+                frames: 0,
+                output_length: 0,
+                output: std::ptr::null_mut(),
+                pitch: 1.0,
+                input_length: 0,
+                input: std::ptr::null(),
+            }
+        }
+    }
 }
 
 fn apu_worker(inner: Arc<Inner>) {
@@ -283,7 +368,7 @@ fn apu_worker(inner: Arc<Inner>) {
             }
         }
 
-        let result = execute_work_item(&inner, slot, stream_idx, &item, &mut pcm_scratch);
+        let result = execute_work_item_catching_panic(&inner, slot, stream_idx, &item, &mut pcm_scratch);
         publish_result(&inner, item.ticket, result);
 
         // If this stream has more queued items, re-queue at the back of the
@@ -497,6 +582,8 @@ pub extern "system" fn XApuConnect(
         before_enqueue_hook: Mutex::new(None),
         #[cfg(test)]
         after_ticket_hook: Mutex::new(None),
+        #[cfg(test)]
+        before_execute_hook: Mutex::new(None),
     });
     let mut workers = Vec::with_capacity(n_workers);
     for i in 0..n_workers {
@@ -511,15 +598,9 @@ pub extern "system" fn XApuConnect(
             }
         }
     }
-    if workers.is_empty() {
-        // Guaranteed fallback if OS refused all thread spawns.
-        if !event.is_null() {
-            // SAFETY: our event.
-            unsafe { CloseHandle(event) };
-        }
-        // SAFETY: allocated above with `layout`.
-        unsafe { std::alloc::dealloc(memory, layout) };
-        return E_OUTOFMEMORY;
+    let has_workers = !workers.is_empty();
+    if n_workers > 0 && !has_workers {
+        tracing::warn!("audio decoder: no worker threads could be spawned, falling back to synchronous execution");
     }
     let connection = Box::new(Connection {
         memory,
@@ -527,6 +608,8 @@ pub extern "system" fn XApuConnect(
         event,
         inner,
         workers,
+        has_workers,
+        sync_scratch: Mutex::new(Vec::new()),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -607,6 +690,35 @@ pub extern "system" fn XApuEnqueueCommand(
         if let Some(hook) = hook {
             hook(&id);
         }
+    }
+
+    if !connection.has_workers {
+        let (ticket, total_cmds) = {
+            let mut control = lock_mutex(&inner.control);
+            if control.queued[stream] >= inner.per_stream {
+                return QUEUE_FULL;
+            }
+            let ticket = control.commands;
+            control.queued[stream] += 1;
+            control.commands = control.commands.wrapping_add(1);
+            (ticket, control.commands as u32)
+        };
+        let item = WorkItem { ticket, id, cmd };
+        let mut pcm_scratch = lock_mutex(&connection.sync_scratch);
+        let result = execute_work_item_catching_panic(
+            inner,
+            &inner.streams[stream],
+            stream,
+            &item,
+            &mut pcm_scratch,
+        );
+        drop(pcm_scratch);
+        publish_result(inner, ticket, result);
+        if !total.is_null() {
+            // SAFETY: optional out parameter.
+            unsafe { total.write(total_cmds) };
+        }
+        return S_OK;
     }
 
     // Keep ticket assignment and per-stream FIFO queue insertion inside one
@@ -2090,6 +2202,125 @@ mod tests {
         let (k3, e3, s3) = (r3.id.kind, r3.error, r3.id.sequence);
         assert_eq!((k2, e2, s2, f2), (PROCESS, S_OK, 3, 960));
         assert_eq!((k3, e3, s3), (DEACTIVATE, S_OK, 4));
+
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn panicking_worker_command_publishes_error_and_subsequent_commands_drain() {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 4,
+            commands_per_stream: 8,
+            memory: 0x4000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+
+        // Inject a panic on ticket 1 (the second command); tickets 0, 2, 3 must still succeed
+        // and publish in exact ticket order without stalling `next_publish` / `reorder`.
+        let inner = unsafe { Arc::clone(&(*handle).inner) };
+        *lock_mutex(&inner.before_execute_hook) = Some(Arc::new(|ticket| {
+            if ticket == 1 {
+                panic!("simulated opus decode panic");
+            }
+        }));
+
+        for (seq, stream) in [(10u32, 0u32), (11, 1), (12, 1), (13, 2)] {
+            let cmd = CommandId {
+                kind: NOTIFY,
+                stream,
+                sequence: seq,
+                options: 0,
+                context: u64::from(seq),
+            };
+            let mut total = 0u32;
+            assert_eq!(XApuEnqueueCommand(handle, &cmd, &mut total), S_OK);
+        }
+
+        let r0 = dequeue_blocking(handle);
+        let r1 = dequeue_blocking(handle);
+        let r2 = dequeue_blocking(handle);
+        let r3 = dequeue_blocking(handle);
+
+        let (s0, e0) = (r0.id.sequence, r0.error);
+        let (s1, e1) = (r1.id.sequence, r1.error);
+        let (s2, e2) = (r2.id.sequence, r2.error);
+        let (s3, e3) = (r3.id.sequence, r3.error);
+        assert_eq!((s0, e0), (10, S_OK));
+        assert_eq!((s1, e1), (11, E_FAIL), "panicking ticket must publish E_FAIL");
+        assert_eq!((s2, e2), (12, S_OK), "following command on the same stream must still drain");
+        assert_eq!((s3, e3), (13, S_OK), "following command on another stream must not stall behind reorder");
+
+        *lock_mutex(&inner.before_execute_hook) = None;
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn async_audio_kill_switch_and_synchronous_fallback_work() {
+        assert!(parse_async_audio(None));
+        assert!(parse_async_audio(Some("1")));
+        assert!(parse_async_audio(Some("on")));
+        assert!(!parse_async_audio(Some("0")));
+        assert!(!parse_async_audio(Some(" off ")));
+        assert!(!parse_async_audio(Some("FALSE")));
+        assert!(!parse_async_audio(Some("no")));
+
+        assert_eq!(worker_count_for(12, 8, false), 0);
+        assert_eq!(worker_count_for(8, 8, true), 2);
+        assert_eq!(worker_count_for(12, 8, true), 4);
+
+        // Simulate `LARP_AUDIO_ASYNC=0` by running a connection with `has_workers = false`
+        // and verifying commands execute inline and are immediately dequeuable.
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 2,
+            commands_per_stream: 4,
+            memory: 0x2000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        // Stop worker threads and flip to synchronous mode to test the inline path deterministically.
+        unsafe {
+            let conn = &mut *handle;
+            {
+                let mut sched = lock_mutex(&conn.inner.sched);
+                sched.shutdown = true;
+            }
+            conn.inner.work_cv.notify_all();
+            for w in conn.workers.drain(..) {
+                let _ = w.join();
+            }
+            conn.has_workers = false;
+        }
+        let cmd = CommandId {
+            kind: NOTIFY,
+            stream: 0,
+            sequence: 77,
+            options: 0,
+            context: 99,
+        };
+        let mut total = 0u32;
+        assert_eq!(XApuEnqueueCommand(handle, &cmd, &mut total), S_OK);
+        assert_eq!(total, 1);
+
+        let mut res = std::mem::MaybeUninit::<ApuResult>::zeroed();
+        assert_eq!(XApuDequeueResult(handle, res.as_mut_ptr()), S_OK);
+        let res = unsafe { res.assume_init() };
+        let (seq, err) = (res.id.sequence, res.error);
+        assert_eq!((seq, err), (77, S_OK));
 
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
