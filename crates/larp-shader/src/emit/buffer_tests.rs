@@ -1200,6 +1200,126 @@ mod gpu {
         body
     }
 
+    fn scalar_load_skip_body() -> [u32; 9] {
+        [
+            0xBE94_047E, // s_mov_b64 s[20:21], exec
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            s_cbranch_execz(6),
+            0x3D << 26 | 8 << 18 | 12 << 6 | 4, // s_buffer_load_dword s12, s[8:11], 0
+            125 << 25,
+            0x3D << 26 | 8 << 18 | 13 << 6 | 4, // s_buffer_load_dword s13, s[8:11], 4
+            125 << 25 | 4,
+            vop1(0x001, 0, sgpr(12)),
+            0x08 << 25 | 13, // v_mul_f32 v0, s13, v0
+        ]
+    }
+
+    fn emit_scalar_load_test(body: &[u32], enabled: bool) -> (HostShader, Vec<String>) {
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let setting = super::super::TEST_EXEC_LOAD_SKIPS.replace(Some(enabled));
+        let result = super::super::shader::recording(|| build_cs_with(body, false, [64, 1, 1], true, true));
+        super::super::TEST_EXEC_LOAD_SKIPS.set(setting);
+        lower::TEST_HOST_WAVE32.set(was);
+        result
+    }
+
+    #[test]
+    fn scalar_load_skip_votes_and_keeps_the_store_after_restoring_exec() {
+        let mut body = scalar_load_skip_body().to_vec();
+        body.push(0xBEFE_0414); // s_mov_b64 exec, s[20:21]
+        let (shader, ops) = emit_scalar_load_test(&body, true);
+        let container = crate::Container::parse(&shader.dxil).unwrap();
+        let sfi = container.part(crate::FourCC::SFI0).unwrap();
+        let features = u64::from_le_bytes(sfi.data.try_into().unwrap());
+        assert_ne!(features & 0x4000, 0, "the skip needs a wave vote");
+        assert!(ops.iter().any(|op| op.contains("BufferStore") || op.starts_with("bufferStore")));
+    }
+
+    #[test]
+    fn scalar_load_skip_off_is_the_original_and_unused_votes_need_no_lds() {
+        let mut body = scalar_load_skip_body().to_vec();
+        body.push(0xBEFE_0414);
+        let (off, _) = emit_scalar_load_test(&body, false);
+        let (fixed, ops) = emit_scalar_load_test(&body, true);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let base = build_cs_with(&body, false, [64, 1, 1], true, false);
+        lower::TEST_HOST_WAVE32.set(was);
+        assert_eq!(off.dxil, base.dxil);
+        assert_ne!(fixed.dxil, base.dxil);
+        assert!(!ops.iter().any(|op| op.starts_with("lds:")), "{ops:?}");
+        let base = crate::Container::parse(&base.dxil).unwrap();
+        let fixed = crate::Container::parse(&fixed.dxil).unwrap();
+        assert_eq!(
+            fixed.part(crate::FourCC::PSV0).unwrap().data,
+            base.part(crate::FourCC::PSV0).unwrap().data,
+        );
+    }
+
+    #[test]
+    fn scalar_load_live_after_the_exec_restore_rejects_even_a_partial_overlap() {
+        for (opcode, live_reg) in [(8, 12), (9, 13), (10, 15)] {
+            let words = [
+                s_mov_b32(live_reg, 128),
+                0xBE94_047E, // s_mov_b64 s[20:21], exec
+                0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+                s_cbranch_execz(3),
+                0x3D << 26 | opcode << 18 | 12 << 6 | 4,
+                125 << 25,
+                vop1(0x001, 0, sgpr(12)),
+                0xBEFE_0414, // s_mov_b64 exec, s[20:21]
+                vop1(0x001, 0, sgpr(live_reg)),
+                S_ENDPGM,
+            ];
+            let code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, true, 8).unwrap();
+            assert!(p.blocks.iter().flat_map(|b| &b.phis).any(|phi| phi.reg == ir::Reg::S(live_reg)));
+            assert!(ir::with_scalar_load_skips(|| ir::without_scalar_load_skips(&p)).is_none());
+            let body = &words[..words.len() - 1];
+            assert_eq!(emit_scalar_load_test(body, true).0.dxil, emit_scalar_load_test(body, false).0.dxil);
+        }
+    }
+
+    #[test]
+    fn scalar_load_skip_does_not_replace_a_wave_wide_rule() {
+        use super::super::by_hash::{Rule, TEST_RULE};
+        use super::super::WIDENED;
+
+        let mut body = scalar_load_skip_body().to_vec();
+        body.push(0xBEFE_0414);
+        body.extend([
+            0xBE94_047E, // s_mov_b64 s[20:21], exec
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            s_cbranch_execz(3),
+            0xD400_0000 | 0x360 << 16 | 14, // v_readlane_b32 s14, v0, 40
+            256 | 168 << 9,
+            vop1(0x001, 0, sgpr(14)),
+            0xBEFE_0414,
+        ]);
+        let previous = TEST_RULE.replace(Some(Rule::WaveWide));
+        let (off, _) = emit_scalar_load_test(&body, false);
+        WIDENED.set(0);
+        let (on, _) = emit_scalar_load_test(&body, true);
+        TEST_RULE.set(previous);
+        assert!(WIDENED.get() > 0);
+        assert_eq!(on.dxil, off.dxil);
+    }
+
+    #[test]
+    fn scalar_load_skip_to_a_final_exec_restore_is_not_an_early_out() {
+        let mut body = scalar_load_skip_body().to_vec();
+        body.extend([0xBEFE_0414, S_ENDPGM]);
+        let code: Vec<_> = body.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, true, 8).unwrap();
+        ir::with_scalar_load_skips(|| {
+            let stripped = ir::without_scalar_load_skips(&p).expect("a proven scalar-load skip");
+            let sites = ir::left(&stripped);
+            assert_eq!(sites.len(), 1);
+            let join = sites[0].to.unwrap();
+            assert_eq!(stripped.blocks[join].exit, ir::Exit::End);
+            assert!(!sites[0].ends);
+        });
+    }
+
     /// [`per_lane_skip`] in wave64 form (`s_and_saveexec_b64`, `s_or_b64 exec`).
     fn per_lane_skip64() -> Vec<u32> {
         let mut body = vec![v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(2)];

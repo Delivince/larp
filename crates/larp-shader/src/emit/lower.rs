@@ -2947,13 +2947,14 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            // a stripped form: one dword per host wave of a group, for the waves to say
-            // together whether a lane is left at a branch the form left out (`gone`)
-            if group > 32 && !fixed.left.is_empty() {
+            // A proven scalar-load skip only needs group storage when the
+            // lowering actually requests the group's answer.
+            if group > 32 && !fixed.left.is_empty() && (!crate::ir::scalar_load_skips() || !ask.is_empty()) {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            let shared = s.lds_dwords > 0;
+            if console_lanes || one_wave && shared {
                 s.wave_size = Some(wave);
             }
         }

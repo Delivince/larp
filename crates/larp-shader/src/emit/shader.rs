@@ -450,6 +450,8 @@ impl Shader {
         if let Some(g) = self.lds {
             return g;
         }
+        #[cfg(test)]
+        record(|| format!("lds: {} dwords", self.lds_dwords));
         let arr = self.m.array(self.lds_dwords, self.t.i32);
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
