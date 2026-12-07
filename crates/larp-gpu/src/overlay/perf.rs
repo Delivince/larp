@@ -697,4 +697,65 @@ mod tests {
         assert!(corner_shown());
         crate::overlay::hide_corner();
     }
+
+    /// The output the tests' pictures are made for (a picture's tag is this
+    /// output, the corner's epoch read before its making and its panel's
+    /// number).
+    const OUTPUT: (u32, u32, i32, (u32, u32)) = (3840, 2160, 28, (4096, 4096));
+
+    #[test]
+    fn a_medium_picture_of_a_session_gone_is_dropped_after_off_and_on() {
+        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::epoch_at;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        assert!(corner_shown());
+        // A picture of this session, made across the hide that follows, finishing late.
+        let made_in_a = epoch_at(Place::Corner);
+        // Same session: another refresh keeps the epoch and the picture is taken.
+        publish(session, panel(), || ());
+        assert_eq!(epoch_at(Place::Corner), made_in_a);
+        assert_eq!(verdict((OUTPUT, made_in_a, 50), OUTPUT, epoch_at(Place::Corner), 10), Verdict::Take);
+        // Off, small, medium: session B, shown anew.
+        for _ in 0..3 {
+            toggle();
+        }
+        let next = super::session(TOGGLES.load(Ordering::Acquire));
+        assert_ne!(next, session);
+        *lock() = Some(made(next));
+        publish(next, panel(), || ());
+        assert!(corner_shown());
+        let now = epoch_at(Place::Corner);
+        assert_ne!(now, made_in_a);
+        assert_eq!(verdict((OUTPUT, made_in_a, 9999), OUTPUT, now, 0), Verdict::Drop, "session A's picture was taken in session B");
+        // B's own picture is taken.
+        assert_eq!(verdict((OUTPUT, now, 1), OUTPUT, now, 0), Verdict::Take);
+        crate::overlay::hide_corner();
+    }
+
+    #[test]
+    fn a_medium_picture_is_dropped_once_the_small_panel_is_shown() {
+        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::epoch_at;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        let medium = epoch_at(Place::Corner);
+        // The small panel's picture painted in the corner, as `painted` puts it.
+        crate::overlay::show_painted_in_corner(std::sync::Arc::new(|_, _| None));
+        let small = epoch_at(Place::Corner);
+        assert_ne!(small, medium);
+        assert_eq!(verdict((OUTPUT, medium, 9999), OUTPUT, small, 0), Verdict::Drop);
+        // And through F9: medium, off, small.
+        crate::overlay::hide_corner();
+        publish(session, panel(), || ());
+        let medium = epoch_at(Place::Corner);
+        toggle();
+        toggle();
+        assert_eq!(super::size(), super::Size::Small);
+        crate::overlay::show_painted_in_corner(std::sync::Arc::new(|_, _| None));
+        assert_eq!(verdict((OUTPUT, medium, 9999), OUTPUT, epoch_at(Place::Corner), 0), Verdict::Drop);
+        crate::overlay::hide_corner();
+    }
 }

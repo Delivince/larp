@@ -159,6 +159,12 @@ const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 struct Slot {
     shown: AtomicBool,
     panel: Mutex<Option<(u64, Content)>>,
+    /// One more each time the place is put away, and each time what it shows
+    /// changes kind (text to picture painted by its owner, or back). Not
+    /// when a panel of the same kind replaces another (the performance
+    /// panel's refresh). A picture finished for another epoch is not shown:
+    /// see [`epoch_at`].
+    epoch: AtomicU64,
 }
 
 /// Paints a picture for an output `width` x `height`: its size and its
@@ -173,7 +179,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None), epoch: AtomicU64::new(0) } }; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -188,13 +194,30 @@ fn put(place: Place, panel: Panel) {
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+    {
+        let mut held = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+        let same_kind = matches!(
+            (held.as_ref().map(|p| &p.1), &panel),
+            (Some(Content::Panel(_)), Content::Panel(_)) | (Some(Content::Painted(_)), Content::Painted(_))
+        );
+        // A show after a hide is a new epoch too, even of the same kind: a
+        // making that read the epoch after the hide, with the old content
+        // still in the place, must not pass for the new content's (the
+        // settings can go from Off straight to Medium, a new session).
+        if !same_kind || !slot.shown.load(Ordering::Acquire) {
+            slot.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        *held = Some((number, panel));
+    }
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
 }
 
 fn take_away(place: Place) {
+    // Before the flag: a picture whose making started before this is of an
+    // epoch gone, whenever it finishes.
+    SLOTS[place as usize].epoch.fetch_add(1, Ordering::AcqRel);
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
@@ -368,6 +391,17 @@ static PANICKED: AtomicU64 = AtomicU64::new(0);
 /// The number of the panel shown at `place`, if one is.
 fn number_at(place: Place) -> Option<u64> {
     SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.0)
+}
+
+/// The epoch of `place` ([`Slot::epoch`]). A picture made off the present is
+/// tagged with the epoch read before its making began (the content it draws
+/// is that of this epoch or a later one, never an earlier), and is taken only
+/// while that is still the place's: one made across a hide, or across a change
+/// of kind (the small panel's picture for the medium's place), or across a
+/// hide and the show after it (a session's figures for the next session's,
+/// which always begins with a hide), is dropped.
+fn epoch_at(place: Place) -> u64 {
+    SLOTS[place as usize].epoch.load(Ordering::Acquire)
 }
 
 /// Whether a panel is to be drawn.
@@ -1046,6 +1080,8 @@ mod copy {
     /// on with the lists that copy from it.
     struct Drawn {
         output: (u32, u32, i32, (u32, u32)),
+        /// The place's epoch when this was made ([`super::epoch_at`]).
+        epoch: u64,
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
@@ -1078,10 +1114,44 @@ mod copy {
     /// output's format at the copy's pitch.
     struct Ready {
         output: (u32, u32, i32, (u32, u32)),
+        /// The place's epoch when its making began ([`super::epoch_at`]).
+        epoch: u64,
         number: u64,
         picture: Picture,
         inset: u32,
         encoded: Vec<u8>,
+    }
+
+    /// What the present does with a finished picture.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Verdict {
+        /// Draw it: it is of the output and epoch now and newer than what is drawn.
+        Take,
+        /// Leave it for later: nothing newer than what is drawn.
+        Keep,
+        /// Throw it away: made for another output, or for what the place
+        /// showed before it was put away or changed kind.
+        Drop,
+    }
+
+    /// Whether a picture made for `output` in `epoch` as panel `number` is
+    /// shown now, with the place's `output` and `epoch` now and `drawn` the
+    /// number of the picture it has drawn. The number alone does not say:
+    /// the panel's numbers run over all places and across hides.
+    pub(super) fn verdict(
+        made: ((u32, u32, i32, (u32, u32)), u64, u64),
+        output: (u32, u32, i32, (u32, u32)),
+        epoch: u64,
+        drawn: u64,
+    ) -> Verdict {
+        let (made_output, made_epoch, number) = made;
+        if made_epoch != epoch || made_output != output {
+            Verdict::Drop
+        } else if number > drawn {
+            Verdict::Take
+        } else {
+            Verdict::Keep
+        }
     }
 
     static READY: [Mutex<Option<Ready>>; 3] = [const { Mutex::new(None) }; 3];
@@ -1155,25 +1225,34 @@ mod copy {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
+        let off_present = place == Place::Corner && crate::perf_flags::overlay_off_present();
+        // Read before anything is made for it ([`super::epoch_at`]).
+        let epoch = super::epoch_at(place);
+        // On the overlay's thread path a picture of what the place showed
+        // before it was put away or changed kind is not shown while the new
+        // one is made.
+        if drawn.as_ref().is_some_and(|d| d.output != output || (off_present && d.epoch != epoch)) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, epoch, buffer: None, number: 0, inset: 0, blend: false });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let pitch_of = move |w: u32| (w as u64 * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
         // The corner's panel (the performance panel, made anew four times a
         // second) is drawn on the overlay's thread: the present takes the
         // last finished picture and goes on with the one it has meanwhile.
-        let made = if place == Place::Corner && crate::perf_flags::overlay_off_present() {
+        let made = if off_present {
             let ready = {
                 let mut ready = READY[place as usize].lock().unwrap_or_else(|e| e.into_inner());
                 match ready.take() {
-                    Some(r) if r.output == output && r.number > d.number => Some(r),
-                    Some(r) if r.output == output => {
-                        *ready = Some(r);
-                        None
-                    }
-                    _ => None,
+                    Some(r) => match verdict((r.output, r.epoch, r.number), output, epoch, d.number) {
+                        Verdict::Take => Some(r),
+                        Verdict::Keep => {
+                            *ready = Some(r);
+                            None
+                        }
+                        Verdict::Drop => None,
+                    },
+                    None => None,
                 }
             };
             let have = ready.as_ref().map_or(d.number, |r| r.number);
@@ -1199,7 +1278,7 @@ mod copy {
                         // SAFETY: `encoded` is `pitch` bytes a row for the picture's rows.
                         unsafe { encode(&picture, texel, encoded.as_mut_ptr(), pitch as usize) };
                         *READY[place as usize].lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(Ready { output, number, picture, inset, encoded });
+                            Some(Ready { output, epoch, number, picture, inset, encoded });
                     }
                 });
                 if let Err(job) = queued {
@@ -1465,6 +1544,57 @@ mod tests {
         let panel = Panel { columns: 30, rows: vec![row(&[(0, "RAM"), (24, "6.3 GB")])] }.fit(33);
         assert_eq!(panel.columns, 33);
         assert_eq!(columns(&panel.rows[0]), [0, 27]);
+    }
+
+    #[test]
+    fn a_finished_picture_is_taken_only_for_its_output_and_epoch() {
+        use super::copy::{Verdict, verdict};
+        let out = (3840, 2160, 28, (4096, 4096));
+        let other = (1920, 1080, 28, (4096, 4096));
+        // Newer than what is drawn, same output and epoch: shown.
+        assert_eq!(verdict((out, 5, 10), out, 5, 7), Verdict::Take);
+        // Not newer: kept, not shown.
+        assert_eq!(verdict((out, 5, 7), out, 5, 7), Verdict::Keep);
+        // Made across a hide or a change of kind: dropped, however new its number.
+        assert_eq!(verdict((out, 4, 99), out, 5, 7), Verdict::Drop);
+        // Another output: dropped.
+        assert_eq!(verdict((other, 5, 10), out, 5, 7), Verdict::Drop);
+    }
+
+    #[test]
+    fn a_place_changes_epoch_when_put_away_or_changed_in_kind_not_when_refreshed() {
+        use super::{Content, Place, epoch_at, put, put_content, take_away};
+        // The top: no other test shows there (the corner is the performance tests').
+        let place = Place::Top;
+        let panel = || Panel { columns: 30, rows: Vec::new() };
+        let painted = || Content::Painted(std::sync::Arc::new(|_, _| None));
+        take_away(place);
+        let hidden = epoch_at(place);
+        put(place, panel());
+        let text = epoch_at(place);
+        // Shown after a hide: another epoch, even of the same kind.
+        assert_ne!(text, hidden);
+        // A refresh of the same kind keeps it: its pictures are still taken.
+        put(place, panel());
+        assert_eq!(epoch_at(place), text);
+        // A picture painted by the owner in place of text is another epoch.
+        put_content(place, painted());
+        let small = epoch_at(place);
+        assert_ne!(small, text);
+        put_content(place, painted());
+        assert_eq!(epoch_at(place), small);
+        // And so is text again, and any hide.
+        put(place, panel());
+        let back = epoch_at(place);
+        assert_ne!(back, small);
+        take_away(place);
+        let away = epoch_at(place);
+        assert_ne!(away, back);
+        // Text again after the hide, as a new session: another epoch again,
+        // so a picture made across the hide of the old text is dropped.
+        put(place, panel());
+        assert_ne!(epoch_at(place), away);
+        take_away(place);
     }
 
     #[test]
