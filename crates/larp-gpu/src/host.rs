@@ -6732,7 +6732,7 @@ fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
 /// of headroom before the caller settles the flights so the area can start
 /// from the beginning ([`Host::card_done`]).
 fn results_low(taken: u32, results: u64) -> bool {
-    u64::from(taken) * 4 > results
+    u64::from(taken) * 8 > results
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
@@ -21019,8 +21019,8 @@ mod lazy_touch_and_submit_tests {
     fn results_low_triggers_only_past_a_quarter_taken() {
         const RESULTS: u64 = 4 << 20;
         assert!(!results_low(0, RESULTS));
-        assert!(!results_low(RESULTS as u32 / 16, RESULTS), "exactly a quarter taken is not low");
-        assert!(results_low(RESULTS as u32 / 16 + 1, RESULTS), "one dword past a quarter is low");
+        assert!(!results_low(RESULTS as u32 / 8, RESULTS), "exactly half taken is not low");
+        assert!(results_low(RESULTS as u32 / 8 + 1, RESULTS), "one dword past half is low");
         assert!(results_low(u32::MAX, RESULTS), "a full area is low");
         assert!(!results_low(0, 0), "an absent area is not low");
         assert!(results_low(1, 0), "a taken dword of nothing is past any fraction");
