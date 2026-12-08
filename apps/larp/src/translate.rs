@@ -16,6 +16,7 @@ use larp_shader::{
 use larp_shader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
+use larp_hle::larp_gpu;
 use larp_hle::modules::d3d12x::shader_replace;
 
 #[derive(Default)]
@@ -196,9 +197,16 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
+    let native16_override = larp_gpu::host::native16_env_override();
     if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+        let host = Host::new().map_err(anyhow::Error::msg)?;
+        let probed = larp_gpu::host::probe_device_native16(&host.device);
+        larp_gpu::host::apply_host_native16(Some(probed), native16_override);
     }
+    // Native 16-bit shader lowering is opt-in via `LARP_HOST_NATIVE16=1` (off
+    // by default everywhere) and never overrides a negative `--pipelines` or
+    // runtime `OPTIONS4` host probe.
+    configure_native16(pipelines, native16_override);
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
@@ -822,6 +830,20 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
     }
 }
 
+fn configure_native16(pipelines: bool, env_override: Option<bool>) {
+    if pipelines {
+        if env_override != Some(true) {
+            larp_shader::emit::set_host_native16(false);
+        } else if !larp_shader::emit::host_native16() {
+            eprintln!(
+                "warning: LARP_HOST_NATIVE16=1 ignored: host device does not support Native16BitShaderOpsSupported (--pipelines); keeping non-native fallback"
+            );
+        }
+        return;
+    }
+    larp_gpu::host::apply_host_native16(None, env_override);
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -848,5 +870,103 @@ mod host_max_wave_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::{configure_native16, larp_gpu};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Native16EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev_env: Option<OsString>,
+        prev_native16: bool,
+    }
+
+    impl Native16EnvGuard {
+        fn lock() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_env = std::env::var_os("LARP_HOST_NATIVE16");
+            let prev_native16 = larp_shader::emit::host_native16();
+            Self {
+                _lock: lock,
+                prev_env,
+                prev_native16,
+            }
+        }
+    }
+
+    impl Drop for Native16EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_env {
+                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
+                Some(val) => unsafe { std::env::set_var("LARP_HOST_NATIVE16", val) },
+                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
+                None => unsafe { std::env::remove_var("LARP_HOST_NATIVE16") },
+            }
+            larp_shader::emit::set_host_native16(self.prev_native16);
+        }
+    }
+
+    #[test]
+    fn configure_native16_respects_pipelines_probe_and_offline_overrides() {
+        let _guard = Native16EnvGuard::lock();
+
+        // Unset (`None`) stays `false` for both `pipelines=true` (even on a
+        // probed-supported host) and `pipelines=false` offline.
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::remove_var("LARP_HOST_NATIVE16") };
+        let env = larp_gpu::host::native16_env_override();
+        assert_eq!(env, None);
+        larp_gpu::host::apply_host_native16(Some(true), env);
+        configure_native16(true, env);
+        assert!(!larp_shader::emit::host_native16());
+
+        larp_shader::emit::set_host_native16(true);
+        configure_native16(true, env);
+        assert!(!larp_shader::emit::host_native16());
+
+        larp_shader::emit::set_host_native16(true);
+        configure_native16(false, env);
+        assert!(!larp_shader::emit::host_native16());
+
+        // `=1` opts in on a probed-supported host (`pipelines=true`), is blocked
+        // on a probed-unsupported host, and opts in offline (`pipelines=false`).
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "1") };
+        let env = larp_gpu::host::native16_env_override();
+        assert_eq!(env, Some(true));
+        larp_gpu::host::apply_host_native16(Some(true), env);
+        configure_native16(true, env);
+        assert!(larp_shader::emit::host_native16());
+
+        larp_gpu::host::apply_host_native16(Some(false), env);
+        configure_native16(true, env);
+        assert!(!larp_shader::emit::host_native16());
+
+        configure_native16(false, env);
+        assert!(larp_shader::emit::host_native16());
+
+        // `=0` disables for both `pipelines=true` and `pipelines=false`.
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "0") };
+        let env = larp_gpu::host::native16_env_override();
+        assert_eq!(env, Some(false));
+        larp_gpu::host::apply_host_native16(Some(true), env);
+        configure_native16(true, env);
+        assert!(!larp_shader::emit::host_native16());
+
+        larp_shader::emit::set_host_native16(true);
+        configure_native16(true, env);
+        assert!(!larp_shader::emit::host_native16());
+
+        larp_shader::emit::set_host_native16(true);
+        configure_native16(false, env);
+        assert!(!larp_shader::emit::host_native16());
     }
 }

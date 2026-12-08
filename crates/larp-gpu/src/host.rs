@@ -3183,6 +3183,62 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
+/// Reads `LARP_HOST_NATIVE16` from the environment (`None` when unset).
+pub fn native16_env_override() -> Option<bool> {
+    std::env::var_os("LARP_HOST_NATIVE16").map(|_| larp_core::switch::on("LARP_HOST_NATIVE16"))
+}
+
+/// Resolves whether SM 6.2 native 16-bit shader ops are enabled from an
+/// optional host `OPTIONS4` probe and optional `LARP_HOST_NATIVE16` override,
+/// returning `(enabled, ignored_force_on)`.
+///
+/// Native 16-bit shader ops are off (`false`) by default everywhere when
+/// `LARP_HOST_NATIVE16` is unset or `0`. `LARP_HOST_NATIVE16=1` opts in when a
+/// host device reports `Native16BitShaderOpsSupported = true` (or in offline
+/// translation where `probed == None`), and is rejected with
+/// `ignored_force_on = true` when a probed host reports `Some(false)`.
+pub fn resolve_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+    match (probed, env_override) {
+        (Some(true), Some(true)) => (true, false),
+        (Some(false), Some(true)) => (false, true),
+        (None, Some(true)) => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// Resolves and records the opt-in host native 16-bit shader ops setting in
+/// `larp_shader::emit`, logging when `LARP_HOST_NATIVE16=1` enables SM 6.2
+/// native 16-bit ops on a supported host or is ignored on an unsupported host.
+pub fn apply_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+    let (enabled, ignored_force_on) = resolve_host_native16(probed, env_override);
+    if ignored_force_on {
+        tracing::warn!(
+            "LARP_HOST_NATIVE16=1 ignored: host device does not support Native16BitShaderOpsSupported; keeping non-native 16-bit fallback (force-on is offline translation only)"
+        );
+    } else if probed == Some(true) && enabled {
+        tracing::info!("LARP_HOST_NATIVE16=1: enabling opt-in SM 6.2 native 16-bit shader ops");
+    }
+    larp_shader::emit::set_host_native16(enabled);
+    (enabled, ignored_force_on)
+}
+
+/// Queries `D3D12_FEATURE_D3D12_OPTIONS4` on `device` for
+/// `Native16BitShaderOpsSupported`.
+pub fn probe_device_native16(device: &ID3D12Device) -> bool {
+    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: `o4` is a valid `OPTIONS4` output buffer of `size_of_val(&o4)` bytes.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool()
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -3281,6 +3337,13 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        let probed = probe_device_native16(&device);
+        let (native_16bit, _) = apply_host_native16(Some(probed), native16_env_override());
+        tracing::info!(
+            probed,
+            native_16bit,
+            "host device: native 16-bit shader ops (opt-in via LARP_HOST_NATIVE16=1)"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -20733,5 +20796,109 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod native16_tests {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::{apply_host_native16, native16_env_override, resolve_host_native16};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Native16EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev_env: Option<OsString>,
+        prev_native16: bool,
+    }
+
+    impl Native16EnvGuard {
+        fn lock() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_env = std::env::var_os("LARP_HOST_NATIVE16");
+            let prev_native16 = larp_shader::emit::host_native16();
+            Self {
+                _lock: lock,
+                prev_env,
+                prev_native16,
+            }
+        }
+    }
+
+    impl Drop for Native16EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_env {
+                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
+                Some(val) => unsafe { std::env::set_var("LARP_HOST_NATIVE16", val) },
+                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
+                None => unsafe { std::env::remove_var("LARP_HOST_NATIVE16") },
+            }
+            larp_shader::emit::set_host_native16(self.prev_native16);
+        }
+    }
+
+    #[test]
+    fn resolve_host_native16_covers_all_arms() {
+        assert_eq!(resolve_host_native16(Some(true), None), (false, false));
+        assert_eq!(resolve_host_native16(Some(true), Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(Some(true), Some(true)), (true, false));
+        assert_eq!(resolve_host_native16(Some(false), None), (false, false));
+        assert_eq!(resolve_host_native16(Some(false), Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(Some(false), Some(true)), (false, true));
+        assert_eq!(resolve_host_native16(None, None), (false, false));
+        assert_eq!(resolve_host_native16(None, Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(None, Some(true)), (true, false));
+    }
+
+    #[test]
+    fn apply_host_native16_is_opt_in_and_never_overrides_negative_probe() {
+        let _guard = Native16EnvGuard::lock();
+
+        // Unset on a probed-supported host stays off by default.
+        larp_shader::emit::set_host_native16(true);
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::remove_var("LARP_HOST_NATIVE16") };
+        assert_eq!(native16_env_override(), None);
+        assert_eq!(
+            apply_host_native16(Some(true), native16_env_override()),
+            (false, false)
+        );
+        assert!(!larp_shader::emit::host_native16());
+
+        // `=1` on a probed-supported host opts in.
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "1") };
+        assert_eq!(native16_env_override(), Some(true));
+        assert_eq!(
+            apply_host_native16(Some(true), native16_env_override()),
+            (true, false)
+        );
+        assert!(larp_shader::emit::host_native16());
+
+        // `=1` on a probed-unsupported host is rejected.
+        assert_eq!(
+            apply_host_native16(Some(false), native16_env_override()),
+            (false, true)
+        );
+        assert!(!larp_shader::emit::host_native16());
+
+        // Offline (`probed == None`) honors `=1`.
+        assert_eq!(
+            apply_host_native16(None, native16_env_override()),
+            (true, false)
+        );
+        assert!(larp_shader::emit::host_native16());
+
+        // `=0` on a probed-supported host keeps the non-native fallback.
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "0") };
+        assert_eq!(native16_env_override(), Some(false));
+        assert_eq!(
+            apply_host_native16(Some(true), native16_env_override()),
+            (false, false)
+        );
+        assert!(!larp_shader::emit::host_native16());
     }
 }
