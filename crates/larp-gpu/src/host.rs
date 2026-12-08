@@ -3310,6 +3310,183 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
+/// Fast thread-local direct-mapped cache of `(list_id, refresh_epoch, shadow, address, len_flag)`
+/// entries already inserted into `HostList`'s `deferred.refreshed`.
+///
+/// Invalidation uses an even/odd seqlock protocol on `HostList::refresh_epoch`:
+/// every path that empties `deferred.refreshed` (under the `deferred` mutex) bumps
+/// `refresh_epoch` to an odd value *before* clearing and back to an even value
+/// *after* clearing. Lock-free readers reject odd epochs and re-verify both `id`
+/// and `refresh_epoch` after a TLS hit before returning without the mutex.
+const REFRESH_CACHE_SIZE: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct RefreshCacheEntry {
+    list_id: u64,
+    epoch: u64,
+    shadow: usize,
+    address: usize,
+    len_flag: usize,
+}
+
+thread_local! {
+    static REFRESH_CACHE: std::cell::RefCell<[RefreshCacheEntry; REFRESH_CACHE_SIZE]> =
+        const { std::cell::RefCell::new([RefreshCacheEntry { list_id: 0, epoch: 0, shadow: 0, address: 0, len_flag: 0 }; REFRESH_CACHE_SIZE]) };
+}
+
+#[inline(always)]
+fn refresh_cache_idx(shadow: usize, address: usize, len_flag: usize) -> usize {
+    let h = (shadow >> 6)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15usize)
+        ^ (address >> 4).wrapping_mul(0xBF58_476D_1CE4_E5B9usize)
+        ^ len_flag;
+    (h ^ (h >> 32)) & (REFRESH_CACHE_SIZE - 1)
+}
+
+#[inline(always)]
+fn refresh_cache_hit(list_id: u64, epoch: u64, shadow: usize, address: usize, len_flag: usize) -> bool {
+    let idx = refresh_cache_idx(shadow, address, len_flag);
+    REFRESH_CACHE.with(|c| {
+        let e = c.borrow()[idx];
+        e.list_id == list_id
+            && e.epoch == epoch
+            && e.shadow == shadow
+            && e.address == address
+            && e.len_flag == len_flag
+    })
+}
+
+#[inline(always)]
+fn refresh_cache_hit_validated_with(
+    id: &std::sync::atomic::AtomicU64,
+    epoch_atom: &std::sync::atomic::AtomicU64,
+    shadow: usize,
+    address: usize,
+    len_flag: usize,
+    after_lookup: impl FnOnce(),
+) -> bool {
+    let e1 = epoch_atom.load(Ordering::Acquire);
+    if (e1 & 1) != 0 {
+        return false;
+    }
+    let id1 = id.load(Ordering::Acquire);
+    if !refresh_cache_hit(id1, e1, shadow, address, len_flag) {
+        return false;
+    }
+    after_lookup();
+    std::sync::atomic::fence(Ordering::Acquire);
+    let e2 = epoch_atom.load(Ordering::Acquire);
+    let id2 = id.load(Ordering::Acquire);
+    e1 == e2 && id1 == id2
+}
+
+#[inline(always)]
+fn refresh_cache_hit_validated(
+    id: &std::sync::atomic::AtomicU64,
+    epoch_atom: &std::sync::atomic::AtomicU64,
+    shadow: usize,
+    address: usize,
+    len_flag: usize,
+) -> bool {
+    refresh_cache_hit_validated_with(id, epoch_atom, shadow, address, len_flag, || {})
+}
+
+#[inline(always)]
+fn refresh_cache_put(list_id: u64, epoch: u64, shadow: usize, address: usize, len_flag: usize) {
+    let idx = refresh_cache_idx(shadow, address, len_flag);
+    REFRESH_CACHE.with(|c| {
+        c.borrow_mut()[idx] = RefreshCacheEntry { list_id, epoch, shadow, address, len_flag };
+    });
+}
+
+#[cfg(test)]
+mod refresh_cache_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Barrier};
+
+    /// Reproduces the review interleaving: reader observes the pre-clear epoch
+    /// and matches its TLS cache entry, pauses while a writer clears `refreshed`
+    /// with odd/even `refresh_epoch` bumps under the mutex, and resumes.
+    /// Validation must reject the stale hit so the fallback path re-inserts the
+    /// refresh into `refreshed`.
+    #[test]
+    fn refresh_cache_rejects_stale_hit_when_clear_interleaves_after_lookup() {
+        let id = Arc::new(AtomicU64::new(fresh_id()));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let refreshed = Arc::new(Mutex::new(FastSet::<(usize, usize, usize)>::default()));
+
+        let key = (0x1234_0000usize, 0x4000usize, 256usize);
+        {
+            let mut set = refreshed.lock().unwrap();
+            set.insert(key);
+            refresh_cache_put(id.load(Ordering::Acquire), epoch.load(Ordering::Acquire), key.0, key.1, key.2);
+        }
+        assert!(refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        let hit_taken = Arc::new(Barrier::new(2));
+        let clear_done = Arc::new(Barrier::new(2));
+
+        let writer_epoch = Arc::clone(&epoch);
+        let writer_set = Arc::clone(&refreshed);
+        let writer_hit = Arc::clone(&hit_taken);
+        let writer_done = Arc::clone(&clear_done);
+        let writer = std::thread::spawn(move || {
+            writer_hit.wait();
+            let mut set = writer_set.lock().unwrap();
+            writer_epoch.fetch_add(1, Ordering::Release);
+            set.clear();
+            writer_epoch.fetch_add(1, Ordering::Release);
+            drop(set);
+            writer_done.wait();
+        });
+
+        let hit = refresh_cache_hit_validated_with(&id, &epoch, key.0, key.1, key.2, || {
+            hit_taken.wait();
+            clear_done.wait();
+        });
+        assert!(!hit, "stale TLS hit must be rejected after interleaved clear");
+
+        // Fallback path under mutex re-inserts and updates TLS for the new epoch.
+        {
+            let mut set = refreshed.lock().unwrap();
+            assert!(set.insert(key), "key must have been cleared and require re-insertion");
+            refresh_cache_put(id.load(Ordering::Acquire), epoch.load(Ordering::Acquire), key.0, key.1, key.2);
+        }
+        writer.join().unwrap();
+
+        assert!(refreshed.lock().unwrap().contains(&key));
+        assert!(refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+    }
+
+    /// Odd epoch (clear in progress) and list-id resets must both reject TLS hits.
+    #[test]
+    fn refresh_cache_rejects_mid_clear_odd_epoch_and_id_reset() {
+        let id = AtomicU64::new(fresh_id());
+        let epoch = AtomicU64::new(0);
+        let key = (0x5678_0000usize, 0x8000usize, 128usize);
+
+        refresh_cache_put(id.load(Ordering::Acquire), 0, key.0, key.1, key.2);
+        assert!(refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        // Mid-clear odd epoch rejects immediately.
+        epoch.fetch_add(1, Ordering::Release);
+        assert!(!refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        // Post-clear even epoch (2) still rejects entry cached at epoch 0.
+        epoch.fetch_add(1, Ordering::Release);
+        assert!(!refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        // Re-cached at epoch 2 hits again.
+        refresh_cache_put(id.load(Ordering::Acquire), 2, key.0, key.1, key.2);
+        assert!(refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+
+        // List reset bumps `id`, invalidating the TLS entry.
+        id.store(fresh_id(), Ordering::Release);
+        assert!(!refresh_cache_hit_validated(&id, &epoch, key.0, key.1, key.2));
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -11840,10 +12017,12 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
-        self.id.store(fresh_id(), Ordering::Relaxed);
+        self.id.store(fresh_id(), Ordering::Release);
         {
             let mut deferred = self.deferred();
+            self.refresh_epoch.fetch_add(1, Ordering::Release);
             deferred.clear();
+            self.refresh_epoch.fetch_add(1, Ordering::Release);
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
@@ -12449,8 +12628,16 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
+        self.clear_refreshed(&mut deferred);
+    }
+
+    /// Empties `deferred.refreshed` while holding `self.deferred()`, bracketing
+    /// the clear with odd/even `refresh_epoch` bumps so lock-free TLS readers
+    /// cannot validate a stale pre-clear entry.
+    fn clear_refreshed(&self, deferred: &mut Deferred) {
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -12619,13 +12806,20 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        if refresh_cache_hit_validated(&self.id, &self.refresh_epoch, ptr, address, len) {
+            return;
+        }
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let key = (ptr, address, len);
         if deferred.refreshed.insert(key) {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
         }
+        let cur_id = self.id.load(Ordering::Acquire);
+        let cur_epoch = self.refresh_epoch.load(Ordering::Acquire);
+        refresh_cache_put(cur_id, cur_epoch, ptr, address, len);
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -12639,12 +12833,20 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let tagged = len | (1usize << 63);
+        if refresh_cache_hit_validated(&self.id, &self.refresh_epoch, ptr, address, tagged) {
+            return;
+        }
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
+        let key = (ptr, address, tagged);
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
+        let cur_id = self.id.load(Ordering::Acquire);
+        let cur_epoch = self.refresh_epoch.load(Ordering::Acquire);
+        refresh_cache_put(cur_id, cur_epoch, ptr, address, tagged);
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -13056,7 +13258,7 @@ impl HostList {
     /// `refreshed` was emptied since. While the key is the same, a refresh
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
-        (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+        (self.id(), self.refresh_epoch.load(Ordering::Acquire))
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of
@@ -13164,8 +13366,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
-        deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.clear_refreshed(&mut deferred);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
