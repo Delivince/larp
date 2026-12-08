@@ -3151,6 +3151,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        if list.is_compute() {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
