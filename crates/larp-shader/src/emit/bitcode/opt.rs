@@ -2070,7 +2070,13 @@ impl Module {
                         bound: pa.bound.and_then(|ea| held(ea - ek)),
                         nonneg_zero: pa.nonneg_zero && kb > 0.0,
                         unit_interval: pa.unit_interval && kb >= 1.0,
-                        nonzero: false,
+                        // `a / kb` with `a` nonzero (`|a| >= 2^-126` by the
+                        // `nonzero` contract) and a small divisor
+                        // (`ek <= -6`, so `|kb| < 2^-5`): the exact quotient
+                        // is `>= 2^-121`, safely normal, hence nonzero under
+                        // both FTZ=0 and FTZ=1 (a zero quotient would need
+                        // `a == 0`, excluded by `pa.nonzero`).
+                        nonzero: pa.nonzero && ek <= -6.0,
                     }
                 } else if self.is_nonzero_normal_f32_const(*a)
                     && let Some(ka) = self.float_k(*a)
@@ -5266,7 +5272,8 @@ impl Module {
                     && args.len() >= 4
                     && let Some(sig) = self.inst_handle_sig(i, 16, &mut sig_memo)
                 {
-                    let uniform = is_false(self, args[3]);
+                    let uniform = is_false(self, args[3])
+                        || self.is_wave_uniform_handle_index(args[1]);
                     groups.entry(sig.clone()).or_default().push((i, b));
                     handles.push((i, b, uniform, sig));
                 }
@@ -13919,6 +13926,70 @@ mod tests {
     }
 
     #[test]
+    fn hoist_handles_loop_hoists_wave_uniform_nonuniform_handle_but_not_per_lane() {
+        // A `NonUniform=true` handle whose index is wave-uniform
+        // (`waveReadLaneFirst`): hoist it out of the loop like a uniform
+        // handle (its value is the same for every lane and iteration when
+        // the lane-first read itself is loop-invariant). A truly per-lane
+        // index (a loop-local load) must stay in the loop.
+        let build = |wave_uniform: bool| -> (Module, V, usize, usize) {
+            let mut k = kit();
+            let entry = k.b;
+            // counted() writes entry -> head; the loop body lives in head.
+            let (head, _exit, _count) = counted(&mut k.m, entry);
+            let i32t = k.m.int(32);
+            let i1t = k.m.int(1);
+            let fty = k.m.func_ty(i32t, vec![i32t]);
+            let rlf = k.m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::ReadNone), false);
+            let hfty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+            let heap = k.m.function("dx.op.createHandleFromHeap", hfty, Some(Attr::ReadNone), false);
+            let afty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let ann = k.m.function("dx.op.annotateHandle", afty, Some(Attr::ReadNone), false);
+            let (op_heap, op_ann) = (k.m.i32(218), k.m.i32(216));
+            let (zero, one, props) = (k.m.i32(0), k.m.i32(1), k.m.i32(1));
+            let no = k.m.bool(false);
+            let yes = k.m.bool(true);
+
+            let idx = if wave_uniform {
+                // Loop-invariant source in entry (dominates head), read
+                // lane-first: wave-uniform by construction.
+                let raw = k.m.call(entry, k.reads, vec![zero, zero]);
+                k.m.call(entry, rlf, vec![raw])
+            } else {
+                // Genuinely per-lane, loop-local index source.
+                k.m.call(head, k.reads, vec![zero, one])
+            };
+            let h = k.m.call(head, heap, vec![op_heap, idx, no, yes]);
+            let a = k.m.call(head, ann, vec![op_ann, h, props]);
+            k.m.call(head, k.writes, vec![a, one]);
+            (k.m, h, entry, head)
+        };
+
+        let (mut m_uni, h_uni, entry, head) = build(true);
+        m_uni.optimise(HOIST);
+        assert_eq!(
+            home(&m_uni, h_uni),
+            Some(entry),
+            "wave-uniform NonUniform handle must hoist out of the loop"
+        );
+
+        let (mut m_lane, h_lane, _e, head_lane) = build(false);
+        m_lane.optimise(HOIST);
+        // Hoisting must not grow the loop head: the wave-uniform head holds
+        // no more body instructions than the per-lane head (its handle chain
+        // left), and the per-lane handle itself stays put.
+        assert!(
+            body(&m_uni, head) <= body(&m_lane, head_lane),
+            "hoisting must not grow the loop head"
+        );
+        assert_eq!(
+            home(&m_lane, h_lane),
+            Some(head_lane),
+            "per-lane NonUniform handle must stay in the loop"
+        );
+    }
+
+    #[test]
     fn deep_const_global_load_classification_is_gated_by_opt_in() {
         let build = || {
             let mut k = kit();
@@ -15276,6 +15347,65 @@ mod legacy_mul_fold_tests {
             count_selects(&s_fmin.m),
             2,
             "FMin(FAbs(a), FAbs(b)) == 0 guard must keep select (including 0x0000_0001 * f32::MAX)"
+        );
+    }
+
+    #[test]
+    fn fdiv_small_normal_divisor_passes_nonzero_to_partial_guard_reduction() {
+        // `Exp(saturate(x))` is finite && nonzero; dividing by a small normal
+        // constant (0.001) keeps the quotient finite && nonzero, so the
+        // two-factor `legacy_mul` guard on it must reduce 2->1 (drop its
+        // `== 0` test and the `or`), for an unknown other factor. A large
+        // divisor (255.0) must NOT prove nonzero this way (the quotient of a
+        // merely-normal numerator can flush), so that guard stays 2-factor.
+        let build = |div_bits: u32| -> (Module, usize) {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let ex = s.op(b, "unary.f32", Attr::ReadNone, f32t, 21, &[sat_x]);
+            let k = s.m.f32(div_bits);
+            let q = s.m.bin(b, Bin::UDiv, ex, k);
+            let mul = emit_legacy_mul(&mut s, b, q, yf);
+            sink_f32(&mut s, b, mul);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            (s.m, b)
+        };
+        let (m_small, _) = build(0.001f32.to_bits());
+        assert_eq!(
+            m_small
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&i| matches!(m_small.insts[i as usize].op, Op::Bin(Bin::Or, _, _)))
+                .count(),
+            0,
+            "small-divisor quotient is proven nonzero: guard must reduce 2->1 (no OR)"
+        );
+        assert_eq!(
+            m_small
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&i| matches!(m_small.insts[i as usize].op, Op::Cmp(pred::OEQ, _, _)))
+                .count(),
+            1,
+            "exactly one == 0 test (for the unknown factor) must remain"
+        );
+        let (m_large, _) = build(255.0f32.to_bits());
+        assert_eq!(
+            m_large
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&i| matches!(m_large.insts[i as usize].op, Op::Bin(Bin::Or, _, _)))
+                .count(),
+            1,
+            "large divisor does not prove nonzero: two-factor guard must stay"
         );
     }
 
