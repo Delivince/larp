@@ -430,15 +430,42 @@ pub(crate) struct Range {
     /// Its bytes' memory in a reserved pool ([`allocate`]); `None` in a whole one.
     span: Option<Span>,
     /// Number of live [`Structure`] owners currently referencing this range via [`OwnedRange`].
-    /// Independent of `LIVE.ranges`, TLAS `Structure::ranges`, and in-flight `HostList` holds so
-    /// CoW in-place reuse checks exclusive BLAS ownership accurately.
     blas_owners: std::sync::atomic::AtomicU32,
+    /// Number of live [`PinnedRanges`] TLAS snapshots (`Live::ranges`, TLAS `Structure::ranges`,
+    /// and in-flight `HostList` holds) currently retaining this range.
+    tlas_pins: std::sync::atomic::AtomicU32,
+    /// Set once this range has ever been CoW-shared across two distinct BLASes ([`copied`]).
+    /// While set, in-place writes require BOTH `blas_owners == 1` AND `tlas_pins == 0` so a
+    /// retained TLAS snapshot that still reads the sibling BLAS's positions is never overwritten.
+    ever_shared: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Range {
     fn drop(&mut self) {
         if let Some(p) = ranges().as_mut() {
             p.give(self);
+        }
+    }
+}
+
+/// RAII pin set held by [`Live::ranges`], TLAS [`Structure::ranges`], and in-flight
+/// `HostList` holds so every range readable by a retained TLAS snapshot keeps
+/// `Range::tlas_pins > 0` until the last snapshot clone drops.
+struct PinnedRanges(Vec<Arc<Range>>);
+
+impl PinnedRanges {
+    fn new(ranges: Vec<Arc<Range>>) -> Self {
+        for r in &ranges {
+            r.tlas_pins.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(ranges)
+    }
+}
+
+impl Drop for PinnedRanges {
+    fn drop(&mut self) {
+        for r in &self.0 {
+            r.tlas_pins.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -453,15 +480,35 @@ impl OwnedRange {
         Self(r)
     }
 
+    /// Cross-BLAS copy-on-write share (used when compacting or cloning a BLAS into a
+    /// distinct destination). Marks `ever_shared = true` so in-place overwrites wait until
+    /// neither another BLAS nor any retained TLAS snapshot pins this range.
     #[inline]
-    fn share(&self) -> Self {
+    fn share_cow(&self) -> Self {
+        self.0.ever_shared.store(true, Ordering::Release);
         self.0.blas_owners.fetch_add(1, Ordering::AcqRel);
         Self(self.0.clone())
     }
 
+    /// Same-structure in-place reuse across `put()` (holds an extra `OwnedRange` briefly
+    /// while the map lock is held until `put()` drops the old entry at the same key,
+    /// without marking an unshared BLAS as CoW-shared).
     #[inline]
-    fn is_exclusive(&self) -> bool {
+    fn reuse_in_place(&self) -> Self {
+        self.0.blas_owners.fetch_add(1, Ordering::AcqRel);
+        Self(self.0.clone())
+    }
+
+    /// Whether this structure may safely overwrite the range's bytes in place:
+    /// - Must be the sole live [`Structure`] owning the range (`blas_owners == 1`), AND
+    /// - If the range was ever CoW-shared with another BLAS, no retained TLAS snapshot
+    ///   (`Live::ranges`, TLAS `Structure::ranges`, or in-flight `HostList` hold) may
+    ///   still pin it (`tlas_pins == 0`).
+    #[inline]
+    fn can_overwrite_in_place(&self) -> bool {
         self.0.blas_owners.load(Ordering::Acquire) == 1
+            && (!self.0.ever_shared.load(Ordering::Acquire)
+                || self.0.tlas_pins.load(Ordering::Acquire) == 0)
     }
 
     #[inline]
@@ -565,6 +612,8 @@ impl Pool {
             array,
             span: None,
             blas_owners: std::sync::atomic::AtomicU32::new(0),
+            tlas_pins: std::sync::atomic::AtomicU32::new(0),
+            ever_shared: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -969,7 +1018,7 @@ struct Structure {
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<OwnedRange>,
     /// A top level: the copies of the bottom levels alive when it was built.
-    ranges: Option<Arc<Vec<Arc<Range>>>>,
+    ranges: Option<Arc<PinnedRanges>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
@@ -1388,7 +1437,7 @@ struct Live {
     entries: u32,
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
-    ranges: Arc<Vec<Arc<Range>>>,
+    ranges: Arc<PinnedRanges>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
@@ -1458,7 +1507,7 @@ fn live() -> Arc<Live> {
         entries,
         gpu,
         holds: Arc::new(Holds { buffers, leases, spans }),
-        ranges: Arc::new(ranges),
+        ranges: Arc::new(PinnedRanges::new(ranges)),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     let old = kept.replace((at, live.clone()));
@@ -2709,38 +2758,51 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
-        let (from_range, ranges) = (from.range.as_ref().map(OwnedRange::share), from.ranges.clone());
+        let from_range_arc = from.range.as_ref().map(|r| r.arc().clone());
+        let cow_range = if !top {
+            from.range.as_ref().map(|r| {
+                if dest == source {
+                    r.reuse_in_place()
+                } else {
+                    r.share_cow()
+                }
+            })
+        } else {
+            None
+        };
+        let ranges = from.ranges.clone();
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
         };
         let (resource, gpu) = (block, dest);
         // Zero-copy CoW position sharing for BLAS copies (`!top`): compacted or cloned
-        // BLASes have bit-identical triangle positions to `source`, so sharing `from_range`
-        // via `OwnedRange::share()` eliminates the `rt_copy` compute dispatch, compute PSO
-        // invalidation, positions-pool UAV barrier, and duplicate pool VRAM. (`record_jobs`
-        // checks `OwnedRange::is_exclusive()` before overwriting any range in place.)
+        // BLASes have bit-identical triangle positions to `source`, so sharing `from`'s
+        // range via `OwnedRange::share_cow()` eliminates the `rt_copy` compute dispatch,
+        // compute PSO invalidation, positions-pool UAV barrier, and duplicate pool VRAM.
+        // (`record_jobs` checks `OwnedRange::can_overwrite_in_place()` so a CoW-shared
+        // range is never overwritten while another BLAS or retained TLAS snapshot pins it.)
         let (range, need_copy) = if !top {
-            (from_range.as_ref().map(OwnedRange::share), false)
+            (cow_range, false)
         } else {
             let fits = |s: &Structure| {
                 s.range
                     .as_ref()
-                    .zip(from_range.as_ref())
-                    .is_some_and(|(d, f)| d.arc().len >= f.arc().len && d.is_exclusive())
+                    .zip(from_range_arc.as_ref())
+                    .is_some_and(|(d, f)| d.arc().len >= f.len && d.can_overwrite_in_place())
             };
-            let range = from_range.as_ref().and_then(|f| {
+            let range = from_range_arc.as_ref().and_then(|f| {
                 let own = m
                     .get(&dest)
                     .filter(|s| s.top == top && fits(s))
-                    .and_then(|s| s.range.as_ref().map(OwnedRange::share));
+                    .and_then(|s| s.range.as_ref().map(OwnedRange::reuse_in_place));
                 own.or_else(|| {
-                    allocate(f.arc().len, f.arc().triangles, f.arc().array).map(OwnedRange::new_exclusive)
+                    allocate(f.len, f.triangles, f.array).map(OwnedRange::new_exclusive)
                 })
             });
             (range, true)
         };
-        if top && from_range.is_some() && range.is_none() {
+        if top && from_range_arc.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
             gone(m, dest);
             return;
@@ -2756,23 +2818,23 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
-        let copied_pool = need_copy && from_range.is_some() && range.is_some();
+        let copied_pool = need_copy && from_range_arc.is_some() && range.is_some();
         if copied_pool
-            && let (Some(f), Some(r)) = (&from_range, &range)
+            && let (Some(f), Some(r)) = (&from_range_arc, &range)
         {
             let copies = &ready.copies;
             copies.copy.bind(l);
-            let quads = (f.arc().len / 16) as u32;
+            let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
             // SAFETY: an open list; the pool lives as long as the process, both ranges while
             // the list holds them.
             unsafe {
-                let constants = [f.arc().at as u32, r.arc().at as u32, quads, groups * 64];
+                let constants = [f.at as u32, r.arc().at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
                 l.list.Dispatch(groups, 1, 1);
             }
-            l.hold(Box::new([f.arc().clone(), r.arc().clone()]));
+            l.hold(Box::new([f.clone(), r.arc().clone()]));
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
@@ -3660,7 +3722,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<PinnedRanges>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     let mut cached_live: Option<Arc<Live>> = None;
     let mut pool_barrier_emitted = false;
@@ -3929,16 +3991,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 job.array.clone().map(OwnedRange::new_exclusive)
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
-                // Check exclusive BLAS ownership via `OwnedRange::is_exclusive()` (independent
-                // of `LIVE.ranges`, TLAS `ranges`, and in-flight command lists). Sharing while
-                // `m` is locked keeps `old.range` intact for `put()`'s `BOTTOMS` diff check,
-                // then drops `old` inside `put()` bringing `blas_owners` right back to 1.
+                // Check exclusive write eligibility via `OwnedRange::can_overwrite_in_place()`:
+                // unshared BLASes preserve `main`'s in-place reuse (`POS[X_IN_PLACE]`), while
+                // any CoW-shared range refuses in-place overwrites until both all sibling BLAS
+                // owners AND all retained TLAS snapshots (`PinnedRanges`) have dropped.
+                // Holding `own` while `m` is locked keeps `old.range` intact for `put()`'s
+                // `BOTTOMS` diff check, then drops `old` inside `put()` restoring `blas_owners = 1`.
                 let own = m
                     .get(&job.dest)
                     .filter(|s| s.gpu == gpu)
                     .and_then(|s| s.range.as_ref())
-                    .filter(|r| r.arc().len >= len && r.is_exclusive())
-                    .map(OwnedRange::share);
+                    .filter(|r| r.arc().len >= len && r.can_overwrite_in_place())
+                    .map(OwnedRange::reuse_in_place);
                 let range = if triangles == 0 {
                     None
                 } else if let Some(own) = own {
@@ -5887,6 +5951,7 @@ mod live_parts_tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn effective_flags_overrides_tlas_and_dynamic_blas_only_when_enabled() {
         use super::{
             ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
@@ -5929,40 +5994,100 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn owned_range_tracks_blas_owners_independently_of_arc_refs() {
+    fn owned_range_preserves_cow_positions_while_tlas_snapshot_retains_them() {
         use std::sync::Arc;
-        use std::sync::atomic::AtomicU32;
-        use super::{OwnedRange, Range};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use super::{OwnedRange, PinnedRanges, Range};
 
-        let r = Arc::new(Range {
-            at: 0,
-            len: 256,
-            triangles: 4,
-            array: false,
-            span: None,
-            blas_owners: AtomicU32::new(0),
-        });
-        let owner_a = OwnedRange::new_exclusive(r.clone());
-        assert!(owner_a.is_exclusive());
+        let make_range = |at: u64| {
+            Arc::new(Range {
+                at,
+                len: 256,
+                triangles: 4,
+                array: false,
+                span: None,
+                blas_owners: AtomicU32::new(0),
+                tlas_pins: AtomicU32::new(0),
+                ever_shared: AtomicBool::new(false),
+            })
+        };
 
-        // Extra Arc<Range> refs held by LIVE.ranges, TLAS Structure::ranges, or
-        // in-flight HostList holds must NOT prevent exclusive in-place BLAS reuse.
-        let _live_ref = r.clone();
-        let _tlas_ref = r.clone();
-        let _list_ref = r.clone();
-        assert_eq!(Arc::strong_count(&r), 5);
-        assert!(owner_a.is_exclusive());
+        // 1. Unshared dynamic BLAS: preserves `main`'s in-place reuse even while LIVE / TLAS
+        //    references its range (since no sibling BLAS shares it).
+        let r_unshared = make_range(0);
+        let dyn_blas = OwnedRange::new_exclusive(r_unshared.clone());
+        let _unshared_tlas = Arc::new(PinnedRanges::new(vec![r_unshared.clone()]));
+        assert!(dyn_blas.can_overwrite_in_place());
+        // Same-BLAS lock-held reuse must NOT mark an unshared range as CoW-shared.
+        let reused = dyn_blas.reuse_in_place();
+        drop(dyn_blas);
+        assert!(reused.can_overwrite_in_place());
+        drop(reused);
 
-        // Sharing with a compacted/cloned sibling BLAS marks both non-exclusive (CoW).
-        let owner_b = owner_a.share();
-        assert!(!owner_a.is_exclusive());
-        assert!(!owner_b.is_exclusive());
+        // 2. CoW-shared BLAS + retained TLAS snapshot regression:
+        //    BLAS A shares range R with compacted/cloned BLAS B, a TLAS snapshot pins R,
+        //    then BLAS B leaves the map (`blas_owners` drops from 2 back to 1).
+        //    Rebuilding surviving BLAS A MUST NOT overwrite R while the retained TLAS
+        //    snapshot (or an in-flight HostList holding it) still reads B's positions.
+        let r_shared = make_range(256);
+        let mut blas_a = OwnedRange::new_exclusive(r_shared.clone());
+        let blas_b = blas_a.share_cow();
+        assert!(!blas_a.can_overwrite_in_place());
+        assert!(!blas_b.can_overwrite_in_place());
 
-        // Once the source BLAS is retired/freed, the compacted BLAS regains exclusivity.
-        drop(owner_a);
-        assert!(owner_b.is_exclusive());
-        drop(owner_b);
-        assert_eq!(r.blas_owners.load(std::sync::atomic::Ordering::Acquire), 0);
+        // TLAS build snapshots LIVE.ranges and hands a clone to an in-flight HostList.
+        let tlas_snapshot = Arc::new(PinnedRanges::new(vec![r_shared.clone()]));
+        let inflight_list_hold = tlas_snapshot.clone();
+        assert_eq!(r_shared.tlas_pins.load(Ordering::Acquire), 1);
+
+        // BLAS B is retired/removed from the map: only BLAS A owns R, yet tlas_snapshot
+        // still points to R for unchanged BLAS B.
+        drop(blas_b);
+        assert_eq!(r_shared.blas_owners.load(Ordering::Acquire), 1);
+        assert!(!blas_a.can_overwrite_in_place());
+
+        // Rebuilding surviving BLAS A therefore allocates a fresh range instead of
+        // overwriting R in place, leaving the retained TLAS's pinned range untouched.
+        let mut pool_positions = [0xAAu8; 768];
+        let next_range = if blas_a.can_overwrite_in_place() {
+            blas_a.reuse_in_place()
+        } else {
+            OwnedRange::new_exclusive(make_range(512))
+        };
+        assert_ne!(next_range.arc().at, r_shared.at);
+        let write_at = next_range.arc().at as usize;
+        let write_len = next_range.arc().len as usize;
+        pool_positions[write_at..write_at + write_len].fill(0xBB);
+        blas_a = next_range;
+        // Original bytes pinned by `tlas_snapshot` (at offset 256) remain untouched.
+        let pinned = &tlas_snapshot.0[0];
+        let read_at = pinned.at as usize;
+        let read_len = pinned.len as usize;
+        assert_eq!(read_at, 256);
+        assert!(pool_positions[read_at..read_at + read_len].iter().all(|&b| b == 0xAA));
+        drop(blas_a);
+
+        // 3. Survivor regains in-place eligibility once the retained TLAS + in-flight list
+        //    finally drop (`tlas_pins` returns to 0).
+        let r_shared2 = make_range(1024);
+        let surv = OwnedRange::new_exclusive(r_shared2.clone());
+        let sib = surv.share_cow();
+        let snap = Arc::new(PinnedRanges::new(vec![r_shared2.clone()]));
+        let hold = snap.clone();
+        drop(sib);
+        assert!(!surv.can_overwrite_in_place());
+        drop(hold);
+        assert!(!surv.can_overwrite_in_place());
+        drop(snap);
+        assert_eq!(r_shared2.tlas_pins.load(Ordering::Acquire), 0);
+        assert!(surv.can_overwrite_in_place());
+        drop(surv);
+        assert_eq!(r_shared2.blas_owners.load(Ordering::Acquire), 0);
+
+        drop(inflight_list_hold);
+        assert_eq!(r_shared.tlas_pins.load(Ordering::Acquire), 1);
+        drop(tlas_snapshot);
+        assert_eq!(r_shared.tlas_pins.load(Ordering::Acquire), 0);
     }
 
     #[test]
