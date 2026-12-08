@@ -1474,13 +1474,20 @@ enum Constants {
     At(ID3D12Resource, u64),
 }
 
-/// Where a table's constant view of `size` bytes at `address` reads its
-/// constants for a draw of `list`: in the heap view of `host`, the title's
-/// graphics heap fed in the card's memory; the copy on the card where
-/// flights write them; the host copy of memory the GPU owns (inside a
-/// piece, off 256 bytes: the list's scratch memory, filled now from the
-/// piece's system copy); else the list's scratch memory, filled
-/// when it is submitted (none without scratch memory).
+/// Tracks `(list_id, copy_ptr)` so repeated fed-heap holds on the same list
+/// and copy collapse to a single `Shadow::refresh` call in release builds.
+#[cfg(any(test, not(feature = "diagnostics")))]
+#[inline]
+fn should_hold_fed(fed_held: &mut (u64, usize), list_id: u64, copy_ptr: usize) -> bool {
+    let key = (list_id, copy_ptr);
+    if *fed_held == key {
+        false
+    } else {
+        *fed_held = key;
+        true
+    }
+}
+
 fn hold_fed_once(
     fed_held: &mut (u64, usize),
     list: &HostList,
@@ -1496,14 +1503,19 @@ fn hold_fed_once(
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let key = (list.id(), std::sync::Arc::as_ptr(copy) as usize);
-        if *fed_held != key {
+        if should_hold_fed(fed_held, list.id(), std::sync::Arc::as_ptr(copy) as usize) {
             copy.refresh(list, address, len, Ask::sized(who, len));
-            *fed_held = key;
         }
     }
 }
 
+/// Where a table's constant view of `size` bytes at `address` reads its
+/// constants for a draw of `list`: in the heap view of `host`, the title's
+/// graphics heap fed in the card's memory; the copy on the card where
+/// flights write them; the host copy of memory the GPU owns (inside a
+/// piece, off 256 bytes: the list's scratch memory, filled now from the
+/// piece's system copy); else the list's scratch memory, filled
+/// when it is submitted (none without scratch memory).
 fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
@@ -8025,11 +8037,27 @@ mod tests {
     }
 
     #[test]
-    fn state_clear_resets_fed_held_and_view_bias_uses_callback_without_clone() {
+    fn fed_held_deduplicates_same_list_and_shadow_and_reholds_on_change() {
         let mut state = State::default();
-        state.fed_held = (42, 0x1000);
+        let (list_a, list_b) = (42, 43);
+        let (shadow_a, shadow_b) = (0x1000, 0x2000);
+
+        // Same list + same shadow holds once, then deduplicates.
+        assert!(should_hold_fed(&mut state.fed_held, list_a, shadow_a));
+        assert!(!should_hold_fed(&mut state.fed_held, list_a, shadow_a));
+
+        // Different list with the same shadow must hold again.
+        assert!(should_hold_fed(&mut state.fed_held, list_b, shadow_a));
+        assert!(!should_hold_fed(&mut state.fed_held, list_b, shadow_a));
+
+        // Same list with a different shadow must hold again.
+        assert!(should_hold_fed(&mut state.fed_held, list_b, shadow_b));
+        assert!(!should_hold_fed(&mut state.fed_held, list_b, shadow_b));
+
+        // Clearing state resets `fed_held` so the prior pair holds again.
         state.clear();
         assert_eq!(state.fed_held, (0, 0));
+        assert!(should_hold_fed(&mut state.fed_held, list_b, shadow_b));
 
         let roots = [Root::View(0x2008, 64)];
         let blocks = [UploadBlock { start: 0x2000, len: 256, copy: None }];
