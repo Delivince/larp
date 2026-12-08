@@ -5093,12 +5093,13 @@ impl<'a> Lower<'a> {
     /// to nearest. With `a = ma * 2^i` and `r = mr * 2^j` (24-bit mantissas, the hidden bit
     /// set), `ma * mr` is near 2^46 or 2^47, both multiples of 2^32, so its low 32 bits
     /// taken as signed are `d`, the product's distance from that power of two, exactly. One
-    /// ULP of `r` moves `d` by `ma`, and `r` is the rounded reciprocal where `|2d| < ma`
-    /// (never equal: `1 / a` is not a midpoint). A first pass steps up to
-    /// [`RCP_STEPS`]`[0]` ULPs by comparing `2d` with `ma`, `3ma`, `5ma`, ...; a second
-    /// takes the steps that crossing a power of two (where the ULP halves) can leave. `a`
-    /// outside exponents 1..=252 (zero, denormals, infinities, NaN, and those whose
-    /// reciprocal is denormal or overflows) keeps the quotient as it is
+    /// ULP of `r` moves `d` by `ma`, so `d / ma` (taken as `d` times `r` scaled to `1 / ma`,
+    /// powers of two only) estimates how many ULPs `r` is off; `r` steps back by that, rounded,
+    /// and one check then takes the last step: `r` is the rounded reciprocal where
+    /// `|2d| < ma` (never equal: `1 / a` is not a midpoint). The estimate is within a ULP even
+    /// when `r` sits across a power of two from the answer. `a` outside exponents 1..=251
+    /// (zero, denormals, infinities, NaN, and those whose reciprocal is near or below the
+    /// smallest normal, where the host may flush it) keeps the quotient as it is
     /// ([`rcp_rounded_bits`] is the same on the CPU).
     fn rcp_rounded(&mut self, a: V, r: V) -> V {
         let c = self.cur;
@@ -5112,26 +5113,36 @@ impl<'a> Lower<'a> {
         let e = self.s.m.bin(c, Bin::LShr, ab, k23);
         let e = self.s.m.bin(c, Bin::And, e, k255);
         let e1 = self.s.m.bin(c, Bin::Sub, e, one);
-        let k251 = k(self, 251);
-        let normal = self.s.m.cmp(c, pred::IULE, e1, k251);
-        let mut rb = r0;
-        for steps in RCP_STEPS {
-            let mr = self.s.m.bin(c, Bin::And, rb, frac);
-            let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
-            let d = self.s.m.bin(c, Bin::Mul, ma, mr);
-            let d2 = self.s.m.bin(c, Bin::Shl, d, one);
-            for j in 0..steps {
-                let odd = k(self, 2 * j + 1);
-                let t = self.s.m.bin(c, Bin::Mul, ma, odd);
-                let nt = self.s.m.bin(c, Bin::Sub, zero, t);
-                let high = self.s.m.cmp(c, pred::SGT, d2, t);
-                let down = self.s.m.select(c, high, one, zero);
-                rb = self.s.m.bin(c, Bin::Sub, rb, down);
-                let low = self.s.m.cmp(c, pred::SLT, d2, nt);
-                let up = self.s.m.select(c, low, one, zero);
-                rb = self.s.m.bin(c, Bin::Add, rb, up);
-            }
-        }
+        let k250 = k(self, 250);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, k250);
+        let mr = self.s.m.bin(c, Bin::And, r0, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        // `1 / ma` = |r| * 2^(e - 127) * 2^-23; `a`'s exponent bits as a float are 2^(e - 127)
+        let (abs, exp) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
+        let inv = self.s.m.bin(c, Bin::And, r0, abs);
+        let inv = self.as_float(inv);
+        let scale = self.s.m.bin(c, Bin::And, ab, exp);
+        let scale = self.as_float(scale);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, scale);
+        let ulp = self.s.m.f32(0x3400_0000);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, ulp);
+        let df = self.s.m.cast(c, Cast::SiToFp, d, self.s.t.f32);
+        let off = self.s.m.bin(c, Bin::Mul, df, inv);
+        let off = self.unary(26, off);
+        let off = self.s.m.cast(c, Cast::FpToSi, off, self.s.t.i32);
+        let rb = self.s.m.bin(c, Bin::Sub, r0, off);
+        let mr = self.s.m.bin(c, Bin::And, rb, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        let d2 = self.s.m.bin(c, Bin::Shl, d, one);
+        let nma = self.s.m.bin(c, Bin::Sub, zero, ma);
+        let high = self.s.m.cmp(c, pred::SGT, d2, ma);
+        let down = self.s.m.select(c, high, one, zero);
+        let rb = self.s.m.bin(c, Bin::Sub, rb, down);
+        let low = self.s.m.cmp(c, pred::SLT, d2, nma);
+        let up = self.s.m.select(c, low, one, zero);
+        let rb = self.s.m.bin(c, Bin::Add, rb, up);
         let rb = self.s.m.select(c, normal, rb, r0);
         self.as_float(rb)
     }
@@ -15486,11 +15497,6 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
     }
 }
 
-/// The ULPs [`Lower::rcp_rounded`]'s passes can each step: the host's quotient is off by at
-/// most 2.5 ULP of `1 / a` (D3D's bound), which below a power of two is 5 of the quotient's
-/// own, and the second pass mends what the first leaves after crossing one.
-const RCP_STEPS: [u32; 2] = [3, 2];
-
 /// Roundings to a whole number: a reciprocal they read soon after is corrected
 /// ([`Lower::rcp_quantized`]).
 const RCP_QUANTIZERS: &[&str] = &[
@@ -15535,20 +15541,19 @@ const RCP_CARRIERS: &[&str] = &[
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     let e = a >> 23 & 0xFF;
-    if !(1..=252).contains(&e) {
+    if !(1..=251).contains(&e) {
         return r;
     }
     let ma = a & 0x7F_FFFF | 0x80_0000;
-    let mut rb = r;
-    for steps in RCP_STEPS {
-        let mr = rb & 0x7F_FFFF | 0x80_0000;
-        let d2 = (ma.wrapping_mul(mr) << 1) as i32;
-        for j in 0..steps {
-            let t = ma.wrapping_mul(2 * j + 1) as i32;
-            rb = rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t));
-        }
-    }
-    rb
+    let d = ma.wrapping_mul(r & 0x7F_FFFF | 0x80_0000) as i32;
+    let inv = f32::from_bits(r & 0x7FFF_FFFF)
+        * f32::from_bits(a & 0x7F80_0000)
+        * f32::from_bits(0x3400_0000);
+    let off = (d as f32 * inv).round_ties_even() as i32;
+    let rb = r.wrapping_sub(off as u32);
+    let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
+    let t = ma as i32;
+    rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t))
 }
 
 #[cfg(test)]
@@ -15568,13 +15573,13 @@ mod rcp_tests {
         // range, and a spread of others.
         let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
         values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
-        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(125) * 1.7]);
+        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(124) * 1.7]);
         let mut x = 0x1234_5678u32;
         for _ in 0..20_000 {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            let e = 1 + x % 252;
+            let e = 1 + x % 251;
             values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
         }
         for a in values {
@@ -15597,7 +15602,7 @@ mod rcp_tests {
 
     #[test]
     fn zero_denormals_infinities_and_nans_keep_the_quotient() {
-        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(126), f32::MAX] {
+        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
             let r = (1.0 / a).to_bits();
             assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
         }
@@ -15851,8 +15856,8 @@ mod int_image_load_tests {
     }
 
     /// Binary operations in the emitted function (FUNCTION_BLOCK `INST_BINOP` records): the
-    /// reciprocal correction ([`super::Lower::rcp_rounded`]) adds a few dozen (its compares and
-    /// selects are other records).
+    /// reciprocal correction ([`super::Lower::rcp_rounded`]) adds about twenty (its compares,
+    /// casts and selects are other records).
     fn binops(dxil: &[u8]) -> usize {
         let mut n = 0;
         dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 2));
@@ -15879,8 +15884,8 @@ mod int_image_load_tests {
         let sel = vop2(0x01, 6, 7, V + 6);
         let selected = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
         let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
-        // The correction's own binary operations: both passes, every step.
-        const CORRECTION: usize = 28;
+        // The correction's own binary operations: the estimate and the check.
+        const CORRECTION: usize = 21;
         assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
         assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
         assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
