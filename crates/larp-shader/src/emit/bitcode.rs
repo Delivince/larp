@@ -83,6 +83,19 @@ impl Hasher for FxHasher {
 
 pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
+/// LLVM 3.7 binary instruction optimization flags encoded as the optional 4th
+/// operand on `FUNC_CODE_INST_BINOP` (record code `2`).
+#[allow(dead_code)]
+pub(crate) mod bin_flags {
+    pub const OBO_NUW: u8 = 1 << 0;
+    pub const OBO_NSW: u8 = 1 << 1;
+    pub const PEO_EXACT: u8 = 1 << 0;
+    pub const FMF_FAST: u8 = 1 << 0;
+    pub const FMF_NNAN: u8 = 1 << 1;
+    pub const FMF_NINF: u8 = 1 << 2;
+    pub const FMF_NSZ: u8 = 1 << 3;
+    pub const FMF_ARCP: u8 = 1 << 4;
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
 
@@ -238,6 +251,7 @@ enum Op {
 struct Inst {
     ty: Ty,
     op: Op,
+    flags: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -522,6 +536,68 @@ impl Module {
         }
     }
 
+    /// Extracts the IEEE-754 bit pattern of `v` when it is statically a constant `f32`
+    /// (directly, via `bitcast i32 -> float`, or through constant negation / `FAbs`).
+    pub(crate) fn f32_const_bits(&self, v: V) -> Option<u32> {
+        self.f32_const_bits_depth(v, 4)
+    }
+
+    fn f32_const_bits_depth(&self, v: V, depth: u8) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Cast(Cast::Bitcast, inner)
+                        if self.types[inst.ty.0 as usize] == TypeDef::Float
+                            && self.types[self.type_of(*inner).0 as usize] == TypeDef::Int(32) =>
+                    {
+                        self.int_value(*inner).map(|x| x as u32)
+                    }
+                    Op::Bin(Bin::Sub, V::Const(c), inner)
+                        if matches!(self.consts[*c as usize].1, Const::Float(0x8000_0000)) =>
+                    {
+                        self.f32_const_bits_depth(*inner, depth - 1)
+                            .map(|b| b ^ 0x8000_0000)
+                    }
+                    Op::Call(f, args)
+                        if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                            && args.len() == 2
+                            && self.int_value(args[0]) == Some(6) =>
+                    {
+                        self.f32_const_bits_depth(args[1], depth - 1)
+                            .map(|b| b & 0x7FFF_FFFF)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns true if `v` is an `f32` constant whose magnitude is non-zero (neither `+0.0` nor `-0.0`).
+    pub(crate) fn is_nonzero_f32_const(&self, v: V) -> bool {
+        self.f32_const_bits(v)
+            .is_some_and(|bits| bits & 0x7FFF_FFFF != 0)
+    }
+
+    /// Returns true if `v` is a finite, non-subnormal, non-zero `f32` constant (not `+-0.0`, subnormal, `+-Inf`, or `NaN`).
+    pub(crate) fn is_finite_nonzero_f32_const(&self, v: V) -> bool {
+        self.f32_const_bits(v).is_some_and(|bits| {
+            let exp = bits & 0x7F80_0000;
+            exp != 0 && exp != 0x7F80_0000
+        })
+    }
+
+    /// Returns true if `v` is an `f32` `+-Inf` or `NaN` constant.
+    pub(crate) fn is_inf_or_nan_f32_const(&self, v: V) -> bool {
+        self.f32_const_bits(v)
+            .is_some_and(|bits| (bits & 0x7F80_0000) == 0x7F80_0000)
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -630,17 +706,25 @@ impl Module {
         }
     }
 
-    fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+    fn push_flags(&mut self, block: usize, ty: Ty, op: Op, flags: u8) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
     }
 
+    fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
+        self.push_flags(block, ty, op, 0)
+    }
+
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
+        self.bin_flags(block, op, a, b, 0)
+    }
+
+    pub fn bin_flags(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
         let ty = self.type_of(a);
-        self.push(block, ty, Op::Bin(op, a, b))
+        self.push_flags(block, ty, Op::Bin(op, a, b), flags)
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -676,6 +760,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            flags: 0,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -1260,7 +1345,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if inst.flags != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(inst.flags)]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1619,5 +1710,101 @@ mod tests {
         let casts = m.insts.iter().filter(|i| matches!(i.op, Op::Cast(..))).count();
         assert_eq!(casts, 3);
         let _ = m.write();
+    }
+}
+
+#[cfg(test)]
+impl Module {
+    pub(crate) fn has_fmad(&self) -> bool {
+        self.insts.iter().any(|inst| match &inst.op {
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && self.int_value(args[0]) == Some(46)
+            }
+            _ => false,
+        })
+    }
+
+    pub(crate) fn has_fcmp(&self) -> bool {
+        self.insts
+            .iter()
+            .any(|inst| matches!(inst.op, Op::Cmp(p, ..) if p <= pred::TRUE))
+    }
+
+    pub(crate) fn has_neg_zero_guard(&self) -> bool {
+        self.insts.iter().any(|inst| {
+            matches!(inst.op, Op::Bin(Bin::And, _, rhs) if self.int_value(rhs) == Some(0x7FFF_FFFF))
+        })
+    }
+
+    pub(crate) fn sdiv_flags(&self) -> Vec<u8> {
+        self.insts
+            .iter()
+            .filter_map(|inst| match inst.op {
+                Op::Bin(Bin::SDiv, ..) => Some(inst.flags),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod bin_flags_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+    use crate::emit::validator::Validator;
+
+    #[test]
+    fn bin_flags_validate_with_dxil() {
+        let Some(path) = Validator::default_path() else {
+            return;
+        };
+        let Ok(mut val) = Validator::load(Some(&path)) else {
+            return;
+        };
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let h = s.root_uav_handle(0);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let k16 = s.m.i32(16);
+        let k4 = s.m.i32(4);
+        let off = s.m.bin_flags(b, Bin::Mul, tid, k16, bin_flags::OBO_NUW | bin_flags::OBO_NSW);
+        let off = s.m.bin_flags(b, Bin::Add, off, k4, bin_flags::OBO_NUW | bin_flags::OBO_NSW);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al = s.m.i32(4);
+        let loaded = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off, u, m1, al]);
+        let x = s.m.extract(b, loaded, 0);
+        let one = s.m.f32(1.0f32.to_bits());
+        let rcp = s.m.bin_flags(b, Bin::SDiv, one, x, bin_flags::FMF_ARCP);
+        let half = s.m.f32(0.5f32.to_bits());
+        let scaled = s.m.bin_flags(b, Bin::Mul, rcp, half, bin_flags::FMF_FAST);
+        let bits = s.m.cast(b, Cast::Bitcast, scaled, s.t.i32);
+        let ui = s.m.undef(s.t.i32);
+        let void = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, off, u, bits, ui, ui, ui, m1, al]);
+        s.m.terminate(b, Term::Ret);
+        let mut dxil = s.finish();
+        if let Err(err) = val.validate(&mut dxil) {
+            panic!("dxil.dll rejected bin_flags: {err}");
+        }
+        let dxc = path.with_file_name("dxc.exe");
+        if dxc.exists() {
+            let tmp = std::env::temp_dir().join("larp_bin_flags_test.dxil");
+            std::fs::write(&tmp, &dxil).unwrap();
+            let out = std::process::Command::new(&dxc).arg("-dumpbin").arg(&tmp).output().unwrap();
+            let _ = std::fs::remove_file(&tmp);
+            assert!(out.status.success());
+            let asm = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                asm.contains("mul nuw nsw i32") || asm.contains("shl nuw nsw i32"),
+                "missing mul/shl nuw nsw in:\n{asm}"
+            );
+            assert!(asm.contains("add nuw nsw i32"), "missing add nuw nsw in:\n{asm}");
+            assert!(asm.contains("fdiv arcp float"), "missing fdiv arcp in:\n{asm}");
+            assert!(asm.contains("fmul fast float"), "missing fmul fast in:\n{asm}");
+        }
     }
 }

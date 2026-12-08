@@ -458,8 +458,13 @@ impl Module {
 
     /// A new instruction at the end of `out`.
     fn make(&mut self, out: &mut Vec<u32>, ty: Ty, op: Op) -> V {
+        self.make_flags(out, ty, op, 0)
+    }
+
+    /// A new instruction with explicit flags at the end of `out`.
+    fn make_flags(&mut self, out: &mut Vec<u32>, ty: Ty, op: Op, flags: u8) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, flags });
         out.push(i);
         V::Inst(i)
     }
@@ -610,7 +615,7 @@ impl Pairing<'_> {
                 }
                 let inst = self.m.insts[i as usize].clone();
                 let mut body = std::mem::take(&mut self.m.blocks[cx].body);
-                local.insert(i, self.m.make(&mut body, inst.ty, inst.op));
+                local.insert(i, self.m.make_flags(&mut body, inst.ty, inst.op, inst.flags));
                 self.m.blocks[cx].body = body;
             }
         }
@@ -706,7 +711,7 @@ impl Pairing<'_> {
         self.m.insts[i as usize].op = a;
         out.push(i);
         if twice {
-            let second = self.m.make(out, inst.ty, b);
+            let second = self.m.make_flags(out, inst.ty, b, inst.flags);
             self.map.insert(i, [V::Inst(i), second]);
         }
         Ok(())

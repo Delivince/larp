@@ -286,6 +286,64 @@ pub fn shader_opt() -> u32 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_OPT_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_FAST_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Layer A DXIL optimizations (`LARP_SHADER_OPT_V2=0` disables; enabled by default).
+pub(crate) fn opt_v2() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_OPT_V2.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SHADER_OPT_V2").is_none_or(|v| v != "0"))
+}
+
+pub(crate) const OPT_V2_LOWER_VEC_LOADS: u32 = 1 << 0;   // 0x01
+pub(crate) const OPT_V2_LOWER_SHIFTED_RAW: u32 = 1 << 1; // 0x02
+pub(crate) const OPT_V2_LOWER_MATH_FMAD: u32 = 1 << 2;   // 0x04
+pub(crate) const OPT_V2_LOWER_RCP_ARCP: u32 = 1 << 3;    // 0x08
+pub(crate) const OPT_V2_OPT_SIMPLIFY: u32 = 1 << 4;      // 0x10
+pub(crate) const OPT_V2_OPT_DOMAINS_LDS: u32 = 1 << 5;   // 0x20
+pub(crate) const OPT_V2_OPT_VEC_LOADS: u32 = 1 << 6;     // 0x40
+
+pub(crate) fn opt_v2_mask() -> u32 {
+    #[cfg(test)]
+    if TEST_OPT_V2.get().is_some() {
+        return u32::MAX;
+    }
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let Ok(raw) = std::env::var("LARP_SHADER_OPT_V2_MASK") else {
+            return u32::MAX;
+        };
+        let s = raw.trim();
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).unwrap_or(u32::MAX)
+        } else {
+            s.parse::<u32>().unwrap_or(u32::MAX)
+        }
+    })
+}
+
+pub(crate) fn opt_v2_bit(bit: u32) -> bool {
+    opt_v2() && (opt_v2_mask() & bit) != 0
+}
+
+/// Opt-in IEEE `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` lowering
+/// for non-transcendental operands (`LARP_SHADER_FAST_LEGACY_MUL=1` enables; off by default).
+pub(crate) fn fast_legacy_mul() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_FAST_LEGACY_MUL.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SHADER_FAST_LEGACY_MUL").is_some_and(|v| v == "1"))
+}
+
 /// `LARP_SHADER_OPT`'s value; every default pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
