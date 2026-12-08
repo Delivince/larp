@@ -15258,11 +15258,60 @@ fn wait_card(event: HANDLE, what: &'static str) {
 /// readable.
 #[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
-    // In a buffer the GPU owns (`crate::wcheap`): counted by reader.
-    if crate::regions::touches_taken(src as usize, dst.len()) {
-        crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
-    }
+    note_stale(src, dst.len(), std::panic::Location::caller());
     read_title(src, dst)
+}
+
+/// A read of `[src, src + len)` in a buffer the GPU owns (`crate::wcheap`):
+/// counted by reader, once per read.
+fn note_stale(src: *const u8, len: usize, caller: &'static std::panic::Location<'static>) {
+    if crate::regions::touches_taken(src as usize, len) {
+        crate::regions::stale_read(src as usize, len, caller);
+    }
+}
+
+/// How [`read_into_known`] read: in place, or by [`read_into`]'s way (with
+/// whether that read the range).
+pub(crate) enum KnownRead {
+    InPlace,
+    Read(bool),
+}
+
+/// [`read_into`] by one copy in place with nothing asked first
+/// ([`crate::safecopy::copy_known`]), for small structures the title has
+/// just written for its own code to read. If a page faults (guard pages
+/// included), the range reaches below what this thread's stack has
+/// committed ([`crate::safecopy::below_own_stack`]), or the fault handler is
+/// not installed, the range is read the way [`read_into`] reads it; the
+/// read is counted once either way.
+#[track_caller]
+pub(crate) fn read_into_known(src: *const u8, dst: &mut [u8]) -> KnownRead {
+    if crate::safecopy::below_own_stack(src as usize, dst.len()) {
+        return KnownRead::Read(read_into(src, dst));
+    }
+    // Counted once, whichever way the bytes then come.
+    note_stale(src, dst.len(), std::panic::Location::caller());
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(src as usize, dst.len());
+    if crate::safecopy::copy_known(src, dst.as_mut_ptr(), dst.len()) {
+        KnownRead::InPlace
+    } else {
+        KnownRead::Read(read(src, dst.as_mut_ptr(), dst.len()))
+    }
+}
+
+/// `dst.len()` bytes of title memory at `src` through the kernel only
+/// (`ReadProcessMemory` of our own process), never in place: a reference
+/// for checks of reads in place. False if a page is not readable.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read_kernel_only(src: *const u8, dst: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut done = 0;
+    // SAFETY: the destination is our mapped writable memory of `dst.len()`
+    // bytes; the kernel checks the source.
+    let read = unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.as_mut_ptr().cast(), dst.len(), &mut done) };
+    read != 0 && done == dst.len()
 }
 
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for

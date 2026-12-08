@@ -2331,6 +2331,19 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 // ---- the hooks ----
 
 /// Reads a `T` of title memory.
+///
+/// The hooks read small things the title has just written for its own
+/// builder (call descriptions, geometry descriptions, transforms, a packed
+/// buffer's header), mostly in its ordinary heap, which no view or guard
+/// of ours knows as readable: through the kernel that is a system call
+/// each, some 430 ns on a desktop CPU against a few ns for the copy. So
+/// they are copied in place first ([`crate::safecopy::copy_known`]); a page
+/// that is not readable (or a guard page) faults into that routine's failure
+/// return, and the range is read as before ([`crate::host::read_into`]). A
+/// range reaching below what this thread's stack has committed, or a run
+/// whose fault handler could not be installed, is read as before too.
+/// `LARP_RT_READ_IN_PLACE=0` restores the previous read path for every
+/// read.
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
@@ -2338,7 +2351,49 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    if read_in_place() {
+        return match crate::host::read_into_known(at as *const u8, bytes) {
+            crate::host::KnownRead::InPlace => {
+                #[cfg(feature = "diagnostics")]
+                check_in_place(at, bytes);
+                Some(v)
+            }
+            crate::host::KnownRead::Read(read) => read.then_some(v),
+        };
+    }
     crate::host::read_into(at as *const u8, bytes).then_some(v)
+}
+
+/// Whether [`read`] copies in place first (`LARP_RT_READ_IN_PLACE`, on
+/// unless `0`, which restores the previous read path).
+fn read_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_read_in_place(std::env::var("LARP_RT_READ_IN_PLACE").ok().as_deref());
+        if !on {
+            tracing::info!("host ray tracing: the builder hooks read title memory by the previous path (LARP_RT_READ_IN_PLACE=0)");
+        }
+        on
+    })
+}
+
+fn parse_read_in_place(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
+}
+
+/// Diagnostics: the bytes [`read`] copied in place against a read of the
+/// same range through the kernel only ([`crate::host::read_kernel_only`],
+/// never in place); the first differences are said.
+#[cfg(feature = "diagnostics")]
+fn check_in_place(at: u64, got: &[u8]) {
+    static DIFFERING: AtomicU64 = AtomicU64::new(0);
+    let mut kernel = vec![0u8; got.len()];
+    if crate::host::read_kernel_only(at as *const u8, &mut kernel)
+        && kernel != got
+        && DIFFERING.fetch_add(1, Ordering::Relaxed) < 8
+    {
+        tracing::warn!(at = format_args!("{at:#x}"), len = got.len(), "host ray tracing: bytes read in place differ from the kernel's (the first 8 are said)");
+    }
 }
 
 /// One structure of a call, as the host builds it.
@@ -5869,5 +5924,30 @@ mod live_parts_tests {
         assert!(owner_b.is_exclusive());
         drop(owner_b);
         assert_eq!(r.blas_owners.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod read_in_place_tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_on_unless_turned_off() {
+        assert!(parse_read_in_place(None));
+        assert!(parse_read_in_place(Some("1")));
+        assert!(parse_read_in_place(Some("on")));
+        for off in ["0", " 0 ", "off", "false", "no"] {
+            assert!(!parse_read_in_place(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn a_readable_value_is_read_and_an_unmapped_one_is_none() {
+        let value: [u32; 12] = std::array::from_fn(|i| i as u32 * 3 + 1);
+        assert_eq!(read::<[u32; 12]>(value.as_ptr() as u64), Some(value));
+        // The first page is never mapped: the copy faults into its failure
+        // return, and the kernel's read fails too.
+        assert_eq!(read::<u64>(0x100), None);
+        assert_eq!(read::<u64>(0), None);
     }
 }
