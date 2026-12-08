@@ -17253,7 +17253,6 @@ mod rcp_tests {
         let r = rounded(a) + 1;
         assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
     }
-
     /// CPU reference of the 2-step FMA `rcp_rounded` fast-path.
     fn rcp_fma_bits(a: u32, r: u32) -> u32 {
         let e_off = (a & 0x7F80_0000).wrapping_sub(0x0080_0000);

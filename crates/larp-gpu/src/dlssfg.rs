@@ -2803,6 +2803,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    crate::host::frames_generated();
     if let (Some(set), Some(side)) = (set, p.on_queue.as_mut()) {
         // All of them wait (the first as soon as it can be shown), timed by
         // [`pacer`] once the card has made them.
