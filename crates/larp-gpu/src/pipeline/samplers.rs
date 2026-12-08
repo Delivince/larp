@@ -239,18 +239,18 @@ mod tests {
         }
     }
 
-    /// TITLE's released places, 0 to 24: blobs on players' disks are named
-    /// by these places.
+    /// TITLE's places as released: blobs on players' disks are named by
+    /// these places.
     ///
-    /// NEVER edit this copy, and NEVER reorder, change or remove TITLE's
-    /// first entries to make [`the_released_places_are_kept`] pass: append
-    /// new samplers at the end of TITLE instead. If a released place moves,
-    /// every blob already on players' disks is read with its samplers in the
-    /// wrong places: on native Windows NVIDIA the driver takes the blob
-    /// anyway and the pipeline samples through other samplers, with no
-    /// error (blocky shadows, dark skin). Moving a place needs a maintainer's
-    /// decision and a Cache FULL release.
-    const RELEASED: [Words; 25] = [
+    /// Append only, like TITLE: a sampler appended to TITLE is appended here
+    /// too. NEVER reorder, change or remove an entry of this copy or of
+    /// TITLE to make [`the_released_places_are_kept`] pass. If a released
+    /// place moves, every blob already on players' disks is read with its
+    /// samplers in the wrong places: on native Windows NVIDIA the driver
+    /// takes the blob anyway and the pipeline samples through other
+    /// samplers, with no error (blocky shadows, dark skin). Moving a place
+    /// needs a maintainer's decision and a Cache FULL release.
+    const RELEASED: [Words; 27] = [
         [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
         [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
         [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -280,6 +280,8 @@ mod tests {
         [0x15, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
         [0x0, 0x4, 0x4, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
         [0x15, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x15, 0x2, 0x2, 0x2, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+        [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     ];
 
     /// Moving a place would make every blob named by it sample through
@@ -289,8 +291,8 @@ mod tests {
         assert_eq!(
             TITLE[..RELEASED.len()],
             RELEASED,
-            "a released static sampler place moved. NEVER edit RELEASED or reorder, change or \
-             remove TITLE's first entries: append new samplers at the end of TITLE. A moved place \
+            "a released static sampler place moved. NEVER reorder, change or remove an entry of \
+             RELEASED or TITLE: append new samplers at the end of both. A moved place \
              makes every blob on players' disks sample through the wrong samplers on native \
              Windows NVIDIA, with no error (blocky shadows, dark skin); it needs a maintainer's \
              decision and a Cache FULL release"
