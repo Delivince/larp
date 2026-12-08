@@ -2885,6 +2885,18 @@ fn alloc_feed_piece(number: u64, len: u64, made: &mut Option<Made>) -> Option<Pi
     }
 }
 
+/// Maximum gap bytes bridged when coalescing sharded small fed-heap writes.
+///
+/// Must stay `0` (strict touching + overlapping coalescing only): sharded
+/// announcements span `gpupool` and `transient_pool` where unannounced bytes
+/// between two small CPU writes may be GPU-written or concurrently modified by
+/// another recording title job thread. Reading unannounced gap bytes from CPU
+/// title memory at drain time clobbers live GPU/transient data (manifesting as
+/// flickering decals/geometry).
+fn sharded_max_gap(_cards_own: &[(usize, usize)]) -> u64 {
+    0
+}
+
 /// Coalesces sharded small writes unlocked (preserving exact `seq` ordering
 /// against any overlapping large writes in `queued`), uploads them into
 /// `FEED::staging`, and merges the resulting copies into `queued` in `seq`
@@ -2900,7 +2912,7 @@ fn flush_sharded_small(
 ) {
     let large_ranges: Vec<(u64, u64)> = queued.iter().map(|q| (q.at, q.at.saturating_add(q.len))).collect();
     let (mut independent, overlapping, blocked) = partition_sharded_small(small, &large_ranges);
-    let max_gap = if cards_own.is_empty() { 0 } else { COALESCE_GAP };
+    let max_gap = sharded_max_gap(cards_own);
     let skip_title = build_skip_title_ranges(heap_start, cards_own, &blocked);
 
     let mut blocks = Vec::new();
@@ -3958,5 +3970,117 @@ mod tests {
             actual[at..at + bytes.len()].copy_from_slice(&bytes);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn sharded_coalescing_never_bridges_unannounced_gaps_over_gpu_or_transient_memory() {
+        // Reproduces live GTA VI flickering decals bug: two small sharded CPU
+        // announcements separated by a 64-byte gap outside `cards_own` (e.g.
+        // inside `gpupool` or `transient_pool`, where GPU compute shaders or
+        // concurrent recording title threads own the gap bytes).
+        // Bridging the gap from CPU title memory at drain time overwrites the
+        // card's valid `[64..128)` bytes (`0xEE`) with stale/unannounced CPU
+        // memory (`0x00`).
+        let heap_start = 0x4000_0000usize;
+        let cards_own = vec![(heap_start + 0x1_0000, heap_start + 0x2_0000)];
+        let cpu_title_mem = vec![0x00u8; 256];
+        let mut gpu_card_mem = vec![0xEEu8; 256];
+
+        let mut scratches = vec![Vec::new(), Vec::new()];
+        let mut push_small = |shard: usize, seq: u64, at: u64, data: &[u8]| -> ShardedSmall {
+            let off = scratches[shard].len() as u32;
+            scratches[shard].extend_from_slice(data);
+            ShardedSmall { seq, at, scratch_off: off, len: data.len() as u32, shard: shard as u16 }
+        };
+
+        let mut writes = vec![
+            push_small(0, 1, 0, &[0x11; 64]),   // [0..64)
+            push_small(1, 2, 128, &[0x22; 64]), // [128..192), 64 B gap at [64..128)
+        ];
+        let max_gap = sharded_max_gap(&cards_own);
+        let mut blocks = Vec::new();
+        coalesce_sharded_spans_into(
+            &mut writes,
+            heap_start,
+            &cards_own,
+            max_gap,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        for b in &blocks {
+            let mut buf = Vec::new();
+            let group = &mut writes[b.first..b.first + b.count];
+            assemble_sharded_block(b.start, b.end, group, &scratches, &mut buf, |gap_at, dst| {
+                let g = gap_at as usize;
+                dst.copy_from_slice(&cpu_title_mem[g..g + dst.len()]);
+            });
+            gpu_card_mem[b.start as usize..b.end as usize].copy_from_slice(&buf);
+        }
+
+        assert_eq!(blocks.len(), 2, "unannounced gap must not be bridged");
+        assert_eq!(&gpu_card_mem[0..64], &[0x11; 64]);
+        assert_eq!(&gpu_card_mem[64..128], &[0xEE; 64], "gap bytes owned by GPU/transient thread were clobbered");
+        assert_eq!(&gpu_card_mem[128..192], &[0x22; 64]);
+    }
+
+    #[test]
+    fn sharded_flush_policy_coalesces_touching_and_overlapping_with_zero_gap_reads() {
+        // BLUE guard: with `sharded_max_gap == 0`, cross-shard overlapping and
+        // directly touching small writes still coalesce into one block with
+        // exact `seq` last-writer-wins, `read_gap` is NEVER invoked, and even
+        // a 1-byte gap stays separate.
+        let heap_start = 0x4000_0000usize;
+        let cards_own = vec![(heap_start + 0x1_0000, heap_start + 0x2_0000)];
+        let mut scratches = vec![Vec::new(), Vec::new(), Vec::new()];
+        let mut push_small = |shard: usize, seq: u64, at: u64, data: &[u8]| -> ShardedSmall {
+            let off = scratches[shard].len() as u32;
+            scratches[shard].extend_from_slice(data);
+            ShardedSmall { seq, at, scratch_off: off, len: data.len() as u32, shard: shard as u16 }
+        };
+
+        let mut writes = vec![
+            push_small(0, 10, 0, &[0x11; 32]),   // [0..32)
+            push_small(2, 20, 16, &[0x22; 32]),  // [16..48) overlaps, newer seq
+            push_small(1, 15, 24, &[0x33; 16]),  // [24..40) between seq 10 and 20
+            push_small(0, 25, 48, &[0x44; 16]),  // [48..64) directly touching
+            push_small(1, 30, 65, &[0x55; 16]),  // [65..81) 1-byte gap at byte 64 -> must NOT bridge
+        ];
+
+        let max_gap = sharded_max_gap(&cards_own);
+        assert_eq!(max_gap, 0);
+        let mut blocks = Vec::new();
+        coalesce_sharded_spans_into(
+            &mut writes,
+            heap_start,
+            &cards_own,
+            max_gap,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 2, "touching+overlapping must coalesce to 1, 1-byte gap stays separate");
+        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 64, true));
+        assert_eq!((blocks[1].start, blocks[1].end, blocks[1].has_overlap), (65, 81, false));
+
+        let mut expected0 = vec![0u8; 64];
+        expected0[0..32].fill(0x11);
+        expected0[24..40].fill(0x33);
+        expected0[16..48].fill(0x22);
+        expected0[48..64].fill(0x44);
+
+        let mut buf0 = Vec::new();
+        let g0 = &mut writes[blocks[0].first..blocks[0].first + blocks[0].count];
+        assemble_sharded_block(blocks[0].start, blocks[0].end, g0, &scratches, &mut buf0, |gap_at, dst| {
+            panic!("read_gap must never be called for sharded coalescing (at={gap_at}, len={})", dst.len());
+        });
+        assert_eq!(buf0, expected0);
+
+        let mut buf1 = Vec::new();
+        let g1 = &mut writes[blocks[1].first..blocks[1].first + blocks[1].count];
+        assemble_sharded_block(blocks[1].start, blocks[1].end, g1, &scratches, &mut buf1, |gap_at, dst| {
+            panic!("read_gap must never be called for sharded coalescing (at={gap_at}, len={})", dst.len());
+        });
+        assert_eq!(buf1, vec![0x55; 16]);
     }
 }
