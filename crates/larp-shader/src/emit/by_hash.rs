@@ -633,4 +633,14 @@ mod tests {
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
+
+    #[test]
+    fn cull_water_patches_calming_info_uses_idle_lds_guard() {
+        assert!(idle_lds_reads_of(0xcbf9b65f2249ba96));
+    }
+
+    #[test]
+    fn plane_shot_uses_idle_lds_guard() {
+        assert!(idle_lds_reads_of(0xbad01f53f53248e5));
+    }
 }
