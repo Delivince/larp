@@ -5113,8 +5113,8 @@ impl<'a> Lower<'a> {
         let e = self.s.m.bin(c, Bin::LShr, ab, k23);
         let e = self.s.m.bin(c, Bin::And, e, k255);
         let e1 = self.s.m.bin(c, Bin::Sub, e, one);
-        let k250 = k(self, 250);
-        let normal = self.s.m.cmp(c, pred::IULE, e1, k250);
+        let top = k(self, RCP_EXP_MAX - 1);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, top);
         let mr = self.s.m.bin(c, Bin::And, r0, frac);
         let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
         let d = self.s.m.bin(c, Bin::Mul, ma, mr);
@@ -15497,6 +15497,10 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
     }
 }
 
+/// The largest exponent field [`Lower::rcp_rounded`] corrects: above it the reciprocal is
+/// near or below the smallest normal, where a host that flushes denormals may return zero.
+const RCP_EXP_MAX: u32 = 251;
+
 /// Roundings to a whole number: a reciprocal they read soon after is corrected
 /// ([`Lower::rcp_quantized`]).
 const RCP_QUANTIZERS: &[&str] = &[
@@ -15541,7 +15545,7 @@ const RCP_CARRIERS: &[&str] = &[
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     let e = a >> 23 & 0xFF;
-    if !(1..=251).contains(&e) {
+    if !(1..=RCP_EXP_MAX).contains(&e) {
         return r;
     }
     let ma = a & 0x7F_FFFF | 0x80_0000;
@@ -15606,6 +15610,10 @@ mod rcp_tests {
             let r = (1.0 / a).to_bits();
             assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
         }
+        // Just past the gate a quotient a step off stays off (its reciprocal is inexact).
+        let a = 1.5 * 2.0f32.powi(125);
+        let r = rounded(a) + 1;
+        assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
     }
 }
 
