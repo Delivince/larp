@@ -284,13 +284,17 @@ mod tests {
         [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     ];
 
+    const _: () = assert!(
+        TITLE.len() == RELEASED.len(),
+        "TITLE and RELEASED differ in length: append a new sampler to both"
+    );
+
     /// Moving a place would make every blob named by it sample through
     /// another sampler: only appending keeps them right.
     #[test]
     fn the_released_places_are_kept() {
         assert_eq!(
-            TITLE[..RELEASED.len()],
-            RELEASED,
+            TITLE, RELEASED,
             "a released static sampler place moved. NEVER reorder, change or remove an entry of \
              RELEASED or TITLE: append new samplers at the end of both. A moved place \
              makes every blob on players' disks sample through the wrong samplers on native \
