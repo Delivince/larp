@@ -675,7 +675,7 @@ impl Hosted {
         let installed = try_init_non_caching(&self.made, &self.make_lock, || {
             let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
             let host = crate::host::host()?;
-            let texture = crate::resource::placed_host_texture(&self.title)?;
+            let texture = crate::resource::placed_host_texture(&self.title, self.transient)?;
             // SAFETY: plain queries on a live resource and device.
             let (made, bytes) = unsafe {
                 let made = texture.GetDesc();
