@@ -228,7 +228,7 @@ fn install() -> bool {
             }
             // Not expected (the source is known readable, the destination
             // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(if in_avx2 { larp_read_in_place_avx2_fault } else { larp_read_in_place_fault }) as u64;
+            context.Rip = if in_avx2 { std::ptr::addr_of!(larp_read_in_place_avx2_fault) } else { std::ptr::addr_of!(larp_read_in_place_fault) } as u64;
             EXCEPTION_CONTINUE_EXECUTION
         }
     }
