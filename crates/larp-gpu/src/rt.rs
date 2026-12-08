@@ -3444,7 +3444,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, &copies, jobs, rehydrate);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3647,7 +3647,13 @@ fn prep_job(job: &Job, has_instances: bool, mapped: Option<MappedSnap>) -> JobPr
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+fn record_jobs(
+    ready: &Ready,
+    l: &HostList,
+    geometry_sources: &[(Arc<crate::shadow::Shadow>, u64, u64)],
+    mut jobs: Vec<Job>,
+    rehydrate: bool,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -3828,6 +3834,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
+    // Distinct destination buffers and title-scratch host buffers this
+    // call's builds write/read (for the targeted pre-build barrier below):
+    // a build writes its destination and its scratch, and reads its source
+    // when updating in place. Collected in the prep loop under COM identity.
+    let mut build_dests: Vec<(usize, ID3D12Resource)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
     // (one taken by a structure skipped below stays unused).
     let post = {
@@ -3967,6 +3978,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 None => info.ResultDataMaxSizeInBytes,
             };
             l.keep(&resource);
+            {
+                let raw = resource.as_raw() as usize;
+                if !build_dests.iter().any(|(r, _)| *r == raw) {
+                    build_dests.push((raw, resource.clone()));
+                }
+            }
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
@@ -4128,15 +4145,80 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // Host copies the geometries of this call read (`geometry`'s copies,
+    // taken in `record`): the `write_copies` sources and the builds'
+    // vertex/index inputs. Kept alive by `copy.refresh` in `record`.
+    // Targeted pre-build barrier (was one global UAV barrier).
+    //
+    // What the build and the position copies of this call read, and who
+    // writes it on this list before them:
+    // - `_pool` (instance arrays, and bottom-level position copies in
+    //   place): this call's instance dispatches above, or an earlier
+    //   dispatch of this list through a host query that read through the
+    //   pool. A resource barrier on `_pool` orders both (same resource):
+    //   the `needs_pool_barrier` discipline already relies on it, and the
+    //   batched block at `3808` already barriers `_pool`+`counts` after
+    //   the pass writes. Without tables (no instance dispatch ran), a
+    //   `write_copies` dispatch in place still needs ordering against an
+    //   earlier reader of the reused range.
+    // - the destination buffers (`build_dests`, one per distinct
+    //   `Structure::resource` this call builds into, incl. update sources):
+    //   barriered below. A build writes its destination; an update also
+    //   reads it. An earlier trace/compact of this list may have read the
+    //   old structure there (same resource), and a same-destination
+    //   clone/compact earlier on this list may have written it. A slab
+    //   range from `Lease::take` is new to this call (the previous
+    //   occupant's list completed before hand-out), so its barrier is a
+    //   no-op ordering-wise but keeps one rule for all destinations.
+    // - the scratch: the layer's `buffer` is new (no barrier); the title's
+    //   scratch host buffer is in `geometry_sources` (`title_scratch` pushes
+    //   its copy there) and barriered with the geometry sources. Between
+    //   batches that reuse the title scratch buffer the title itself puts
+    //   a UAV barrier (see `title_scratch`), so a same-list reuse across
+    //   two build calls is ordered by that barrier plus this one.
+    // - the vertex/index sources `write_copies` reads: title buffers' host
+    //   copies (`shadow.buffer` via `geometry`'s `copies`). Their contents
+    //   are brought up to date at submission (prelude copy), not by a list
+    //   dispatch — EXCEPT a skinned-vertex dispatch earlier on *this* list,
+    //   which writes that same host copy buffer. Barrier each distinct
+    //   source buffer once below.
+    //
+    // Soundness condition for narrowing: every earlier-on-this-list UAV
+    // writer of a `write_copies` source buffer must be one of the buffers
+    // barriered here (see `geometry_sources` above). Title texture/heap
+    // buffers the title's own dispatches write and these copies read are
+    // outside this module's knowledge; if such a hazard ever appears,
+    // restore the global barrier.
+    let mut before: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(2);
+    if !writes.is_empty() || !tables.is_empty() {
+        before.push(uav_barrier_for(&ready.copies._pool));
+    }
+    // Dedup by COM object identity (`as_raw`, as `live()` does): one host
+    // copy may serve several geometries/ranges of this call.
+    let mut before_buffers: Vec<(usize, ID3D12Resource)> =
+        geometry_sources.iter().map(|(src, _, _)| (src.buffer.as_raw() as usize, src.buffer.clone())).collect();
+    before_buffers.sort_unstable_by_key(|(raw, _)| *raw);
+    before_buffers.dedup_by_key(|(raw, _)| *raw);
+    for (_, buffer) in &before_buffers {
+        before.push(uav_barrier_for(buffer));
+    }
+    // Destinations (deduped above in the prep loop) and, when present, the
+    // layer scratch for rehydrate builds (a fresh buffer: barriered for
+    // one rule, it orders nothing). Title scratch is already covered via
+    // `geometry_sources`.
+    for (_, resource) in &build_dests {
+        before.push(uav_barrier_for(resource));
+    }
+    if let Some(s) = &scratch {
+        before.push(uav_barrier_for(s));
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        // SAFETY: an open list; every buffer named is live and held by the list.
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -4162,6 +4244,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // Single post-build barrier: flush acceleration-structure UAV writes and (when present)
         // transition the compacted-size post-build buffer to COPY_SOURCE in the same call.
+        // The builds' writes are to acceleration structures (UAV-type
+        // resources) and the scratch buffers. D3D12 orders later reads of
+        // a built structure behind the build itself (the copy path's
+        // per-destination barrier covers its pool copy, a different
+        // hazard), so beyond this flush no per-destination barrier is
+        // needed here before `give_sizes` copies the sizes out: those
+        // copies read `post` (transitioned above), not the structures.
         if let Some(post) = &post {
             l4.ResourceBarrier(&[
                 uav_barrier(),
@@ -4175,7 +4264,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    // Targeted post-copy barrier for the size copies (was a global UAV
+    // barrier): each copied destination is a `Shadow::buffer` written by
+    // `CopyBufferRegion` above and read back by the layer after the flight;
+    // ordering that copy against later readers needs only those buffers.
+    // `_pool`/`counts` writes of this call were already barriered at `3808`;
+    // the builds' AS writes need no barrier (above). Dedup by identity.
+    let mut size_buffers: Vec<ID3D12Resource> = Vec::new();
+    give_sizes(l, post.as_ref(), &jobs, &descs, &mut size_buffers);
+    if !size_buffers.is_empty() {
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = size_buffers.iter().map(|b| uav_barrier_for(b)).collect();
+        // SAFETY: an open list; every buffer named is live and held by the list.
+        unsafe { l4.ResourceBarrier(&barriers) };
+    }
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -4212,9 +4313,12 @@ fn give_sizes(
     post: Option<&Arc<PostBuild>>,
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    copied_buffers: &mut Vec<ID3D12Resource>,
 ) {
     // `post` was already transitioned to `COPY_SOURCE` and kept on `l` in the combined
-    // post-build barrier of `record_jobs`.
+    // post-build barrier of `record_jobs`. `copied_buffers` collects each
+    // distinct destination buffer this call copies a size into, for the
+    // caller's targeted post-copy barrier (was a global UAV barrier here).
     let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
@@ -4256,13 +4360,13 @@ fn give_sizes(
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             copied = true;
+            if !copied_buffers.iter().any(|b| b.as_raw() as usize == copy.buffer.as_raw() as usize) {
+                copied_buffers.push(copy.buffer.clone());
+            }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    if copied {
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
-    }
+    let _ = copied;
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
