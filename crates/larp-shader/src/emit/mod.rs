@@ -174,6 +174,19 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// `LARP_NATIVE_F16_RNE=1`: an f32 narrowed to f16 rounding to nearest even (`f16_bits` without
+/// `rtz`: about 42 integer operations on the bits) takes about 18 operations with the native
+/// half type (SM 6.2; the module already says SM 6.6): the f32 adder rounds the value to the half
+/// grid and `fptrunc float to half` (exact then) gives the bits (`f16_bits_native_rne`). A bare
+/// `fptrunc` is not used: AMD's driver rounds it toward zero. The shader then declares
+/// LowPrecisionPresent and UseNativeLowPrecision (`SFI0` 0x40000), only if a half or i16 is left
+/// in it after the clean-up. Off by default.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub fn native_f16_rne() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("LARP_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
