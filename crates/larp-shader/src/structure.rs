@@ -515,9 +515,37 @@ impl Bools {
         found
     }
 
-    pub(crate) fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+    pub(crate) fn implies(&self, a: Bool, b: Bool) -> bool {
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if b == Bool::FALSE || a == Bool::TRUE {
+            return false;
+        }
+        let mut seen: Set<(Bool, Bool)> = Set::default();
+        self.implies_rec(a, b, &mut seen)
+    }
+
+    fn implies_rec(&self, a: Bool, b: Bool, seen: &mut Set<(Bool, Bool)>) -> bool {
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return true;
+        }
+        if b == Bool::FALSE || a == Bool::TRUE {
+            return false;
+        }
+        if !seen.insert((a, b)) {
+            return true;
+        }
+        let (va, a0, a1) = self.nodes[a.0 as usize];
+        let (vb, b0, b1) = self.nodes[b.0 as usize];
+        let (a_lo, a_hi, b_lo, b_hi) = if va < vb {
+            (a0, a1, b, b)
+        } else if vb < va {
+            (a, a, b0, b1)
+        } else {
+            (a0, a1, b0, b1)
+        };
+        self.implies_rec(a_lo, b_lo, seen) && self.implies_rec(a_hi, b_hi, seen)
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
@@ -601,22 +629,156 @@ impl Bools {
         go(self, b, gone, &mut Map::default())
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        let mut memo: Map<Bool, Bool> = Map::default();
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                memo.clear();
-                b = self.restrict(b, v, true, &mut memo);
-            } else if self.implies(known, nx) {
-                memo.clear();
-                b = self.restrict(b, v, false, &mut memo);
+    /// Unit literals implied by `known`: variables that have the same truth
+    /// value on every path from `known` to `Bool::TRUE`, computed in one
+    /// linear pass over `known`'s reachable nodes without allocating BDD nodes.
+    fn forced_by(&self, known: Bool) -> Forced {
+        if known == Bool::FALSE {
+            return Forced::AllTrue;
+        }
+        if known == Bool::TRUE || self.atoms.is_empty() {
+            return Forced::None;
+        }
+        let n = self.atoms.len();
+        let mut branch = vec![0u8; n];
+        let mut skip_diff = vec![0i32; n + 1];
+        let v_root = self.nodes[known.0 as usize].0 as usize;
+        if v_root >= n {
+            return Forced::None;
+        }
+        if v_root > 0 {
+            skip_diff[0] += 1;
+            skip_diff[v_root] -= 1;
+        }
+        let mut seen: Set<Bool> = Set::default();
+        let mut stack = vec![known];
+        seen.insert(known);
+        while let Some(u) = stack.pop() {
+            let (v, lo, hi) = self.nodes[u.0 as usize];
+            let vu = v as usize;
+            if lo != Bool::FALSE {
+                branch[vu] |= 1;
+                let vc = if lo == Bool::TRUE {
+                    n
+                } else {
+                    self.nodes[lo.0 as usize].0 as usize
+                };
+                if vu + 1 < vc {
+                    skip_diff[vu + 1] += 1;
+                    skip_diff[vc] -= 1;
+                }
+                if lo != Bool::TRUE && seen.insert(lo) {
+                    stack.push(lo);
+                }
             }
+            if hi != Bool::FALSE {
+                branch[vu] |= 2;
+                let vc = if hi == Bool::TRUE {
+                    n
+                } else {
+                    self.nodes[hi.0 as usize].0 as usize
+                };
+                if vu + 1 < vc {
+                    skip_diff[vu + 1] += 1;
+                    skip_diff[vc] -= 1;
+                }
+                if hi != Bool::TRUE && seen.insert(hi) {
+                    stack.push(hi);
+                }
+            }
+        }
+        let mut skipped = 0i32;
+        let mut map = vec![0u8; n];
+        let mut max_v = None;
+        for v in 0..n {
+            skipped += skip_diff[v];
+            if skipped == 0 {
+                match branch[v] {
+                    1 => {
+                        map[v] = 1;
+                        max_v = Some(v as u32);
+                    }
+                    2 => {
+                        map[v] = 2;
+                        max_v = Some(v as u32);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match max_v {
+            Some(max_v) => Forced::Map { map, max_v },
+            None => Forced::None,
+        }
+    }
+
+    /// Evaluates `b` with every variable replaced by `true` (matching
+    /// `given(b, Bool::FALSE)` where `FALSE => x` holds for every atom).
+    fn eval_all_true(&self, mut b: Bool) -> Bool {
+        while b != Bool::FALSE && b != Bool::TRUE {
+            b = self.nodes[b.0 as usize].2;
         }
         b
     }
+
+    fn restrict_many(
+        &mut self,
+        b: Bool,
+        forced: &[u8],
+        max_v: u32,
+        memo: &mut Map<Bool, Bool>,
+    ) -> Bool {
+        let (bv, lo, hi) = self.nodes[b.0 as usize];
+        if bv == TERMINAL || bv > max_v {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = match forced.get(bv as usize).copied().unwrap_or(0) {
+            2 => self.restrict_many(hi, forced, max_v, memo),
+            1 => self.restrict_many(lo, forced, max_v, memo),
+            _ => {
+                let l = self.restrict_many(lo, forced, max_v, memo);
+                let h = self.restrict_many(hi, forced, max_v, memo);
+                self.mk(bv, l, h)
+            }
+        };
+        memo.insert(b, r);
+        r
+    }
+
+    fn given_forced(&mut self, b: Bool, forced: &Forced, memo: &mut Map<Bool, Bool>) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE {
+            return b;
+        }
+        match forced {
+            Forced::None => b,
+            Forced::AllTrue => self.eval_all_true(b),
+            Forced::Map { map, max_v } => {
+                memo.clear();
+                self.restrict_many(b, map, *max_v, memo)
+            }
+        }
+    }
+
+    /// `b` with each atom that `known` decides replaced by its value.
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE || known == Bool::TRUE {
+            return b;
+        }
+        let forced = self.forced_by(known);
+        let mut memo: Map<Bool, Bool> = Map::default();
+        self.given_forced(b, &forced, &mut memo)
+    }
+}
+
+/// Unit literals implied by one condition ([`Bools::forced_by`]).
+enum Forced {
+    None,
+    AllTrue,
+    /// `0` = unforced, `1` = forced false, `2` = forced true.
+    Map { map: Vec<u8>, max_v: u32 },
 }
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
@@ -1129,6 +1291,8 @@ impl<'a> Lanes<'a> {
     ) -> Result<Structured, ShaderError> {
         let phi_joins = std::mem::take(&mut self.phi_joins);
         let mut phi_masks = HashMap::with_capacity(phi_joins.len());
+        let mut forced_cache: Map<Bool, Forced> = Map::default();
+        let mut restrict_memo: Map<Bool, Bool> = Map::default();
         // (per joined mask: its block, and what each edge brings where the edge is taken;
         // only where a stripped form left a branch out)
         let sites = crate::ir::left(self.p);
@@ -1146,7 +1310,8 @@ impl<'a> Lanes<'a> {
                     if !sites.is_empty() {
                         brought.push(self.b.and(m, e));
                     }
-                    self.b.given(m, e)
+                    let forced = forced_cache.entry(e).or_insert_with(|| self.b.forced_by(e));
+                    self.b.given_forced(m, forced, &mut restrict_memo)
                 })
                 .collect();
             if !sites.is_empty() {
@@ -1175,7 +1340,8 @@ impl<'a> Lanes<'a> {
                             if b.implies(cn, e) {
                                 None
                             } else {
-                                Some(b.given(e, cn))
+                                let forced = forced_cache.entry(cn).or_insert_with(|| b.forced_by(cn));
+                                Some(b.given_forced(e, forced, &mut restrict_memo))
                             }
                         }),
                     })
@@ -1193,7 +1359,10 @@ impl<'a> Lanes<'a> {
                 Exit::Branch { taken, not_taken } => {
                     let w = self.when[n].unwrap_or(Bool::FALSE);
                     let cn = cond[n];
-                    let when = *when_cache.entry((w, cn)).or_insert_with(|| b.given(w, cn));
+                    let when = *when_cache.entry((w, cn)).or_insert_with(|| {
+                        let forced = forced_cache.entry(cn).or_insert_with(|| b.forced_by(cn));
+                        b.given_forced(w, forced, &mut restrict_memo)
+                    });
                     LaneExit::Branch {
                         when,
                         taken,
@@ -1716,11 +1885,11 @@ impl<'a> Lanes<'a> {
                     && let Some((m, true)) = self.operand(inst, a)
                 {
                     let e = exec.unwrap_or(Bool::TRUE);
-                    let own = self.b.given(m, e);
-                    if self.b.implies(m, e)
-                        && self.b.support(own).iter().all(|a| matches!(a, Atom::Uniform(_)))
-                    {
-                        self.scc_lane.insert(scc, own);
+                    if self.b.implies(m, e) {
+                        let own = self.b.given(m, e);
+                        if self.b.support(own).iter().all(|a| matches!(a, Atom::Uniform(_))) {
+                            self.scc_lane.insert(scc, own);
+                        }
                     }
                 }
             }
@@ -2081,5 +2250,106 @@ mod tests {
         let (x, y) = (Bool(n - 1), Bool(n - 2));
         assert_eq!(b.xor(x, y), c.xor(x, y));
         assert_eq!(b.nodes, c.nodes);
+    }
+
+    #[test]
+    fn implies_matches_not_and_without_allocating_nodes() {
+        let mut b = Bools::new();
+        let mut state = 0x517C_C1B7_2722_0A95;
+        let mut pool = vec![Bool::FALSE, Bool::TRUE];
+        for a in 0..8u32 {
+            pool.push(b.atom(Atom::Lane(Value(a)), a as usize));
+        }
+        for _ in 0..300 {
+            let f = pool[next(&mut state) as usize % pool.len()];
+            let g = pool[next(&mut state) as usize % pool.len()];
+            let h = pool[next(&mut state) as usize % pool.len()];
+            let r = match next(&mut state) % 4 {
+                0 => b.and(f, g),
+                1 => b.or(f, g),
+                2 => b.xor(f, g),
+                _ => b.ite(f, g, h),
+            };
+            pool.push(r);
+        }
+        let mut ref_b = b.same_nodes();
+        let nodes_before = b.nodes.len();
+        let (mut trues, mut falses) = (0usize, 0usize);
+        for _ in 0..4_000 {
+            let x = pool[next(&mut state) as usize % pool.len()];
+            let y = pool[next(&mut state) as usize % pool.len()];
+            let got = b.implies(x, y);
+            let ny = ref_b.not(y);
+            let want = ref_b.and(x, ny) == Bool::FALSE;
+            assert_eq!(got, want, "implies({x:?}, {y:?})");
+            if got {
+                trues += 1;
+            } else {
+                falses += 1;
+            }
+        }
+        assert_eq!(b.nodes.len(), nodes_before, "implies must not allocate BDD nodes");
+        assert!(trues > 100 && falses > 100, "{trues} true, {falses} false");
+    }
+
+    #[test]
+    fn given_matches_per_var_reference_across_random_bdds() {
+        let mut b = Bools::new();
+        let mut state = 0x94D0_49BB_1331_11EB;
+        let mut pool = vec![Bool::FALSE, Bool::TRUE];
+        for a in 0..8u32 {
+            pool.push(b.atom(Atom::Lane(Value(a)), a as usize));
+        }
+        for _ in 0..250 {
+            let f = pool[next(&mut state) as usize % pool.len()];
+            let g = pool[next(&mut state) as usize % pool.len()];
+            let h = pool[next(&mut state) as usize % pool.len()];
+            let r = match next(&mut state) % 4 {
+                0 => b.and(f, g),
+                1 => b.or(f, g),
+                2 => b.not(f),
+                _ => b.ite(f, g, h),
+            };
+            pool.push(r);
+        }
+        let mut ref_b = b.same_nodes();
+        let mut memo: Map<Bool, Bool> = Map::default();
+        let mut simplified = 0usize;
+        for _ in 0..1_500 {
+            let x = pool[next(&mut state) as usize % pool.len()];
+            let known = pool[next(&mut state) as usize % pool.len()];
+            let got = b.given(x, known);
+            // Naive per-variable reference on `ref_b`.
+            let mut want = x;
+            for v in ref_b.vars(want) {
+                let var = ref_b.mk(v, Bool::FALSE, Bool::TRUE);
+                let nvar = ref_b.not(var);
+                if ref_b.and(known, nvar) == Bool::FALSE {
+                    memo.clear();
+                    want = ref_b.restrict(want, v, true, &mut memo);
+                } else if ref_b.and(known, var) == Bool::FALSE {
+                    memo.clear();
+                    want = ref_b.restrict(want, v, false, &mut memo);
+                }
+            }
+            // Both functions must be identical under every truth assignment.
+            for mask in 0u32..(1 << 8) {
+                let eval = |tbl: &Bools, mut node: Bool| {
+                    while let Some((Atom::Lane(Value(v)), lo, hi)) = tbl.node(node) {
+                        node = if (mask >> v) & 1 != 0 { hi } else { lo };
+                    }
+                    node == Bool::TRUE
+                };
+                assert_eq!(
+                    eval(&b, got),
+                    eval(&ref_b, want),
+                    "given({x:?}, {known:?}) differed at assignment {mask:#b}"
+                );
+            }
+            if got != x {
+                simplified += 1;
+            }
+        }
+        assert!(simplified > 50, "expected nontrivial simplifications, got {simplified}");
     }
 }
