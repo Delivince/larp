@@ -195,6 +195,7 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,

@@ -45,7 +45,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        residency_priority: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -85,7 +91,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    let residency_priority = i32::from(crate::residency::enabled());
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        BLOCK,
+                        residency_priority,
+                        &mut allocator,
+                    )
+                    .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
