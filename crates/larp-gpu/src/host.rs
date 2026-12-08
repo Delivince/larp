@@ -4461,6 +4461,48 @@ fn checked_scatter_range(start_idx: usize, end_idx: usize) -> Option<(u32, u32)>
     Some((start, count))
 }
 
+/// Maximum byte length of a single fed-heap copy routed through the GPU scatter
+/// shader (`4 KiB`). Larger copies carry the bulk of PCIe bandwidth in very few
+/// `CopyBufferRegion` calls and stay on `copy_queue` hardware DMA so they
+/// overlap with 3D rendering on GPU-bound native Windows setups.
+const SCATTER_MAX_BYTES: u64 = 4096;
+
+/// Splits fed-heap `(dst_at, len)` ranges into a scatter mask: `true` only for
+/// copies with `len <= SCATTER_MAX_BYTES` whose destination range does not
+/// overlap any large (`> SCATTER_MAX_BYTES`) copy in the same submission.
+fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
+    let mut large: Vec<(u64, u64)> = ranges
+        .iter()
+        .filter(|&&(_, len)| len > SCATTER_MAX_BYTES)
+        .map(|&(at, len)| (at, at.saturating_add(len)))
+        .collect();
+    if large.is_empty() {
+        return vec![true; ranges.len()];
+    }
+    large.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(large.len());
+    for (a, b) in large {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    ranges
+        .iter()
+        .map(|&(at, len)| {
+            if len > SCATTER_MAX_BYTES {
+                return false;
+            }
+            let end = at.saturating_add(len);
+            let idx = merged.partition_point(|&(_, b)| b <= at);
+            !merged.get(idx).is_some_and(|&(a, _)| a < end)
+        })
+        .collect()
+}
+
 /// Determines whether another queue needs a `Wait(&scatter_fence, sent)` for
 /// an outstanding graphics-queue heap scatter. Returns `None` if no scatter was
 /// sent, if this queue already waited for `sent`, or if `completed >= sent`.
@@ -4485,8 +4527,19 @@ fn scatter_wait_needed(
 
 #[cfg(test)]
 mod scatter_range_tests {
-    use super::{MAX_SCATTER_ENTRIES, checked_scatter_range, scatter_wait_needed};
+    use super::{MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, partition_scatter_copies, scatter_wait_needed};
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn hybrid_split_routes_large_and_overlapping_copies_to_copy_queue() {
+        let ranges = [
+            (0x1000, 256),                    // small, disjoint -> scatter
+            (0x2000, SCATTER_MAX_BYTES + 4),  // large -> copy_queue
+            (0x2400, 128),                    // small, overlaps large [0x2000..0x3004) -> copy_queue
+            (0x5000, SCATTER_MAX_BYTES),      // exactly 4 KiB, disjoint -> scatter
+        ];
+        assert_eq!(partition_scatter_copies(&ranges), vec![true, false, false, true]);
+    }
 
     #[test]
     fn scatter_wait_orders_outstanding_work_and_skips_completed_or_duplicate() {
@@ -8203,11 +8256,41 @@ impl Host {
                     });
                 }
             }
-            let scattered = !heap_refs.is_empty() && self.heap_scatter_send(number, &heap_refs);
+            // Hybrid size split: keep large fed-heap copies (> 4 KiB, carrying
+            // the bulk of PCIe bandwidth in few API calls) plus any small copy
+            // overlapping them on the copy_queue hardware DMA engine for 3D
+            // overlap, while scattering only independent tiny copies (<= 4 KiB).
+            let mut scatter_refs: Vec<CopyRef<'_>> = Vec::new();
+            if !heap_refs.is_empty() {
+                let ranges: Vec<(u64, u64)> = heap_refs.iter().map(|c| (c.at, c.len)).collect();
+                let mask = partition_scatter_copies(&ranges);
+                let scatter_n = mask.iter().filter(|&&m| m).count();
+                if scatter_n >= 64 {
+                    scatter_refs.reserve(scatter_n);
+                    for (c, to_scatter) in heap_refs.into_iter().zip(mask) {
+                        if to_scatter {
+                            scatter_refs.push(c);
+                        } else {
+                            copies.push(c);
+                        }
+                    }
+                } else {
+                    copies.extend(heap_refs);
+                }
+            }
+            // Start copy_queue work (non-heap + large >4 KiB heap DMA) before
+            // CPU scatter packing/recording so the hardware copy engine overlaps
+            // concurrently and reduces behind_copies wait.
+            if !copies.is_empty() && !scatter_refs.is_empty() {
+                self.copy_send_refs(number, &copies);
+                self.signal_copies();
+                copies.clear();
+            }
+            let scattered = !scatter_refs.is_empty() && self.heap_scatter_send(number, &scatter_refs);
             if !scattered {
-                copies.extend(heap_refs);
+                copies.extend(scatter_refs);
             } else {
-                drop(heap_refs);
+                drop(scatter_refs);
             }
             if !copies.is_empty() {
                 self.copy_send_refs(number, &copies);
