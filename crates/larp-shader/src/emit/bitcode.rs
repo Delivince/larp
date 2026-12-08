@@ -592,12 +592,6 @@ impl Module {
         })
     }
 
-    /// Returns true if `v` is an `f32` `+-Inf` or `NaN` constant.
-    pub(crate) fn is_inf_or_nan_f32_const(&self, v: V) -> bool {
-        self.f32_const_bits(v)
-            .is_some_and(|bits| (bits & 0x7F80_0000) == 0x7F80_0000)
-    }
-
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -1742,6 +1736,28 @@ impl Module {
             .iter()
             .filter_map(|inst| match inst.op {
                 Op::Bin(Bin::SDiv, ..) => Some(inst.flags),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_fadd(&self) -> bool {
+        self.insts.iter().any(|inst| {
+            matches!(inst.op, Op::Bin(Bin::Add, ..))
+                && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+        })
+    }
+
+    pub(crate) fn raw_load_masks(&self) -> Vec<i64> {
+        self.insts
+            .iter()
+            .filter_map(|inst| match &inst.op {
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.")
+                        && self.int_value(args[0]) == Some(139) =>
+                {
+                    args.get(4).and_then(|&m| self.int_value(m))
+                }
                 _ => None,
             })
             .collect()

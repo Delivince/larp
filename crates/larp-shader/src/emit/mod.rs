@@ -334,7 +334,9 @@ pub(crate) fn opt_v2_bit(bit: u32) -> bool {
 }
 
 /// Opt-in IEEE `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` lowering
-/// for non-transcendental operands (`LARP_SHADER_FAST_LEGACY_MUL=1` enables; off by default).
+/// (disabled for dynamic operands because non-transcendental inputs can still hold
+/// `+0.0` / `+Inf`; kept in `SWITCHES` for cache-key stability).
+#[allow(dead_code)]
 pub(crate) fn fast_legacy_mul() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_FAST_LEGACY_MUL.get() {

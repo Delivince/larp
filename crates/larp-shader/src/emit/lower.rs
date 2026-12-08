@@ -913,12 +913,6 @@ struct Lower<'a> {
     /// Per IR block: whether it contains a software `fdiv` scaling/fixup chain
     /// whose strict IEEE ops must keep `flags = 0` and unfused mul+add.
     div_chain_blocks: Vec<bool>,
-    /// IR values that may originate from reciprocal/transcendental/div chains
-    /// (`v_rcp_*`, `v_rsq_*`, `v_log_*`, `v_exp_*`, `v_div_*`).
-    risky_ir: HashSet<Value>,
-    /// DXIL float values that may hold `+-Inf` or `NaN` from transcendental/div
-    /// sources, used to keep opt-in `LARP_SHADER_FAST_LEGACY_MUL` safe.
-    risky_floats: HashSet<V>,
 }
 
 /// How 16-bit float results are rounded (`MODE` bits 3:2): default nearest even
@@ -995,74 +989,32 @@ fn round16(p: &Program) -> Vec<Round16> {
     }
 }
 
-/// Conservatively identifies IR values produced by transcendental/division
-/// instructions (`v_rcp_*`, `v_rsq_*`, `v_log_*`, `v_exp_*`, `v_div_*`) and
-/// propagated through unclamped float arithmetic, moves, selects, and phis.
-fn risky_ir_values(p: &Program) -> HashSet<Value> {
-    let mut risky = HashSet::new();
-    let order = crate::ir::reverse_postorder(&p.blocks);
-    loop {
-        let mut changed = false;
-        for &b in &order {
-            for phi in &p.blocks[b].phis {
-                if !risky.contains(&phi.value) && phi.args.iter().any(|a| risky.contains(a)) {
-                    changed |= risky.insert(phi.value);
-                }
-            }
-            for inst in &p.blocks[b].insts {
-                let name = inst.name();
-                let seed = matches!(
-                    name,
-                    "v_rcp_f32"
-                        | "v_rcp_iflag_f32"
-                        | "v_rsq_f32"
-                        | "v_log_f32"
-                        | "v_exp_f32"
-                        | "v_div_scale_f32"
-                        | "v_div_fmas_f32"
-                        | "v_div_fixup_f32"
-                        | "v_rcp_f16"
-                        | "v_rsq_f16"
-                        | "v_log_f16"
-                        | "v_exp_f16"
-                );
-                let clamp = matches!(&inst.fields, Fields::Valu(v) if v.clamp);
-                let propagate = !clamp
-                    && (name == "v_mov_b32"
-                        || name == "s_mov_b32"
-                        || name == "v_cndmask_b32"
-                        || name.starts_with("v_add_f")
-                        || name.starts_with("v_sub_f")
-                        || name.starts_with("v_subrev_f")
-                        || name.starts_with("v_mul_f")
-                        || name.starts_with("v_mul_legacy")
-                        || name.starts_with("v_fma")
-                        || name.starts_with("v_mad_f")
-                        || name.starts_with("v_madak_f")
-                        || name.starts_with("v_madmk_f")
-                        || name.starts_with("v_mad_legacy")
-                        || name.starts_with("v_mac_f")
-                        || name.starts_with("v_mac_legacy")
-                        || name.starts_with("v_max_f")
-                        || name.starts_with("v_max3_f")
-                        || name.starts_with("v_min_f")
-                        || name.starts_with("v_min3_f")
-                        || name.starts_with("v_med3_f")
-                        || name.starts_with("v_sqrt_f"));
-                let is_risky = seed
-                    || (propagate && inst.reads.iter().any(|&(_, r)| risky.contains(&r)));
-                if is_risky {
-                    for &(reg, w) in &inst.writes {
-                        if matches!(reg, Reg::V(_) | Reg::S(_)) {
-                            changed |= risky.insert(w);
-                        }
-                    }
-                }
-            }
-        }
-        if !changed {
-            return risky;
-        }
+/// Whether widening `count` consecutive 4-byte `rawBufferLoad`s starting at
+/// constant byte offset `base` to a single vector load is bit-exact against
+/// the per-dword wrapping + `0x7FFF_FFC0` clamp baseline.
+fn const_raw_span_safe(base: u32, count: u32) -> bool {
+    count <= 1
+        || base
+            .checked_add(4 * (count - 1))
+            .is_some_and(|end| end <= 0x7FFF_FFC0)
+}
+
+/// Whether widening `count` consecutive 4-byte loads from a `table_constants`
+/// view (`at + (byte & !3)`) is bit-exact against the per-dword baseline.
+/// Every dynamic `at` from `table_constants` is `< CONSTANTS_REACH = 0x7FFF_0000`,
+/// so `last <= 0xFFC0` guarantees `at + last <= 0x7FFF_FFC0` without wrapping
+/// or diverging at the 2 GiB clamp boundary.
+fn const_placed_span_safe(at: Option<u32>, byte: u32, count: u32) -> bool {
+    if count <= 1 {
+        return true;
+    }
+    let aligned = byte & !3;
+    let Some(last) = aligned.checked_add(4 * (count - 1)) else {
+        return false;
+    };
+    match at {
+        Some(a) => a.checked_add(last).is_some_and(|end| end <= 0x7FFF_FFC0),
+        None => last <= 0xFFC0,
     }
 }
 
@@ -3765,8 +3717,6 @@ impl<'a> Lower<'a> {
                     })
                 })
                 .collect(),
-            risky_ir: risky_ir_values(p),
-            risky_floats: HashSet::new(),
         }
     }
 
@@ -3926,6 +3876,8 @@ impl<'a> Lower<'a> {
             && sub.is_none()
             && n > 1
             && let Some(h) = h
+            && let Some((32, base)) = self.s.m.int_k(off)
+            && const_raw_span_safe(base as u32, n)
         {
             for (k, x) in self.load_raw_dwords(h, off, n, None).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
@@ -5652,39 +5604,25 @@ impl<'a> Lower<'a> {
                     Reg::S(reg)
                 };
                 let val = inst.read(r).ok_or("an unread operand")?;
-                let f = match self.floats.get(&val) {
+                match self.floats.get(&val) {
                     Some(&f) => f,
                     None => {
                         let x = self.i32_of(val)?;
                         self.as_float(x)
                     }
-                };
-                if self.risky_ir.contains(&val) {
-                    self.risky_floats.insert(f);
                 }
-                f
             }
             _ => {
                 let x = self.operand(inst, &op)?;
                 self.as_float(x)
             }
         };
-        let mut is_risky = self.risky_floats.contains(&f) || self.s.m.is_inf_or_nan_f32_const(f);
-        if is_risky {
-            self.risky_floats.insert(f);
-        }
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
-        }
-        if is_risky {
-            self.risky_floats.insert(f);
-        } else {
-            is_risky = self.risky_floats.contains(&f);
-            let _ = is_risky;
         }
         Ok(f)
     }
@@ -6220,13 +6158,6 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
-    fn safe_fast_legacy(&self, a: V, b: V) -> bool {
-        !self.risky_floats.contains(&a)
-            && !self.risky_floats.contains(&b)
-            && !self.s.m.is_inf_or_nan_f32_const(a)
-            && !self.s.m.is_inf_or_nan_f32_const(b)
-    }
-
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
@@ -6238,9 +6169,6 @@ impl<'a> Lower<'a> {
         {
             let zero = self.s.m.f32(0);
             return self.fmad(a, b, zero);
-        }
-        if super::fast_legacy_mul() && !self.div_chain_blocks[self.cur_ir] && self.safe_fast_legacy(a, b) {
-            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -7199,18 +7127,12 @@ impl<'a> Lower<'a> {
             return Err("a float result outside a VGPR");
         };
         let reg = Reg::V(reg);
-        let risky = !v.clamp
-            && (self.risky_floats.contains(&f) || inst.reads.iter().any(|&(_, rv)| self.risky_ir.contains(&rv)));
         match (guard, Self::sdwa_dst(inst), inst.write(reg)) {
             // The register's new value as a float too, which its float reads take as it is.
             (None, None, Some(new)) => {
                 let x = self.as_int(f);
                 self.write(inst, reg, x, None);
                 self.floats.insert(new, f);
-                if risky {
-                    self.risky_ir.insert(new);
-                    self.risky_floats.insert(f);
-                }
             }
             // Under a guard, the pick between the result and the old value is made on
             // floats, and the next float read takes it without a cast back. The bits are
@@ -7230,10 +7152,6 @@ impl<'a> Lower<'a> {
                 self.free_on = free;
                 self.vals.insert(new, Val::I32(x));
                 self.floats.insert(new, picked);
-                if risky || self.risky_floats.contains(&old) {
-                    self.risky_ir.insert(new);
-                    self.risky_floats.insert(picked);
-                }
             }
             _ => {
                 let x = self.as_int(f);
@@ -12017,54 +11935,27 @@ impl<'a> Lower<'a> {
                         self.as_float(x)
                     }
                 };
-                if self.risky_ir.contains(&acc_val) {
-                    self.risky_floats.insert(acc);
-                }
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
-                    "v_mac_f32" if super::opt_v2_bit(super::OPT_V2_LOWER_MATH_FMAD) && !self.div_chain_blocks[self.cur_ir] => {
-                        self.fmad(a, bb, acc)
-                    }
                     "v_mac_f32" => {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
-                        if !self.div_chain_blocks[self.cur_ir]
-                            && ((super::opt_v2_bit(super::OPT_V2_LOWER_MATH_FMAD)
-                                && (self.s.m.is_finite_nonzero_f32_const(a)
-                                    || self.s.m.is_finite_nonzero_f32_const(bb)))
-                                || (super::fast_legacy_mul() && self.safe_fast_legacy(a, bb)))
-                        {
-                            self.fmad(a, bb, acc)
-                        } else {
-                            let m = self.legacy_mul(inst, a, bb);
-                            self.s.m.bin(c, Bin::Add, m, acc)
-                        }
+                        let m = self.legacy_mul(inst, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = if name == "v_mad_legacy_f32" {
-                    if !self.div_chain_blocks[self.cur_ir]
-                        && ((super::opt_v2_bit(super::OPT_V2_LOWER_MATH_FMAD)
-                            && (self.s.m.is_finite_nonzero_f32_const(a)
-                                || self.s.m.is_finite_nonzero_f32_const(bb)))
-                            || (super::fast_legacy_mul() && self.safe_fast_legacy(a, bb)))
-                    {
-                        self.fmad(a, bb, cc)
-                    } else {
-                        let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, cc)
-                    }
-                } else if super::opt_v2_bit(super::OPT_V2_LOWER_MATH_FMAD) && !self.div_chain_blocks[self.cur_ir] {
-                    self.fmad(a, bb, cc)
+                let m = if name == "v_mad_legacy_f32" {
+                    self.legacy_mul(inst, a, bb)
                 } else {
-                    let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                    self.s.m.bin(c, Bin::Add, m, cc)
+                    self.s.m.bin(c, Bin::Mul, a, bb)
                 };
+                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -12108,7 +11999,6 @@ impl<'a> Lower<'a> {
                 } else {
                     r
                 };
-                self.risky_floats.insert(r);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -12133,9 +12023,6 @@ impl<'a> Lower<'a> {
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
                     _ => self.unary(op, a),
                 };
-                if matches!(op, 21 | 23 | 25) {
-                    self.risky_floats.insert(r);
-                }
                 float(self, r)
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
@@ -15609,13 +15496,21 @@ impl<'a> Lower<'a> {
             };
             if super::opt_v2_bit(super::OPT_V2_LOWER_VEC_LOADS) && count > 1 && count <= 4 {
                 if let Some((_, at)) = placed {
-                    let whole = self.s.m.i32(!3);
-                    let a = self.s.m.bin(c, Bin::And, byte, whole);
-                    let addr = self.s.m.bin(c, Bin::Add, at, a);
-                    for (k, x) in self.load_raw_dwords(h, addr, count, None).into_iter().enumerate() {
-                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    let at_const = match self.s.m.int_k(at) {
+                        Some((32, a)) => Some(a as u32),
+                        _ => None,
+                    };
+                    if let Some((32, b)) = self.s.m.int_k(byte)
+                        && const_placed_span_safe(at_const, b as u32, count)
+                    {
+                        let whole = self.s.m.i32(!3);
+                        let a = self.s.m.bin(c, Bin::And, byte, whole);
+                        let addr = self.s.m.bin(c, Bin::Add, at, a);
+                        for (k, x) in self.load_raw_dwords(h, addr, count, None).into_iter().enumerate() {
+                            self.write(inst, Reg::V(reg + k as u8), x, guard);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 } else if !*offen
                     && u32::from(*offset).wrapping_add(base).is_multiple_of(16)
                     && extra.is_none()
@@ -18630,10 +18525,28 @@ mod opt_v2_tests {
     const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
         ((op as u32) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
     }
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            (0x35 << 26) | ((op as u32) << 16) | vdst as u32,
+            ((src2 as u32 & 0x1FF) << 18) | ((src1 as u32 & 0x1FF) << 9) | (src0 as u32 & 0x1FF),
+        ]
+    }
     const fn vop3b(op: u16, vdst: u8, sdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
         [
             (0x35 << 26) | ((op as u32) << 16) | ((sdst as u32 & 0x7F) << 8) | vdst as u32,
             ((src2 as u32 & 0x1FF) << 18) | ((src1 as u32 & 0x1FF) << 9) | (src0 as u32 & 0x1FF),
+        ]
+    }
+    const fn s_load_dwordx4_off(dst: u8, base: u8, byte_off: u32) -> [u32; 2] {
+        [
+            (0x3D << 26) | (0x02 << 18) | ((dst as u32) << 6) | ((base as u32) >> 1),
+            (125 << 25) | (byte_off & 0x001F_FFFF),
+        ]
+    }
+    const fn buffer_load_dwordx2(vdata: u8, vaddr: u8, srsrc: u8, byte_off: u16, offen: bool) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x00d << 18 | ((offen as u32) << 12) | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
         ]
     }
     const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
@@ -18798,6 +18711,217 @@ mod opt_v2_tests {
             let _g = OptGuard::set(false, false);
             let (sr_off, _) = build_and_lower_cs(&vrcp);
             assert_eq!(sr_off.m.sdiv_flags(), vec![0]);
+        }
+    }
+
+    fn build_and_lower_cs_table_cbv(body: &[u32]) -> (crate::emit::shader::Shader, Vec<u8>) {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4_off(12, 4, 32));
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, u16::from(i)));
+        }
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let fixed = Fixed::new(&parts);
+        let direct = Direct::of(&[]);
+        let (bad, ask, together, wavewise) = (HashMap::new(), HashSet::new(), HashSet::new(), HashSet::new());
+        let mut l = Lower::new(&parts, &fixed, &bad, &ask, &together, &wavewise, &direct);
+        assert!(l.lower_ir().is_ok(), "lower_ir failed");
+        let shader = l.s;
+        let dxil = lower(&parts).expect("lower").dxil;
+        (shader, dxil)
+    }
+
+    #[test]
+    fn opt_v2_unfused_mad_and_mac_preserve_separate_rounding() {
+        // RDNA2 `v_mac_f32`, `v_mad_f32`, and `v_mad_legacy_f32` are unfused
+        // (`rnd(a * b) + c`); lowering them to DXIL `FMad` breaks exact cancellation.
+        let vmac = [vop1(0x001, 0, 259), vop2(0x1f, 0, 2, 257)];
+        let vmad = vop3(0x141, 0, 257, 258, 259);
+        let vmad_leg_const = vop3(0x140, 0, 240, 257, 258);
+        let vfmac = [vop1(0x001, 0, 259), vop2(0x2b, 0, 2, 257)];
+        let vfma = vop3(0x14b, 0, 257, 258, 259);
+
+        let _g = OptGuard::set(true, false);
+        let (s_mac, _) = build_and_lower_cs(&vmac);
+        assert!(
+            !s_mac.m.has_fmad(),
+            "unfused v_mac_f32 must not lower to fused FMad under opt_v2"
+        );
+        assert!(s_mac.m.has_fadd(), "v_mac_f32 must emit a separate fadd");
+
+        let (s_mad, _) = build_and_lower_cs(&vmad);
+        assert!(
+            !s_mad.m.has_fmad(),
+            "unfused v_mad_f32 must not lower to fused FMad under opt_v2"
+        );
+        assert!(s_mad.m.has_fadd(), "v_mad_f32 must emit a separate fadd");
+
+        let (s_mad_leg, _) = build_and_lower_cs(&vmad_leg_const);
+        assert!(
+            s_mad_leg.m.has_fadd(),
+            "v_mad_legacy_f32(0.5, v1, v2) must keep the add unfused (FMad(0.5, v1, +0.0) + fadd)"
+        );
+
+        // True fused instructions must still emit FMad.
+        let (s_fmac, _) = build_and_lower_cs(&vfmac);
+        assert!(s_fmac.m.has_fmad(), "v_fmac_f32 must still lower to FMad");
+        let (s_fma, _) = build_and_lower_cs(&vfma);
+        assert!(s_fma.m.has_fmad(), "v_fma_f32 must still lower to FMad");
+    }
+
+    #[test]
+    fn opt_v2_fast_legacy_mul_keeps_zero_guard_for_dynamic_operands() {
+        // Dynamic operands loaded from root constants/buffers can hold +0.0 and +Inf
+        // even when not produced by transcendentals; dropping the zero guard turns
+        // `0.0 * Inf` from +0.0 into NaN.
+        let vmul_dyn = [vop2(0x07, 0, 2, 257)];
+        let vmad_dyn = vop3(0x140, 0, 257, 258, 259);
+
+        let _g = OptGuard::set(true, true);
+        let (s_mul, _) = build_and_lower_cs(&vmul_dyn);
+        assert!(
+            s_mul.m.has_fcmp(),
+            "dynamic v_mul_legacy_f32 must retain zero guard even with fast_legacy_mul=true"
+        );
+        assert!(!s_mul.m.has_fmad());
+
+        let (s_mad, _) = build_and_lower_cs(&vmad_dyn);
+        assert!(
+            s_mad.m.has_fcmp(),
+            "dynamic v_mad_legacy_f32 must retain zero guard even with fast_legacy_mul=true"
+        );
+        assert!(
+            !s_mad.m.has_fmad(),
+            "dynamic v_mad_legacy_f32 must not lower to fused FMad"
+        );
+    }
+
+    #[test]
+    fn opt_v2_dynamic_raw_load_does_not_widen_across_wrap_boundary() {
+        // A dynamic byte offset (`offen=true`, e.g. `0xffff_fffc`) wraps per dword
+        // in the scalar baseline (`[0x7fff_ffc0, 0]`). Widening to a single mask=3
+        // `rawBufferLoad` drops the wrapped second dword at offset 0.
+        let mut dyn_body = Vec::new();
+        dyn_body.extend_from_slice(&buffer_load_dwordx2(2, 1, 12, 0, true));
+        dyn_body.push(vop2(0x1c, 0, 3, 258)); // v0 = v2 | v3
+
+        let _g = OptGuard::set(true, false);
+        let (s_dyn, _) = build_and_lower_cs_table_cbv(&dyn_body);
+        let dyn_masks = s_dyn.m.raw_load_masks();
+        assert!(
+            !dyn_masks.contains(&3),
+            "dynamic-offset table CBV dwordx2 load must not widen to mask=3 (masks={dyn_masks:?})"
+        );
+    }
+
+    #[test]
+    fn opt_v2_const_raw_span_safe_boundaries_and_widening() {
+        // Direct boundary checks for `const_raw_span_safe` and `const_placed_span_safe`.
+        assert!(const_raw_span_safe(0, 4));
+        assert!(const_raw_span_safe(0x7FFF_FFB4, 4)); // end = 0x7FFF_FFC0
+        assert!(!const_raw_span_safe(0x7FFF_FFB8, 4)); // end = 0x7FFF_FFC4 > clamp
+        assert!(!const_raw_span_safe(0x7FFF_FFC0, 2)); // end = 0x7FFF_FFC4 > clamp
+        assert!(!const_raw_span_safe(0xFFFF_FFFC, 2)); // wraps u32 to 0
+
+        assert!(const_placed_span_safe(None, 0x10, 2));
+        assert!(const_placed_span_safe(None, 0xFFBC, 2)); // last = 0xFFC0
+        assert!(!const_placed_span_safe(None, 0xFFC0, 2)); // last = 0xFFC4 > 0xFFC0
+        assert!(!const_placed_span_safe(None, 0xFFFF_FFFC, 2)); // wraps u32
+        assert!(const_placed_span_safe(Some(0), 0x7FFF_FFBC, 2)); // 0 + 0x7FFF_FFC0
+        assert!(!const_placed_span_safe(Some(0x7FFF_0000), 0xFFC0, 2)); // exceeds clamp
+
+        // BLUE guard: a constant-offset in-range table CBV `buffer_load_dwordx2`
+        // STILL widens to mask=3 when opt_v2=true and validates under dxil.dll.
+        let mut const_body = Vec::new();
+        const_body.extend_from_slice(&buffer_load_dwordx2(2, 0, 12, 16, false));
+        const_body.push(vop2(0x1c, 0, 3, 258)); // v0 = v2 | v3
+        {
+            let _g = OptGuard::set(true, false);
+            let (s_const, mut d_const) = build_and_lower_cs_table_cbv(&const_body);
+            let masks = s_const.m.raw_load_masks();
+            assert!(
+                masks.contains(&3),
+                "constant in-range table CBV dwordx2 load must still widen to mask=3 (masks={masks:?})"
+            );
+            #[cfg(windows)]
+            if let Some(path) = crate::emit::validator::Validator::default_path()
+                && let Ok(mut val) = crate::emit::validator::Validator::load(Some(&path))
+            {
+                assert!(val.validate(&mut d_const).is_ok());
+            }
+        }
+        {
+            let _g = OptGuard::set(false, false);
+            let (s_off, _) = build_and_lower_cs_table_cbv(&const_body);
+            assert!(!s_off.m.raw_load_masks().contains(&3));
         }
     }
 }
