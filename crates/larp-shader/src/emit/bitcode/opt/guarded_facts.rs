@@ -249,9 +249,14 @@ fn can_propagate(m: &Module, funcs: &[Func], effects: &[Effect], i: u32) -> bool
         {
             false
         }
+        Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, amt) => m
+            .int_k(*amt)
+            .zip(m.int_bits(inst.ty))
+            .is_some_and(|((_, k), bits)| k < u64::from(bits)),
+        Op::Cast(super::Cast::FpToSi | super::Cast::FpToUi, _) => false,
         Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Extract(..) | Op::Select(..) => true,
         Op::Call(f, _) => {
-            if effects[*f as usize] != Effect::Pure {
+            if m.class(effects, i, false) != Effect::Pure {
                 return false;
             }
             let name = funcs[*f as usize].name.as_str();
