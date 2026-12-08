@@ -250,6 +250,10 @@ pub(crate) struct Host {
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
     copy_sent: std::sync::atomic::AtomicU64,
+    /// The last `copy_fence` value covering a `CopyClass::Heap` copy on
+    /// `copy_queue` (used so `heap_scatter_send` waits only for prior fed-heap
+    /// copy-queue writes and not unrelated `Object`/`Taken`/`Pieces` DMA).
+    copy_heap_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
@@ -691,6 +695,9 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the currently unsignalled copy-queue work includes at least one
+/// `CopyClass::Heap` copy into the fed graphics heap.
+static COPIES_HAS_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
@@ -3420,6 +3427,7 @@ fn create() -> windows::core::Result<Host> {
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
+            copy_heap_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
@@ -4890,21 +4898,52 @@ fn checked_scatter_range(start_idx: usize, end_idx: usize) -> Option<(u32, u32)>
 /// overlap with 3D rendering on GPU-bound native Windows setups.
 const SCATTER_MAX_BYTES: u64 = 4096;
 
-/// Splits fed-heap `(dst_at, len)` ranges into a scatter mask: `true` only for
-/// copies with `len <= SCATTER_MAX_BYTES` whose destination range does not
-/// overlap any large (`> SCATTER_MAX_BYTES`) copy in the same submission.
-fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
-    let mut large: Vec<(u64, u64)> = ranges
+fn parse_heap_scatter(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether small fed-heap copies may route through the graphics-queue scatter
+/// compute shader (`LARP_HEAP_SCATTER=0` routes all fed-heap copies to the
+/// async `copy_queue` DMA engine, avoiding cross-queue `GRAPHICS <-> COPY`
+/// fence ping-pong once sharded coalescing collapses tiny writes).
+fn heap_scatter_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_HEAP_SCATTER").ok();
+        let on = parse_heap_scatter(raw.as_deref());
+        tracing::info!(on, "fed-heap scatter compute upload (LARP_HEAP_SCATTER; 0: copy queue DMA)");
+        on
+    })
+}
+
+/// Whether a single fed-heap copy `(at, offset, len)` satisfies all constraints
+/// of [`Host::heap_scatter_send`] (non-empty, `<= SCATTER_MAX_BYTES`, 4-byte
+/// aligned offsets/length, and 32-bit addressable in both source and dest).
+#[inline]
+fn scatter_eligible(at: u64, offset: u64, len: u64) -> bool {
+    len > 0
+        && len <= SCATTER_MAX_BYTES
+        && ((at | offset | len) & 3) == 0
+        && at.checked_add(len).is_some_and(|end| end <= u32::MAX as u64)
+        && offset.checked_add(len).is_some_and(|end| end <= u32::MAX as u64)
+}
+
+/// Splits fed-heap `(dst_at, src_offset, len)` entries into a scatter mask:
+/// `true` only for scatter-eligible copies whose destination range does not
+/// overlap any copy-queue-bound (large, unaligned, or >4 GiB) copy in the same
+/// submission.
+fn partition_scatter_copies_checked(items: &[(u64, u64, u64)]) -> Vec<bool> {
+    let mut copy_bound: Vec<(u64, u64)> = items
         .iter()
-        .filter(|&&(_, len)| len > SCATTER_MAX_BYTES)
-        .map(|&(at, len)| (at, at.saturating_add(len)))
+        .filter(|&&(at, offset, len)| !scatter_eligible(at, offset, len))
+        .map(|&(at, _, len)| (at, at.saturating_add(len)))
         .collect();
-    if large.is_empty() {
-        return vec![true; ranges.len()];
+    if copy_bound.is_empty() {
+        return vec![true; items.len()];
     }
-    large.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(large.len());
-    for (a, b) in large {
+    copy_bound.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(copy_bound.len());
+    for (a, b) in copy_bound {
         if let Some(last) = merged.last_mut()
             && a <= last.1
         {
@@ -4913,10 +4952,10 @@ fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
             merged.push((a, b));
         }
     }
-    ranges
+    items
         .iter()
-        .map(|&(at, len)| {
-            if len > SCATTER_MAX_BYTES {
+        .map(|&(at, offset, len)| {
+            if !scatter_eligible(at, offset, len) {
                 return false;
             }
             let end = at.saturating_add(len);
@@ -4924,6 +4963,15 @@ fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
             !merged.get(idx).is_some_and(|&(a, _)| a < end)
         })
         .collect()
+}
+
+/// Splits fed-heap `(dst_at, len)` ranges into a scatter mask: `true` only for
+/// scatter-eligible copies (`offset == 0`) whose destination range does not
+/// overlap any copy-queue-bound copy in the same submission.
+#[cfg(test)]
+fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
+    let items: Vec<(u64, u64, u64)> = ranges.iter().map(|&(at, len)| (at, 0, len)).collect();
+    partition_scatter_copies_checked(&items)
 }
 
 /// Determines whether another queue needs a `Wait(&scatter_fence, sent)` for
@@ -4950,7 +4998,10 @@ fn scatter_wait_needed(
 
 #[cfg(test)]
 mod scatter_range_tests {
-    use super::{MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, partition_scatter_copies, scatter_wait_needed};
+    use super::{
+        MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, parse_heap_scatter, partition_scatter_copies,
+        partition_scatter_copies_checked, scatter_wait_needed,
+    };
     use std::sync::atomic::AtomicU64;
 
     #[test]
@@ -4991,6 +5042,35 @@ mod scatter_range_tests {
         assert_eq!(checked_scatter_range(MAX_SCATTER_ENTRIES, MAX_SCATTER_ENTRIES + 1), None);
         // Inverted range -> rejected.
         assert_eq!(checked_scatter_range(5, 4), None);
+    }
+
+    #[test]
+    fn checked_partition_excludes_unaligned_zero_and_over_4gb_with_overlaps() {
+        let items = [
+            (0x1000, 0x0, 256),                     // eligible, disjoint -> scatter
+            (0x2002, 0x0, 16),                      // unaligned dst -> copy_queue
+            (0x2000, 0x40, 32),                     // aligned, overlaps unaligned [0x2002..0x2012) -> copy_queue
+            (0x3000, 0x2, 64),                      // unaligned src offset -> copy_queue
+            (0x4000, 0x0, 0),                       // zero length -> copy_queue
+            (u32::MAX as u64 - 8, 0x0, 16),         // dst > u32::MAX -> copy_queue
+            (0x5000, u32::MAX as u64 - 4, 16),      // src > u32::MAX -> copy_queue
+            (0x6000, 0x100, SCATTER_MAX_BYTES),     // eligible, disjoint -> scatter
+        ];
+        assert_eq!(
+            partition_scatter_copies_checked(&items),
+            vec![true, false, false, false, false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn parse_heap_scatter_honors_disable_and_enable_values() {
+        assert!(parse_heap_scatter(None));
+        assert!(parse_heap_scatter(Some("1")));
+        assert!(parse_heap_scatter(Some("true")));
+        assert!(!parse_heap_scatter(Some("0")));
+        assert!(!parse_heap_scatter(Some("off")));
+        assert!(!parse_heap_scatter(Some("FALSE")));
+        assert!(!parse_heap_scatter(Some(" no ")));
     }
 }
 
@@ -8831,9 +8911,9 @@ impl Host {
             // overlapping them on the copy_queue hardware DMA engine for 3D
             // overlap, while scattering only independent tiny copies (<= 4 KiB).
             let mut scatter_refs: Vec<CopyRef<'_>> = Vec::new();
-            if !heap_refs.is_empty() {
-                let ranges: Vec<(u64, u64)> = heap_refs.iter().map(|c| (c.at, c.len)).collect();
-                let mask = partition_scatter_copies(&ranges);
+            if !heap_refs.is_empty() && heap_scatter_enabled() {
+                let items: Vec<(u64, u64, u64)> = heap_refs.iter().map(|c| (c.at, c.offset, c.len)).collect();
+                let mask = partition_scatter_copies_checked(&items);
                 let scatter_n = mask.iter().filter(|&&m| m).count();
                 if scatter_n >= 64 {
                     scatter_refs.reserve(scatter_n);
@@ -8847,7 +8927,22 @@ impl Host {
                 } else {
                     copies.extend(heap_refs);
                 }
+            } else {
+                copies.extend(heap_refs);
             }
+            // Capture the fence value of any PRIOR copy-queue fed-heap work
+            // before sending this submission's disjoint `copies`. `scatter_refs`
+            // are strictly disjoint from `copies` in this submission, so scatter
+            // only needs to wait on prior fed-heap copy-queue work (never on
+            // unrelated `Object`/`Taken`/`Pieces` or this submission's copies).
+            let prev_heap_copy = if !scatter_refs.is_empty() {
+                if COPIES_HAS_HEAP.load(Ordering::Relaxed) {
+                    self.signal_copies();
+                }
+                self.copy_heap_sent.load(Ordering::Acquire)
+            } else {
+                0
+            };
             // Start copy_queue work (non-heap + large >4 KiB heap DMA) before
             // CPU scatter packing/recording so the hardware copy engine overlaps
             // concurrently and reduces behind_copies wait.
@@ -8856,7 +8951,7 @@ impl Host {
                 self.signal_copies();
                 copies.clear();
             }
-            let scattered = !scatter_refs.is_empty() && self.heap_scatter_send(number, &scatter_refs);
+            let scattered = !scatter_refs.is_empty() && self.heap_scatter_send(number, &scatter_refs, prev_heap_copy);
             if !scattered {
                 copies.extend(scatter_refs);
             } else {
@@ -9080,7 +9175,7 @@ impl Host {
     /// buffer, replacing thousands of D3D12 `CopyBufferRegion` CPU calls with
     /// a handful of `Dispatch` calls. Returns `false` to fall back to
     /// [`Host::copy_send_refs`] on the copy queue.
-    fn heap_scatter_send(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
+    fn heap_scatter_send(&self, number: u64, copies: &[CopyRef<'_>], wait_copy_fence: u64) -> bool {
         use windows::core::Interface;
         if copies.len() < 64 {
             return false;
@@ -9175,9 +9270,11 @@ impl Host {
         let mut dispatches = 0u32;
         let mut record_us = 0u64;
         let mut exec_us = 0u64;
-        // Ensure any earlier copy-queue fed-heap work (e.g. from a compute-only
-        // submission) completes before this graphics-queue scatter runs (reverse WAW).
-        self.behind_copies(crate::queues::GRAPHICS);
+        // Ensure any earlier copy-queue fed-heap work (e.g. from a previous
+        // submission) completes before this graphics-queue scatter runs
+        // (reverse WAW), without blocking on unrelated non-heap DMA or this
+        // submission's disjoint copy_queue copies.
+        self.behind_copies_up_to(crate::queues::GRAPHICS, wait_copy_fence);
         // SAFETY: `list` is open on a fresh allocator; all buffers live until submission `number` finishes.
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -9263,7 +9360,8 @@ impl Host {
         }
         // Order fallback fed-heap copies on the copy queue behind any still-
         // outstanding graphics-queue scatter dispatch (prevents cross-queue WAW).
-        if copies.iter().any(|c| matches!(c.class, CopyClass::Heap)) {
+        let has_heap = copies.iter().any(|c| matches!(c.class, CopyClass::Heap));
+        if has_heap {
             self.copies_behind_scatter();
         }
         let opt = crate::perf_flags::opt_copy_batch();
@@ -9331,6 +9429,9 @@ impl Host {
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                if has_heap {
+                    COPIES_HAS_HEAP.store(true, Ordering::Relaxed);
+                }
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
@@ -9362,6 +9463,9 @@ impl Host {
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            if has_heap {
+                COPIES_HAS_HEAP.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -9371,31 +9475,24 @@ impl Host {
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+            let had_heap = COPIES_HAS_HEAP.swap(false, Ordering::Relaxed);
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            if had_heap {
+                self.copy_heap_sent.store(value, Ordering::Release);
+            }
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Host queue `queue` runs nothing sent to it from here on before the
-    /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
-    /// the copy queue's fence signalled behind what it was sent since its
-    /// last signal, and a wait on the queue for that value, unless the
-    /// queue was told to wait for that much before or the fence has reached
-    /// it. Counted ([`COPY_WAITS`]) where the queue was not behind it yet.
-    /// Called under the submission lock, as [`Host::copy_send`] is; taken
-    /// under the lock of [`Host::copy_waited`], so that whatever any thread
-    /// sends to the queue after it returns is behind the copies.
-    fn behind_copies(&self, queue: usize) {
-        if queue == crate::queues::COMPUTE {
-            self.compute_behind_scatter();
+    fn behind_copies_up_to(&self, queue: usize, value: u64) {
+        if value == 0 {
+            return;
         }
-        self.signal_copies();
-        let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
             return;
@@ -9413,6 +9510,24 @@ impl Host {
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+    }
+
+    /// Host queue `queue` runs nothing sent to it from here on before the
+    /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
+    /// the copy queue's fence signalled behind what it was sent since its
+    /// last signal, and a wait on the queue for that value, unless the
+    /// queue was told to wait for that much before or the fence has reached
+    /// it. Counted ([`COPY_WAITS`]) where the queue was not behind it yet.
+    /// Called under the submission lock, as [`Host::copy_send`] is; taken
+    /// under the lock of [`Host::copy_waited`], so that whatever any thread
+    /// sends to the queue after it returns is behind the copies.
+    fn behind_copies(&self, queue: usize) {
+        if queue == crate::queues::COMPUTE {
+            self.compute_behind_scatter();
+        }
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        self.behind_copies_up_to(queue, value);
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
