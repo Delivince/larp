@@ -92,7 +92,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
@@ -1319,6 +1321,7 @@ struct Presenting {
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
+    event: HANDLE,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -1360,7 +1363,33 @@ unsafe impl Sync for NgxFeature {}
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
 /// Told when [`Presenting::waiting`] gains a picture.
+fn pacer_wake_event() -> Option<HANDLE> {
+    static WAKE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    (*WAKE.get_or_init(|| {
+        unsafe { CreateEventW(None, false, false, None) }
+            .ok()
+            .map(|h| h.0 as usize)
+    }))
+    .map(|raw| HANDLE(raw as *mut std::ffi::c_void))
+}
+
+fn wake_pacer() {
+    if let Some(wake) = pacer_wake_event() {
+        unsafe {
+            let _ = SetEvent(wake);
+        }
+    }
+}
+
 static WAITING: Condvar = Condvar::new();
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        if !self.event.is_invalid() {
+            unsafe { let _ = CloseHandle(self.event); }
+        }
+    }
+}
 
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
@@ -1386,6 +1415,7 @@ impl Presenting {
             window,
             fence,
             sent: 0,
+            event,
             lists: Vec::new(),
             pictures: None,
             feature: None,
@@ -1563,7 +1593,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let record = |list: &ID3D12GraphicsCommandList| {
+        let mut record = |list: &ID3D12GraphicsCommandList| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -2852,6 +2882,8 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    let fence_event = unsafe { CreateEventW(None, false, false, None) }.ok();
+    let wake_event = pacer_wake_event();
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut() {
