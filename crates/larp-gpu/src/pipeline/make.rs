@@ -586,6 +586,15 @@ impl SystemCommit {
     fn headroom(&self) -> u64 {
         self.limit.saturating_sub(self.used)
     }
+}
+
+/// Windows' commit headroom (limit less charge) in bytes, `None` when it
+/// cannot be read (`crate::shader_warm` waits on it).
+pub(crate) fn commit_headroom() -> Option<u64> {
+    SystemCommit::sample().map(|c| c.headroom())
+}
+
+impl SystemCommit {
 
     fn report(&self, threshold: u64, phase: &str) {
         let used_mib = self.used >> 20;
@@ -1970,7 +1979,7 @@ fn worker_count() -> (usize, usize) {
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,

@@ -23,8 +23,13 @@
 //! A pass that finished leaves a mark named by all a translation depends
 //! on (the translator's sources and settings, the host's limits, this
 //! executable and the archive): the runs after it, with nothing changed,
-//! do not read the archive again. `LARP_SHADER_WARM=0` turns it off; a
-//! number sets its threads.
+//! do not read the archive again.
+//!
+//! Off unless asked for (`LARP_SHADER_WARM`): each thread holds a
+//! translation's buffers, so the threads are capped by installed RAM
+//! ([`default_threads_for`]) and wait while Windows' commit headroom is
+//! under [`LOW_COMMIT_HEADROOM`], rather than push a low-RAM PC into its
+//! page file.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -45,24 +50,62 @@ pub fn use_archive(archive: PathBuf, marks: PathBuf) {
     let _ = ARCHIVE.set((archive, marks));
 }
 
-/// `LARP_SHADER_WARM`: `0` or `off` for none; a number of threads; unset,
-/// a quarter of the logical processors, 1 to 4.
+/// `LARP_SHADER_WARM`: unset, `0` or `off` for none (the default); `on`
+/// for [`default_threads`]; a number of threads.
 fn threads() -> usize {
-    threads_from(std::env::var("LARP_SHADER_WARM").ok().as_deref(), default_threads())
+    threads_from(std::env::var("LARP_SHADER_WARM").ok().as_deref(), default_threads)
 }
 
-/// [`threads`] for the variable's value, `default` when unset or unread.
-fn threads_from(value: Option<&str>, default: usize) -> usize {
+/// [`threads`] for the variable's value; `default` is asked only for `on`.
+/// Anything unread is off.
+fn threads_from(value: Option<&str>, default: impl FnOnce() -> usize) -> usize {
     match value.map(str::trim) {
-        Some("0" | "off") => 0,
-        Some(v) => v.parse().unwrap_or(default),
-        None => default,
+        Some("on" | "auto") => default(),
+        Some(v) => v.parse().unwrap_or(0),
+        None => 0,
     }
 }
 
 fn default_threads() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    (logical / 4).clamp(1, 4)
+    default_threads_for(logical, crate::pipeline::total_ram_gib())
+}
+
+/// A quarter of the logical processors, 1 to 4, and no more than the RAM
+/// allows: 1 up to 16 GiB (or unknown), 2 up to 32 GiB, 4 above.
+fn default_threads_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    let by_ram = match ram_gib {
+        Some(gb) if gb > 32 => 4,
+        Some(gb) if gb > 16 => 2,
+        _ => 1,
+    };
+    (logical / 4).clamp(1, 4).min(by_ram)
+}
+
+/// Below this much Windows commit headroom the threads wait before their
+/// next shader: the same floor resident pipelines keep
+/// (`pipeline::make`'s drawn-pipeline guard).
+const LOW_COMMIT_HEADROOM: u64 = 4 << 30;
+
+/// How long a thread sleeps between looks at the headroom.
+const HEADROOM_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a thread may start its next shader at this headroom (`None`:
+/// unread, not a reason to stop).
+fn headroom_allows(headroom: Option<u64>) -> bool {
+    headroom.is_none_or(|h| h >= LOW_COMMIT_HEADROOM)
+}
+
+/// Waits until the headroom allows the next shader; counts the waits.
+fn wait_for_headroom(waits: &AtomicUsize) {
+    let mut waited = false;
+    while !headroom_allows(crate::pipeline::commit_headroom()) {
+        if !waited {
+            waited = true;
+            waits.fetch_add(1, Ordering::Relaxed);
+        }
+        std::thread::sleep(HEADROOM_RECHECK);
+    }
 }
 
 /// Starts the pass on a thread of its own, once.
@@ -74,7 +117,7 @@ pub(crate) fn start() {
         };
         let threads = threads();
         if threads == 0 {
-            tracing::info!("shader warm: off (LARP_SHADER_WARM)");
+            tracing::info!("shader warm: off (LARP_SHADER_WARM=on to turn it on)");
             return;
         }
         let spawned = std::thread::Builder::new()
@@ -126,7 +169,11 @@ fn run(archive: &Path, marks: &Path, threads: usize) {
                 .name(format!("larp-shader-warm-{i}"))
                 .spawn_scoped(s, || {
                     lowest_priority();
-                    while let Some(r) = records.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    loop {
+                        wait_for_headroom(&counts.headroom_waits);
+                        let Some(r) = records.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
                         warm(r, &listed, &counts, &failures);
                     }
                 });
@@ -145,6 +192,7 @@ fn run(archive: &Path, marks: &Path, threads: usize) {
         quad_mask_variants = get(&counts.quads),
         quad_mask_unsupported = get(&counts.quads_unsupported),
         retry,
+        headroom_waits = get(&counts.headroom_waits),
         threads,
         s = began.elapsed().as_secs(),
         "shader warm: every shader of the archive is translated"
@@ -174,6 +222,8 @@ struct Counts {
     quads: AtomicUsize,
     quads_unsupported: AtomicUsize,
     retry: AtomicUsize,
+    /// Times a thread waited for commit headroom ([`wait_for_headroom`]).
+    headroom_waits: AtomicUsize,
 }
 
 /// Why a translation through the cache failed. The cache's error is text,
@@ -367,18 +417,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn threads_from_reads_off_counts_and_falls_back() {
-        assert_eq!(threads_from(None, 3), 3);
-        assert_eq!(threads_from(Some("0"), 3), 0);
-        assert_eq!(threads_from(Some(" off "), 3), 0);
-        assert_eq!(threads_from(Some("6"), 3), 6);
-        assert_eq!(threads_from(Some("lots"), 3), 3);
-        assert_eq!(threads_from(Some(""), 3), 3);
+    fn off_unless_asked_for() {
+        let three = || 3;
+        assert_eq!(threads_from(None, three), 0);
+        assert_eq!(threads_from(Some("0"), three), 0);
+        assert_eq!(threads_from(Some(" off "), three), 0);
+        assert_eq!(threads_from(Some("lots"), three), 0);
+        assert_eq!(threads_from(Some(""), three), 0);
+        assert_eq!(threads_from(Some(" on "), three), 3);
+        assert_eq!(threads_from(Some("auto"), three), 3);
+        assert_eq!(threads_from(Some("6"), three), 6);
     }
 
     #[test]
-    fn default_threads_is_one_to_four() {
-        assert!((1..=4).contains(&default_threads()));
+    fn default_threads_are_capped_by_ram() {
+        // 16 logical: 4 by the processors.
+        assert_eq!(default_threads_for(16, Some(15)), 1);
+        assert_eq!(default_threads_for(16, None), 1);
+        assert_eq!(default_threads_for(16, Some(31)), 2);
+        assert_eq!(default_threads_for(16, Some(63)), 4);
+        // Never more than the processors' share, never none.
+        assert_eq!(default_threads_for(4, Some(63)), 1);
+        assert_eq!(default_threads_for(1, Some(63)), 1);
+        assert_eq!(default_threads_for(64, Some(128)), 4);
+    }
+
+    #[test]
+    fn low_commit_headroom_holds_the_next_shader() {
+        assert!(headroom_allows(None));
+        assert!(headroom_allows(Some(LOW_COMMIT_HEADROOM)));
+        assert!(!headroom_allows(Some(LOW_COMMIT_HEADROOM - 1)));
+        assert!(!headroom_allows(Some(0)));
     }
 
     #[test]

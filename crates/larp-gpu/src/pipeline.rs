@@ -950,6 +950,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) use created::listed_containers;
+pub(crate) use make::{commit_headroom, total_ram_gib};
 pub(crate) mod host;
 mod make;
 mod manifest;
