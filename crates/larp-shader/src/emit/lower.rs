@@ -5043,6 +5043,53 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
+    /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
+    /// to nearest. With `a = ma * 2^i` and `r = mr * 2^j` (24-bit mantissas, the hidden bit
+    /// set), `ma * mr` is near 2^46 or 2^47, both multiples of 2^32, so its low 32 bits
+    /// taken as signed are `d`, the product's distance from that power of two, exactly. One
+    /// ULP of `r` moves `d` by `ma`, and `r` is the rounded reciprocal where `|2d| < ma`
+    /// (never equal: `1 / a` is not a midpoint). A first pass steps up to
+    /// [`RCP_STEPS`]`[0]` ULPs by comparing `2d` with `ma`, `3ma`, `5ma`, ...; a second
+    /// takes the steps that crossing a power of two (where the ULP halves) can leave. `a`
+    /// outside exponents 1..=252 (zero, denormals, infinities, NaN, and those whose
+    /// reciprocal is denormal or overflows) keeps the quotient as it is
+    /// ([`rcp_rounded_bits`] is the same on the CPU).
+    fn rcp_rounded(&mut self, a: V, r: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ab = self.as_int(a);
+        let r0 = self.as_int(r);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let (zero, one, k23, k255) = (k(self, 0), k(self, 1), k(self, 23), k(self, 255));
+        let ma = self.s.m.bin(c, Bin::And, ab, frac);
+        let ma = self.s.m.bin(c, Bin::Or, ma, hidden);
+        let e = self.s.m.bin(c, Bin::LShr, ab, k23);
+        let e = self.s.m.bin(c, Bin::And, e, k255);
+        let e1 = self.s.m.bin(c, Bin::Sub, e, one);
+        let k251 = k(self, 251);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, k251);
+        let mut rb = r0;
+        for steps in RCP_STEPS {
+            let mr = self.s.m.bin(c, Bin::And, rb, frac);
+            let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+            let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+            let d2 = self.s.m.bin(c, Bin::Shl, d, one);
+            for j in 0..steps {
+                let odd = k(self, 2 * j + 1);
+                let t = self.s.m.bin(c, Bin::Mul, ma, odd);
+                let nt = self.s.m.bin(c, Bin::Sub, zero, t);
+                let high = self.s.m.cmp(c, pred::SGT, d2, t);
+                let down = self.s.m.select(c, high, one, zero);
+                rb = self.s.m.bin(c, Bin::Sub, rb, down);
+                let low = self.s.m.cmp(c, pred::SLT, d2, nt);
+                let up = self.s.m.select(c, low, one, zero);
+                rb = self.s.m.bin(c, Bin::Add, rb, up);
+            }
+        }
+        let rb = self.s.m.select(c, normal, rb, r0);
+        self.as_float(rb)
+    }
+
     fn f16_narrow(&mut self, f: V) -> V {
         let rtz = self.mode16 == Some(3);
         self.f16_bits(f, rtz)
@@ -10696,10 +10743,14 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The host's f32 divide is not exact (D3D allows 2.5 ULP; NVIDIA's `1/x` is
+                // off by one ULP for some x), so its quotient is corrected to the rounded
+                // reciprocal ([`Self::rcp_rounded`]): the title takes `ceil(w * rcp(w / 2))`
+                // for a scale of 2, which one ULP high makes 3 (1/984 at a 1968 wide render).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.rcp_rounded(a, r);
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -15366,6 +15417,84 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
                 && !data.is_some_and(|d| operand_has_reg(d, r))
         }),
         _ => false,
+    }
+}
+
+/// The ULPs [`Lower::rcp_rounded`]'s passes can each step: the host's quotient is off by at
+/// most 2.5 ULP of `1 / a` (D3D's bound), which below a power of two is 5 of the quotient's
+/// own, and the second pass mends what the first leaves after crossing one.
+const RCP_STEPS: [u32; 2] = [3, 2];
+
+/// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
+#[cfg(test)]
+fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
+    let e = a >> 23 & 0xFF;
+    if !(1..=252).contains(&e) {
+        return r;
+    }
+    let ma = a & 0x7F_FFFF | 0x80_0000;
+    let mut rb = r;
+    for steps in RCP_STEPS {
+        let mr = rb & 0x7F_FFFF | 0x80_0000;
+        let d2 = (ma.wrapping_mul(mr) << 1) as i32;
+        for j in 0..steps {
+            let t = ma.wrapping_mul(2 * j + 1) as i32;
+            rb = rb.wrapping_sub(u32::from(d2 > t)).wrapping_add(u32::from(d2 < -t));
+        }
+    }
+    rb
+}
+
+#[cfg(test)]
+mod rcp_tests {
+    use super::rcp_rounded_bits;
+
+    /// The rounded reciprocal, through f64: rounding twice is exact here (53 bits are more
+    /// than twice 24 and two).
+    fn rounded(a: f32) -> u32 {
+        ((1.0 / f64::from(a)) as f32).to_bits()
+    }
+
+    #[test]
+    fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
+        // The widths that went wrong (984: a 1968 wide render) and their neighbours, powers
+        // of two and their neighbours (where the reciprocal's ULP changes), the ends of the
+        // range, and a spread of others.
+        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
+        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
+        values.extend([f32::MIN_POSITIVE, f32::MIN_POSITIVE * 1.5, 2.0f32.powi(125) * 1.7]);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let e = 1 + x % 252;
+            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
+        }
+        for a in values {
+            let want = rounded(a);
+            // Every normal quotient within 2.5 ULP of `1 / a`, the ULP taken at `1 / a`
+            // (below a power of two that is half the one above, so up to 5 bit steps).
+            let exact = 1.0 / f64::from(a);
+            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+            for off in -6i32..=6 {
+                let r = want.wrapping_add_signed(off);
+                let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
+                }
+            }
+        }
+        assert_eq!(rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409), 0x3A85_3408);
+        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
+    }
+
+    #[test]
+    fn zero_denormals_infinities_and_nans_keep_the_quotient() {
+        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NAN, 2.0f32.powi(126), f32::MAX] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
+        }
     }
 }
 
