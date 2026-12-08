@@ -1110,6 +1110,7 @@ impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
+        self.used = true;
         self.release();
         self.built.layout = 0;
         for h in &mut self.history {
@@ -1119,6 +1120,7 @@ impl SlotTable {
     }
 
     fn select_layout(&mut self, layout: u64) {
+        self.used = true;
         if self.built.layout == layout {
             self.built.prior = self.built.made;
             self.built.made = false;

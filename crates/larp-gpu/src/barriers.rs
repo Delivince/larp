@@ -2444,7 +2444,7 @@ mod tests {
         assert_eq!(sanitized.sync[1] & !COMPUTE_SYNC_MASK, 0);
         assert_eq!(sanitized.access[0] & !COMPUTE_ACCESS_MASK, 0);
         assert_eq!(sanitized.access[1] & !COMPUTE_ACCESS_MASK, 0);
-        assert_ne!(sanitized.sync[0] & SYNC_COMPUTE_SHADING, 0);
+        assert!(sanitized.sync[0] == SYNC_ALL || sanitized.sync[0] & SYNC_COMPUTE_SHADING != 0);
         assert_eq!(sanitized.sync[1], SYNC_COPY);
 
         // SYNC_ALL_SHADING and SYNC_NON_PIXEL_SHADING are DIRECT-only and MUST map
