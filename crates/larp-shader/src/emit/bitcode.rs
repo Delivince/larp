@@ -1824,3 +1824,264 @@ mod bin_flags_tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) struct RayQuerySim {
+    pub proceed_true_steps: u32,
+    pub committed_status: i32,
+    pub committed_t: f32,
+    pub proceed_calls: u32,
+    pub abort_calls: u32,
+    pub trace: Vec<String>,
+    pub aborted: bool,
+}
+
+#[cfg(test)]
+impl Module {
+    /// Evaluates a straight-line SSA `i1` expression emitted in tests (covering constants,
+    /// bitcasts, bitwise `And`, `OLE`/`IULT` compares, and `dx.op.binary.f32` `FMax`).
+    pub(crate) fn eval_i1(&self, value: V) -> bool {
+        fn eval_u32(m: &Module, v: V) -> u32 {
+            match v {
+                V::Const(i) => match m.consts[i as usize].1 {
+                    Const::Int(x) => x as u32,
+                    Const::Float(bits) => bits,
+                    ref other => panic!("eval_i1: unexpected constant {other:?}"),
+                },
+                V::Inst(i) => match &m.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => eval_u32(m, *inner),
+                    Op::Bin(Bin::And, a, b) => eval_u32(m, *a) & eval_u32(m, *b),
+                    Op::Cmp(p, a, b) => {
+                        let (lhs, rhs) = (eval_u32(m, *a), eval_u32(m, *b));
+                        let ok = match *p {
+                            pred::IULT => lhs < rhs,
+                            pred::OLE => f32::from_bits(lhs) <= f32::from_bits(rhs),
+                            other => panic!("eval_i1: unexpected predicate {other}"),
+                        };
+                        u32::from(ok)
+                    }
+                    Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.binary.f32" => {
+                        assert_eq!(m.int_value(args[0]), Some(35), "eval_i1: unexpected binary opcode");
+                        let (a, b) = (f32::from_bits(eval_u32(m, args[1])), f32::from_bits(eval_u32(m, args[2])));
+                        a.max(b).to_bits()
+                    }
+                    other => panic!("eval_i1: unexpected op {other:?}"),
+                },
+                other => panic!("eval_i1: unexpected value {other:?}"),
+            }
+        }
+        (eval_u32(self, value) & 1) != 0
+    }
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub(crate) fn block_calls(&self, block: usize) -> Vec<(V, &str, Option<i64>, &[V])> {
+        self.blocks[block]
+            .body
+            .iter()
+            .filter_map(|&idx| match &self.insts[idx as usize].op {
+                Op::Call(f, args) => Some((
+                    V::Inst(idx),
+                    self.funcs[*f as usize].name.as_str(),
+                    args.first().and_then(|&a| self.int_value(a)),
+                    args.as_slice(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn block_phi_incoming(&self, block: usize) -> Vec<(V, Vec<(V, usize)>)> {
+        self.blocks[block]
+            .phis
+            .iter()
+            .filter_map(|&idx| match &self.insts[idx as usize].op {
+                Op::Phi(incoming) => Some((V::Inst(idx), incoming.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn cmp_info(&self, v: V) -> Option<(u8, V, V)> {
+        let V::Inst(idx) = v else { return None };
+        match self.insts[idx as usize].op {
+            Op::Cmp(p, a, b) => Some((p, a, b)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bin_info(&self, v: V) -> Option<(Bin, V, V)> {
+        let V::Inst(idx) = v else { return None };
+        match self.insts[idx as usize].op {
+            Op::Bin(op, a, b) => Some((op, a, b)),
+            _ => None,
+        }
+    }
+
+    /// Interprets a ray-query CFG from `entry` until `stop_block` (after evaluating its phis)
+    /// or `Term::Ret`, mocking `dx.op.rayQuery_*` intrinsics via `sim`.
+    pub(crate) fn exec_ray_query_cfg(
+        &self,
+        entry: usize,
+        stop_block: Option<usize>,
+        sim: &mut RayQuerySim,
+    ) -> HashMap<V, u32> {
+        let resolve = |env: &HashMap<V, u32>, v: V| -> u32 {
+            match v {
+                V::Const(i) => match self.consts[i as usize].1 {
+                    Const::Int(x) => x as u32,
+                    Const::Float(bits) => bits,
+                    ref other => panic!("exec_ray_query_cfg: unexpected constant {other:?}"),
+                },
+                V::Inst(_) => *env
+                    .get(&v)
+                    .unwrap_or_else(|| panic!("exec_ray_query_cfg: unread SSA value {v:?}")),
+                other => panic!("exec_ray_query_cfg: unexpected value {other:?}"),
+            }
+        };
+
+        let mut env = HashMap::new();
+        let mut cur = entry;
+        let mut prev: Option<usize> = None;
+        let mut rq_id: Option<u32> = None;
+
+        for _ in 0..500_000 {
+            if !self.blocks[cur].phis.is_empty() {
+                let pred_block = prev.expect("exec_ray_query_cfg: phi in entry block");
+                let mut phi_vals = Vec::with_capacity(self.blocks[cur].phis.len());
+                for &p in &self.blocks[cur].phis {
+                    let Op::Phi(ref incoming) = self.insts[p as usize].op else {
+                        panic!("exec_ray_query_cfg: non-phi in phis list");
+                    };
+                    let &(val, _) = incoming
+                        .iter()
+                        .find(|&&(_, from)| from == pred_block)
+                        .unwrap_or_else(|| {
+                            panic!("exec_ray_query_cfg: missing phi edge from {pred_block} into {cur}")
+                        });
+                    phi_vals.push((V::Inst(p), resolve(&env, val)));
+                }
+                for (k, v) in phi_vals {
+                    env.insert(k, v);
+                }
+            }
+            if Some(cur) == stop_block {
+                return env;
+            }
+            for &idx in &self.blocks[cur].body {
+                let inst = &self.insts[idx as usize];
+                let val = match &inst.op {
+                    Op::Cast(Cast::Bitcast, inner) => Some(resolve(&env, *inner)),
+                    Op::Bin(op, a, b) => {
+                        let (lhs, rhs) = (resolve(&env, *a), resolve(&env, *b));
+                        let r = match *op {
+                            Bin::Add => lhs.wrapping_add(rhs),
+                            Bin::And => lhs & rhs,
+                            other => panic!("exec_ray_query_cfg: unexpected binop {other:?}"),
+                        };
+                        Some(r)
+                    }
+                    Op::Cmp(p, a, b) => {
+                        let (lhs, rhs) = (resolve(&env, *a), resolve(&env, *b));
+                        let ok = match *p {
+                            pred::IULT => lhs < rhs,
+                            pred::SLT => (lhs as i32) < (rhs as i32),
+                            pred::EQ => lhs == rhs,
+                            pred::NE => lhs != rhs,
+                            pred::OLE => f32::from_bits(lhs) <= f32::from_bits(rhs),
+                            other => panic!("exec_ray_query_cfg: unexpected predicate {other}"),
+                        };
+                        Some(u32::from(ok))
+                    }
+                    Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
+                        "dx.op.createHandleFromBinding" | "dx.op.annotateHandle" => Some(0),
+                        "dx.op.binary.f32" => {
+                            assert_eq!(self.int_value(args[0]), Some(35));
+                            let (a, b) = (
+                                f32::from_bits(resolve(&env, args[1])),
+                                f32::from_bits(resolve(&env, args[2])),
+                            );
+                            Some(a.max(b).to_bits())
+                        }
+                        "dx.op.allocateRayQuery" => {
+                            assert_eq!(self.int_value(args[0]), Some(178));
+                            sim.trace.push("allocateRayQuery".into());
+                            let id = 0xDEAD_0001;
+                            rq_id = Some(id);
+                            Some(id)
+                        }
+                        "dx.op.rayQuery_TraceRayInline" => {
+                            assert_eq!(self.int_value(args[0]), Some(179));
+                            assert_eq!(Some(resolve(&env, args[1])), rq_id);
+                            sim.aborted = false;
+                            sim.trace.push("rayQuery_TraceRayInline".into());
+                            None
+                        }
+                        "dx.op.rayQuery_Proceed.i1" => {
+                            assert_eq!(self.int_value(args[0]), Some(180));
+                            assert_eq!(Some(resolve(&env, args[1])), rq_id);
+                            sim.proceed_calls += 1;
+                            sim.trace.push("rayQuery_Proceed.i1".into());
+                            let more = !sim.aborted && sim.proceed_calls <= sim.proceed_true_steps;
+                            Some(u32::from(more))
+                        }
+                        "dx.op.rayQuery_Abort" => {
+                            assert_eq!(self.int_value(args[0]), Some(181));
+                            assert_eq!(Some(resolve(&env, args[1])), rq_id);
+                            sim.aborted = true;
+                            sim.abort_calls += 1;
+                            sim.trace.push("rayQuery_Abort".into());
+                            None
+                        }
+                        "dx.op.rayQuery_CommitNonOpaqueTriangleHit" => {
+                            assert_eq!(self.int_value(args[0]), Some(182));
+                            assert_eq!(Some(resolve(&env, args[1])), rq_id);
+                            sim.committed_status = 1;
+                            sim.trace.push("rayQuery_CommitNonOpaqueTriangleHit".into());
+                            None
+                        }
+                        "dx.op.rayQuery_StateScalar.i32" => {
+                            let op = self.int_value(args[0]).expect("StateScalar i32 opcode");
+                            assert_eq!(Some(resolve(&env, args[1])), rq_id);
+                            sim.trace.push(format!("rayQuery_StateScalar.i32({op})"));
+                            match op {
+                                184 => Some(sim.committed_status as u32),
+                                other => panic!("exec_ray_query_cfg: unexpected i32 StateScalar op {other}"),
+                            }
+                        }
+                        "dx.op.rayQuery_StateScalar.f32" => {
+                            let op = self.int_value(args[0]).expect("StateScalar f32 opcode");
+                            assert_eq!(Some(resolve(&env, args[1])), rq_id);
+                            sim.trace.push(format!("rayQuery_StateScalar.f32({op})"));
+                            match op {
+                                200 => Some(sim.committed_t.to_bits()),
+                                other => panic!("exec_ray_query_cfg: unexpected f32 StateScalar op {other}"),
+                            }
+                        }
+                        other => panic!("exec_ray_query_cfg: unexpected call {other}"),
+                    },
+                    other => panic!("exec_ray_query_cfg: unexpected op {other:?}"),
+                };
+                if let Some(v) = val {
+                    env.insert(V::Inst(idx), v);
+                }
+            }
+            match self.blocks[cur].term {
+                Some(Term::Br(t)) => {
+                    prev = Some(cur);
+                    cur = t;
+                }
+                Some(Term::CondBr(c, t, f)) => {
+                    let cond = (resolve(&env, c) & 1) != 0;
+                    prev = Some(cur);
+                    cur = if cond { t } else { f };
+                }
+                Some(Term::Ret) => return env,
+                None => panic!("exec_ray_query_cfg: unterminated block {cur}"),
+            }
+        }
+        panic!("exec_ray_query_cfg: exceeded step limit");
+    }
+}

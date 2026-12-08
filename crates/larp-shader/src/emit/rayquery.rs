@@ -29,8 +29,23 @@
 //! ```
 
 use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
-use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
+use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
+
+/// Emergency TDR guard on `rayQuery_Proceed` iterations per `body: None` query.
+///
+/// All `body: None` sites in [`sites`] carry `FORCE_OPAQUE` and `emit_ray_query` adds
+/// [`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`], so hardware DXR traversal resolves opaque
+/// triangles inside a single `rayQuery_Proceed` call (`<= 1` step on normal scenes).
+/// `65_536` (16x above the original `4_096` guard) gives generous headroom past the
+/// title's `0xfffe` / `65_535`-step software traversal ceiling (`sites/table.rs`
+/// `LaserLightShadowRaytracing`) while breaking pathological driver/BLAS hang loops
+/// before Windows TDR (`2s`). Reaching the limit emits `rayQuery_Abort` and still
+/// reads `CommittedStatus` / `CommittedRayT` in `done` rather than forcing a miss:
+/// under the DXIL RayQuery contract, `rayQuery_Abort` halts traversal while
+/// preserving any triangle hit already committed (`COMMITTED_TRIANGLE_HIT` = `1`),
+/// whereas an uncommitted query keeps `COMMITTED_NOTHING` (`0`, clean miss).
+const RAY_PROCEED_LIMIT: u32 = 65_536;
 
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`0x200`): all BLASes built by
 /// `larp-gpu::rt` contain triangle geometry only (no procedural AABBs), so
@@ -118,43 +133,25 @@ impl<'a> Lower<'a> {
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
         let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
-        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
-        let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
-        let (trace, walk, done, join) =
-            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
-        let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        self.s.m.terminate(trace, Term::Br(walk));
-        // Every candidate is an opaque triangle: nothing to decide between the steps.
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
-        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
-        // (COMMITTED_TRIANGLE_HIT)
-        let one = self.s.m.i32(1);
-        let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+        let (hit, t, join) = emit_ray_query(
+            &mut self.s,
+            self.cur,
+            handle,
+            site.flags,
+            site.mask,
+            tmin,
+            tmax,
+            origin,
+            direction,
+            site.needs_t(),
+        );
         self.cur = join;
-        let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
-        let mut values = vec![(phi, fls)];
+        let mut values = vec![(hit, fls)];
         if let Some(t) = t {
-            let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
-            values.push((phi_t, no_t));
+            values.push((t, no_t));
         }
         let out = self.end_guarded(gate, &values);
         Ok(Traced { hit: out[0], t: t.map(|_| out[1]) })
@@ -196,15 +193,11 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
-        let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
-        }
-        valid
+    /// Whether the ray is valid: `tmin`, `origin`, and `direction` are finite,
+    /// `tmax` is non-NaN and not `-Inf`, and `max(tmin, 0.0) <= tmax` (allowing
+    /// `TMax = +Inf` and `TMin == TMax` per DXR), returning `(valid, clamped_tmin)`.
+    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+        emit_ray_valid(&mut self.s, self.cur, tmin, tmax, origin, direction)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -235,7 +228,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -379,7 +372,6 @@ impl<'a> Lower<'a> {
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
-        let void = self.s.t.void;
         let guard = self.guard(b, i)?;
         let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
         let d = self.i32_of(d)?;
@@ -394,13 +386,10 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(c, Bin::And, g, yes),
             None => yes,
         };
-        let (commit, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(yes, commit, join));
-        self.s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
+        let (commit, join) = emit_ray_commit(&mut self.s, c, rq, yes, site.flags);
         if sites::counted() {
             self.body_count(commit, s, 2);
         }
-        self.s.m.terminate(commit, Term::Br(join));
         self.cur = join;
         Ok(())
     }
@@ -533,5 +522,499 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+/// Emits an inline opaque-only ray query in `block`, returning `(hit, t, join)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_ray_query(
+    s: &mut Shader,
+    block: usize,
+    handle: V,
+    flags: u32,
+    mask: u32,
+    tmin: V,
+    tmax: V,
+    origin: [V; 3],
+    direction: [V; 3],
+    needs_t: bool,
+) -> (V, Option<V>, usize) {
+    let (i1, i32t, f32t, void) = (s.t.i1, s.t.i32, s.t.f32, s.t.void);
+    let fls = s.m.bool(false);
+    let no_t = s.m.f32(0);
+    let (valid, tmin) = emit_ray_valid(s, block, tmin, tmax, origin, direction);
+    let (trace, walk, check, abort, done, join) = (
+        s.m.new_block(),
+        s.m.new_block(),
+        s.m.new_block(),
+        s.m.new_block(),
+        s.m.new_block(),
+        s.m.new_block(),
+    );
+    s.m.terminate(block, Term::CondBr(valid, trace, join));
+    let flags = s.m.i32(flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+    let rq = s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+    let mask = s.m.i32(mask);
+    let mut args = vec![rq, handle, flags, mask];
+    args.extend(origin);
+    args.push(tmin);
+    args.extend(direction);
+    args.push(tmax);
+    s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+    s.m.terminate(trace, Term::Br(walk));
+    // Every candidate is an opaque triangle: nothing to decide between the steps.
+    let iter = s.m.phi(walk, i32t);
+    let zero = s.m.i32(0);
+    let one = s.m.i32(1);
+    let limit = s.m.i32(RAY_PROCEED_LIMIT);
+    let next = s.m.bin(walk, Bin::Add, iter, one);
+    let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+    s.m.terminate(walk, Term::CondBr(more, check, done));
+    let below = s.m.cmp(check, pred::IULT, next, limit);
+    s.m.terminate(check, Term::CondBr(below, walk, abort));
+    s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+    s.m.terminate(abort, Term::Br(done));
+    s.m.set_phi(iter, vec![(zero, trace), (next, check)]);
+    // Per the DXIL RayQuery spec contract, `rayQuery_Abort` (181) stops further traversal
+    // while keeping committed hit state intact: `done` reads `CommittedStatus` (`184`,
+    // `COMMITTED_TRIANGLE_HIT = 1`) and `CommittedRayT` (`200`) safely after abort so any
+    // already-committed hit is preserved rather than forced into a synthetic miss.
+    let status = s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+    // (COMMITTED_TRIANGLE_HIT)
+    let hit = s.m.cmp(done, pred::EQ, status, one);
+    // (CommittedRayT)
+    let t = needs_t.then(|| s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+    s.m.terminate(done, Term::Br(join));
+    let phi = s.m.phi(join, i1);
+    s.m.set_phi(phi, vec![(hit, done), (fls, block)]);
+    let phi_t = t.map(|t| {
+        let phi_t = s.m.phi(join, f32t);
+        s.m.set_phi(phi_t, vec![(t, done), (no_t, block)]);
+        phi_t
+    });
+    (phi, phi_t, join)
+}
+
+/// Emits the conditional non-opaque triangle commit in `block`, plus `rayQuery_Abort`
+/// when `ACCEPT_FIRST_HIT_AND_END_SEARCH` is set in `flags`. Returns `(commit_block, join_block)`.
+fn emit_ray_commit(s: &mut Shader, block: usize, rq: V, yes: V, flags: u32) -> (usize, usize) {
+    let void = s.t.void;
+    let (commit, join) = (s.m.new_block(), s.m.new_block());
+    s.m.terminate(block, Term::CondBr(yes, commit, join));
+    s.op(commit, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
+    if flags & sites::ACCEPT_FIRST_HIT_AND_END_SEARCH != 0 {
+        s.op(commit, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+    }
+    s.m.terminate(commit, Term::Br(join));
+    (commit, join)
+}
+
+/// Whether an f32 value is finite (neither NaN nor +/-Inf), tested in integer
+/// arithmetic so host drivers cannot fold it away under fast-math.
+fn emit_is_finite_f32(s: &mut Shader, block: usize, f: V) -> V {
+    let bits = s.m.cast(block, Cast::Bitcast, f, s.t.i32);
+    let mask = s.m.i32(0x7FFF_FFFF);
+    let abs = s.m.bin(block, Bin::And, bits, mask);
+    let inf = s.m.i32(0x7F80_0000);
+    s.m.cmp(block, pred::IULT, abs, inf)
+}
+
+/// Emits ray-validity checks in `block`: `tmin`, `origin`, and `direction` must be
+/// finite (not NaN/Inf) and `max(tmin, 0.0) <= tmax` (accepting `tmax = +Inf` and
+/// `tmin == tmax`, rejecting `tmax = NaN` or `tmax = -Inf`), returning `(valid, clamped_tmin)`.
+fn emit_ray_valid(s: &mut Shader, block: usize, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+    let zero = s.m.f32(0);
+    let t0 = s.op(block, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[tmin, zero]);
+    // Ordered `<=`: rejects NaN / -Inf `tmax`, while preserving `+Inf` `tmax` and `tmin == tmax`.
+    let mut valid = s.m.cmp(block, pred::OLE, t0, tmax);
+    for &v in [tmin].iter().chain(&origin).chain(&direction) {
+        let finite = emit_is_finite_f32(s, block, v);
+        valid = s.m.bin(block, Bin::And, valid, finite);
+    }
+    (valid, t0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::RayQuerySim;
+
+    fn eval_valid(tmin: f32, tmax: f32, origin: [f32; 3], direction: [f32; 3]) -> bool {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let tmin = s.m.f32(tmin.to_bits());
+        let tmax = s.m.f32(tmax.to_bits());
+        let origin = origin.map(|x| s.m.f32(x.to_bits()));
+        let direction = direction.map(|x| s.m.f32(x.to_bits()));
+        let (valid, _) = emit_ray_valid(&mut s, b, tmin, tmax, origin, direction);
+        s.m.eval_i1(valid)
+    }
+
+    fn build_query_shader(
+        flags: u32,
+        tmin: f32,
+        tmax: f32,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        needs_t: bool,
+    ) -> (Shader, V, Option<V>, usize) {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let handle = s.rtas_handle(SLOT_RTAS);
+        let tmin = s.m.f32(tmin.to_bits());
+        let tmax = s.m.f32(tmax.to_bits());
+        let origin = origin.map(|x| s.m.f32(x.to_bits()));
+        let direction = direction.map(|x| s.m.f32(x.to_bits()));
+        let (hit, t, join) = emit_ray_query(
+            &mut s,
+            b,
+            handle,
+            flags,
+            0xFF,
+            tmin,
+            tmax,
+            origin,
+            direction,
+            needs_t,
+        );
+        s.m.terminate(join, Term::Ret);
+        (s, hit, t, join)
+    }
+
+    fn build_commit_shader(flags: u32, commit_yes: bool) -> (Shader, usize, usize, V) {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let rtas = s.rtas_handle(SLOT_RTAS);
+        let fval = s.m.i32(flags);
+        let rq = s.op(b, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[fval]);
+        let zero = s.m.f32(0);
+        let one = s.m.f32(1.0f32.to_bits());
+        let mask = s.m.i32(0xFF);
+        s.op(
+            b,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            s.t.void,
+            179,
+            &[rq, rtas, fval, mask, zero, zero, zero, zero, zero, zero, one, one],
+        );
+        let yes = s.m.bool(commit_yes);
+        let (commit, join) = emit_ray_commit(&mut s, b, rq, yes, flags);
+        s.m.terminate(join, Term::Ret);
+        (s, commit, join, rq)
+    }
+
+    fn sim(proceed_true_steps: u32, committed_status: i32, committed_t: f32) -> RayQuerySim {
+        RayQuerySim {
+            proceed_true_steps,
+            committed_status,
+            committed_t,
+            proceed_calls: 0,
+            abort_calls: 0,
+            trace: Vec::new(),
+            aborted: false,
+        }
+    }
+
+    #[test]
+    fn ray_valid_allows_pos_inf_tmax_and_equal_bounds_while_rejecting_non_finite_rays() {
+        let o = [0.0, 1.0, 2.0];
+        let d = [0.0, 0.0, 1.0];
+
+        assert!(eval_valid(0.01, 100.0, o, d));
+        assert!(eval_valid(0.01, f32::INFINITY, o, d));
+        assert!(eval_valid(1.0, 1.0, o, d));
+        assert!(eval_valid(0.0, 0.0, o, d));
+        assert!(eval_valid(-1.0, 0.0, o, d));
+
+        assert!(!eval_valid(0.01, f32::NEG_INFINITY, o, d));
+        assert!(!eval_valid(0.01, f32::NAN, o, d));
+        assert!(!eval_valid(2.0, 1.0, o, d));
+        assert!(!eval_valid(-2.0, -1.0, o, d));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!eval_valid(bad, 10.0, o, d));
+            for i in 0..3 {
+                let mut bo = o;
+                bo[i] = bad;
+                assert!(!eval_valid(0.01, 10.0, bo, d));
+                let mut bd = d;
+                bd[i] = bad;
+                assert!(!eval_valid(0.01, 10.0, o, bd));
+            }
+        }
+    }
+
+    #[test]
+    fn ray_query_proceed_loop_aborts_after_limit_and_reads_committed_state() {
+        let (s, hit, t, join) = build_query_shader(
+            0x1 | sites::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            0.01,
+            100.0,
+            [0.0, 1.0, 2.0],
+            [0.0, 0.0, 1.0],
+            true,
+        );
+
+        let walk = (0..s.m.block_count())
+            .find(|&b| s.m.block_calls(b).iter().any(|c| c.1 == "dx.op.rayQuery_Proceed.i1"))
+            .expect("walk block");
+        let walk_calls = s.m.block_calls(walk);
+        assert_eq!(walk_calls.len(), 1);
+        let (more, _, proceed_op, proceed_args) = walk_calls[0];
+        assert_eq!(proceed_op, Some(180));
+        let rq = proceed_args[1];
+
+        let Some(Term::CondBr(walk_cond, check, done)) = s.m.term(walk) else {
+            panic!("expected walk CondBr");
+        };
+        assert_eq!(walk_cond, more);
+
+        let walk_phis = s.m.block_phi_incoming(walk);
+        assert_eq!(walk_phis.len(), 1);
+        let (iter, ref incoming) = walk_phis[0];
+        let &(init_v, _trace_b) = incoming.iter().find(|&&(_, b)| b != check).expect("trace phi edge");
+        let &(next_v, back_b) = incoming.iter().find(|&&(_, b)| b == check).expect("check phi edge");
+        assert_eq!(s.m.int_value(init_v), Some(0));
+        assert_eq!(back_b, check);
+        let Some((Bin::Add, add_lhs, add_rhs)) = s.m.bin_info(next_v) else {
+            panic!("expected iter + 1");
+        };
+        assert_eq!(add_lhs, iter);
+        assert_eq!(s.m.int_value(add_rhs), Some(1));
+
+        let Some(Term::CondBr(below, loop_target, abort)) = s.m.term(check) else {
+            panic!("expected check CondBr");
+        };
+        assert_eq!(loop_target, walk);
+        assert_ne!(abort, done);
+        let Some((cmp_pred, cmp_lhs, limit_v)) = s.m.cmp_info(below) else {
+            panic!("expected loop limit compare");
+        };
+        assert_eq!(cmp_pred, pred::IULT);
+        assert_eq!(cmp_lhs, next_v);
+        assert_eq!(s.m.int_value(limit_v), Some(i64::from(RAY_PROCEED_LIMIT)));
+
+        let abort_calls = s.m.block_calls(abort);
+        assert_eq!(abort_calls.len(), 1);
+        assert_eq!(abort_calls[0].1, "dx.op.rayQuery_Abort");
+        assert_eq!(abort_calls[0].2, Some(181));
+        assert_eq!(abort_calls[0].3[1], rq);
+        assert!(matches!(s.m.term(abort), Some(Term::Br(target)) if target == done));
+
+        let done_calls = s.m.block_calls(done);
+        assert_eq!(done_calls.len(), 2);
+        assert_eq!(done_calls[0].1, "dx.op.rayQuery_StateScalar.i32");
+        assert_eq!(done_calls[0].2, Some(184));
+        assert_eq!(done_calls[0].3[1], rq);
+        assert_eq!(done_calls[1].1, "dx.op.rayQuery_StateScalar.f32");
+        assert_eq!(done_calls[1].2, Some(200));
+        assert_eq!(done_calls[1].3[1], rq);
+        assert!(matches!(s.m.term(done), Some(Term::Br(target)) if target == join));
+
+        let join_phis = s.m.block_phi_incoming(join);
+        let (_, hit_inc) = join_phis.iter().find(|p| p.0 == hit).expect("hit phi in join");
+        let &(hit_from_done, _) = hit_inc.iter().find(|&&(_, b)| b == done).expect("done hit edge");
+        let Some((hit_pred, hit_lhs, hit_rhs)) = s.m.cmp_info(hit_from_done) else {
+            panic!("expected status == 1 compare in done");
+        };
+        assert_eq!(hit_pred, pred::EQ);
+        assert_eq!(hit_lhs, done_calls[0].0);
+        assert_eq!(s.m.int_value(hit_rhs), Some(1));
+
+        // Normal exit right at RAY_PROCEED_LIMIT calls (Proceed returns false on the limit-th call).
+        let mut at_limit = sim(RAY_PROCEED_LIMIT - 1, 1, 17.25);
+        let env = s.m.exec_ray_query_cfg(s.entry, Some(join), &mut at_limit);
+        assert_eq!(at_limit.proceed_calls, RAY_PROCEED_LIMIT);
+        assert_eq!(at_limit.abort_calls, 0);
+        assert!(!at_limit.aborted);
+        assert_eq!(env.get(&hit).copied(), Some(1));
+        assert_eq!(env.get(&t.expect("t output")).copied().map(f32::from_bits), Some(17.25));
+        assert_eq!(
+            &at_limit.trace[at_limit.trace.len() - 3..],
+            &[
+                "rayQuery_Proceed.i1",
+                "rayQuery_StateScalar.i32(184)",
+                "rayQuery_StateScalar.f32(200)",
+            ]
+        );
+
+        // Reaching limit+1 emits rayQuery_Abort and still reads CommittedStatus/CommittedRayT in done.
+        let mut over_limit_hit = sim(RAY_PROCEED_LIMIT, 1, 17.25);
+        let env = s.m.exec_ray_query_cfg(s.entry, Some(join), &mut over_limit_hit);
+        assert_eq!(over_limit_hit.proceed_calls, RAY_PROCEED_LIMIT);
+        assert_eq!(over_limit_hit.abort_calls, 1);
+        assert!(over_limit_hit.aborted);
+        assert_eq!(env.get(&hit).copied(), Some(1));
+        assert_eq!(env.get(&t.expect("t output")).copied().map(f32::from_bits), Some(17.25));
+        assert_eq!(
+            &over_limit_hit.trace[over_limit_hit.trace.len() - 4..],
+            &[
+                "rayQuery_Proceed.i1",
+                "rayQuery_Abort",
+                "rayQuery_StateScalar.i32(184)",
+                "rayQuery_StateScalar.f32(200)",
+            ]
+        );
+
+        // Uncommitted query aborted at limit+1 evaluates to a clean miss in done.
+        let mut over_limit_miss = sim(RAY_PROCEED_LIMIT, 0, 0.0);
+        let env = s.m.exec_ray_query_cfg(s.entry, Some(join), &mut over_limit_miss);
+        assert_eq!(over_limit_miss.proceed_calls, RAY_PROCEED_LIMIT);
+        assert_eq!(over_limit_miss.abort_calls, 1);
+        assert_eq!(env.get(&hit).copied(), Some(0));
+
+        // Non-finite ray skips TraceRayInline, Proceed, and Abort altogether.
+        let (bad_s, bad_hit, bad_t, bad_join) = build_query_shader(
+            0x1,
+            0.01,
+            f32::NAN,
+            [0.0, 1.0, 2.0],
+            [0.0, 0.0, 1.0],
+            true,
+        );
+        let mut bad_sim = sim(0, 1, 17.25);
+        let env = bad_s.m.exec_ray_query_cfg(bad_s.entry, Some(bad_join), &mut bad_sim);
+        assert_eq!(bad_sim.proceed_calls, 0);
+        assert_eq!(bad_sim.abort_calls, 0);
+        assert!(bad_sim.trace.is_empty());
+        assert_eq!(env.get(&bad_hit).copied(), Some(0));
+        assert_eq!(env.get(&bad_t.expect("t output")).copied(), Some(0));
+
+        // When `needs_t` is false, `done` emits only CommittedStatus (184) and skips CommittedRayT (200).
+        let (no_t_s, no_t_hit, no_t_val, no_t_join) = build_query_shader(
+            0x1,
+            0.01,
+            100.0,
+            [0.0, 1.0, 2.0],
+            [0.0, 0.0, 1.0],
+            false,
+        );
+        assert!(no_t_val.is_none());
+        let mut no_t_sim = sim(RAY_PROCEED_LIMIT, 1, 0.0);
+        let env = no_t_s.m.exec_ray_query_cfg(no_t_s.entry, Some(no_t_join), &mut no_t_sim);
+        assert_eq!(env.get(&no_t_hit).copied(), Some(1));
+        assert!(!no_t_sim.trace.iter().any(|call| call == "rayQuery_StateScalar.f32(200)"));
+    }
+
+    #[test]
+    fn ray_commit_abort_follows_accept_first_hit_flag() {
+        let (with_flag, commit_yes_blk, join_yes, rq_yes) =
+            build_commit_shader(sites::ACCEPT_FIRST_HIT_AND_END_SEARCH, true);
+        let calls_with_flag = with_flag.m.block_calls(commit_yes_blk);
+        assert_eq!(calls_with_flag.len(), 2);
+        assert_eq!(calls_with_flag[0].1, "dx.op.rayQuery_CommitNonOpaqueTriangleHit");
+        assert_eq!(calls_with_flag[0].2, Some(182));
+        assert_eq!(calls_with_flag[0].3[1], rq_yes);
+        assert_eq!(calls_with_flag[1].1, "dx.op.rayQuery_Abort");
+        assert_eq!(calls_with_flag[1].2, Some(181));
+        assert_eq!(calls_with_flag[1].3[1], rq_yes);
+        assert!(matches!(with_flag.m.term(commit_yes_blk), Some(Term::Br(t)) if t == join_yes));
+
+        let mut run_yes = sim(0, 0, 0.0);
+        with_flag.m.exec_ray_query_cfg(with_flag.entry, Some(join_yes), &mut run_yes);
+        assert_eq!(run_yes.abort_calls, 1);
+        assert!(run_yes.aborted);
+        assert_eq!(run_yes.committed_status, 1);
+        assert_eq!(
+            &run_yes.trace[..],
+            &[
+                "allocateRayQuery",
+                "rayQuery_TraceRayInline",
+                "rayQuery_CommitNonOpaqueTriangleHit",
+                "rayQuery_Abort",
+            ]
+        );
+
+        let (with_flag_skip, _, join_skip, _) =
+            build_commit_shader(sites::ACCEPT_FIRST_HIT_AND_END_SEARCH, false);
+        let mut run_skip = sim(0, 0, 0.0);
+        with_flag_skip.m.exec_ray_query_cfg(with_flag_skip.entry, Some(join_skip), &mut run_skip);
+        assert_eq!(run_skip.abort_calls, 0);
+        assert!(!run_skip.aborted);
+        assert_eq!(run_skip.committed_status, 0);
+
+        for other_flags in [0u32, 0x10] {
+            let (without_flag, commit_blk, join_no, rq_no) = build_commit_shader(other_flags, true);
+            let calls_without_flag = without_flag.m.block_calls(commit_blk);
+            assert_eq!(calls_without_flag.len(), 1);
+            assert_eq!(calls_without_flag[0].1, "dx.op.rayQuery_CommitNonOpaqueTriangleHit");
+            assert_eq!(calls_without_flag[0].2, Some(182));
+            assert_eq!(calls_without_flag[0].3[1], rq_no);
+            assert!(matches!(without_flag.m.term(commit_blk), Some(Term::Br(t)) if t == join_no));
+            for b in 0..without_flag.m.block_count() {
+                assert!(
+                    without_flag.m.block_calls(b).iter().all(|c| c.1 != "dx.op.rayQuery_Abort"),
+                    "unexpected rayQuery_Abort for flags {other_flags:#x}"
+                );
+            }
+
+            let mut run_no = sim(0, 0, 0.0);
+            without_flag.m.exec_ray_query_cfg(without_flag.entry, Some(join_no), &mut run_no);
+            assert_eq!(run_no.abort_calls, 0);
+            assert!(!run_no.aborted);
+            assert_eq!(run_no.committed_status, 1);
+            assert_eq!(
+                &run_no.trace[..],
+                &[
+                    "allocateRayQuery",
+                    "rayQuery_TraceRayInline",
+                    "rayQuery_CommitNonOpaqueTriangleHit",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn ray_query_emits_valid_dxil_container() {
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let b = s.entry;
+        let rtas = s.rtas_handle(SLOT_RTAS);
+        let srv = s.root_srv_handle(0);
+        let uav = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let sixteen = s.m.i32(16);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(0xF);
+        let align = s.m.i32(4);
+        let l0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, zero, undef, mask, align]);
+        let l1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, sixteen, undef, mask, align]);
+        let tmin = s.m.extract(b, l0, 0);
+        let tmax = s.m.extract(b, l0, 1);
+        let origin = [s.m.extract(b, l0, 2), s.m.extract(b, l0, 3), s.m.extract(b, l1, 0)];
+        let direction = [s.m.extract(b, l1, 1), s.m.extract(b, l1, 2), s.m.extract(b, l1, 3)];
+        let (hit, t, join) = emit_ray_query(
+            &mut s,
+            b,
+            rtas,
+            0x1 | sites::ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            0xFF,
+            tmin,
+            tmax,
+            origin,
+            direction,
+            true,
+        );
+        let hit_i32 = s.m.cast(join, Cast::ZExt, hit, s.t.i32);
+        let t_i32 = s.m.cast(join, Cast::Bitcast, t.expect("needs_t"), s.t.i32);
+        s.op(
+            join,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, zero, undef, hit_i32, t_i32, zero, zero, mask, align],
+        );
+        s.m.terminate(join, Term::Ret);
+        let dxil = s.finish();
+        assert!(dxil.starts_with(b"DXBC"));
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = dxil;
+            v.validate(&mut copy).expect("ray_query DXIL validation failed");
+        }
     }
 }
