@@ -2081,16 +2081,55 @@ impl Shadow {
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
+    /// zeroed, that no CPU maps but the direct feed (below), placed over a host heap of its own
     /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
     /// everything that binds, views or keeps a copy works on it unchanged:
     /// nothing refreshes it, guards it, compares it or copies it back
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    ///
+    /// With the direct feed (`crate::heapfeed::direct_wanted`) the host heap
+    /// is a GPU upload heap and the copy's buffer is mapped once: the
+    /// mapping comes back beside the copy, for the feed alone (written,
+    /// never read). The copy's own CPU pointer stays null as without it.
+    fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<crate::heapfeed::Mapped>)> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let pool = crate::hostmem::Pool::FedHeap;
+        let direct = if crate::heapfeed::direct_wanted(host.card_mapped_kind()) {
+            host.uav_buffer_in_heap_of(pool, size, LEAD, D3D12_HEAP_TYPE_GPU_UPLOAD).and_then(|(buffer, heap)| {
+                let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: a live buffer of a CPU-mappable heap; an empty
+                // read range: the CPU reads none of it.
+                let mapped = unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at)) };
+                let made = mapped.is_ok().then(|| {
+                    // The mapping is undone by whoever holds it last
+                    // (`crate::heapfeed::Mapped`), before the buffer goes.
+                    let owner = buffer.clone();
+                    // SAFETY: the buffer mapped above, unmapped once.
+                    let unmap: Box<dyn FnOnce() + Send> = Box::new(move || unsafe { owner.Unmap(0, None) });
+                    crate::heapfeed::Mapped::new(at.cast(), size as usize, unmap)
+                });
+                match made.flatten() {
+                    Some(m) => Some((buffer, heap, m)),
+                    None => {
+                        tracing::warn!("the fed graphics heap: its GPU upload buffer could not be mapped; fed through copies");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let (buffer, heap, mapped) = match direct {
+            Some((buffer, heap, m)) => (buffer, heap, Some(m)),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(pool, size, LEAD)?;
+                (buffer, heap, None)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2099,7 +2138,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
-        Some(shadow)
+        Some((shadow, mapped))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -4659,9 +4698,12 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    let (fed, mapped) = match Shadow::fed_copy(from, to - from) {
+        Some((fed, mapped)) => (Some(Arc::new(fed)), mapped),
+        None => (None, None),
+    };
     if let Some(fed) = &fed
-        && crate::heapfeed::fill(fed)
+        && crate::heapfeed::fill(fed, mapped)
     {
         return Some(fed.clone());
     }

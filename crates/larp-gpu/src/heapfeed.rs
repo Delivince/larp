@@ -24,6 +24,18 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
+//! The direct feed, `LARP_FEED_DIRECT=1` (off by default), where the host
+//! has D3D12 GPU upload heaps: the card buffer is placed in one and mapped
+//! once, and each announcement writes the title's bytes straight into it on
+//! the caller's thread ([`written`]): no upload memory, nothing queued,
+//! nothing copied at the submission, and no lock of the feed's. Writes over
+//! the same bytes are kept apart by striped locks and fenced before those
+//! are let go; the card's own ranges are held from the cut through the
+//! writes. The title's own rule, that it rewrites a range only once the
+//! work reading it is done, is what the copies relied on as well (their
+//! copy queue does not wait for earlier lists either). Without GPU upload
+//! heaps the feed copies as described above.
+//!
 //! Diagnostics builds, `LARP_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
 //! at each flip ([`flipped`]) compares title memory with it over the heap's
@@ -51,7 +63,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -600,8 +612,10 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, a piece cut
-    // for this range alone, written only by this thread.
+    // SAFETY: `dst` is `len` bytes no one else writes meanwhile: upload
+    // memory of ours under the feed's lock or a shard's, or, with the direct
+    // feed, the mapped card buffer under the stripes of the range
+    // ([`direct_write`]), which every writer of those bytes takes.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -1486,9 +1500,15 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+///
+/// `mapped`: the card buffer mapped for the direct feed ([`Mapped`]); the
+/// whole range is then written straight into it ([`fill_direct`]).
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    if let Some(mapped) = mapped.filter(|m| m.len >= end - start) {
+        return fill_direct(shadow, start, end, mapped);
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -1706,6 +1726,11 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // The direct feed: straight into the card buffer, no lock of the feed's.
+    if let Some(base) = direct() {
+        written_direct(address, end, event, base);
+        return;
+    }
     if written_sharded(address, end, len, event) {
         return;
     }
@@ -1719,6 +1744,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut pending: Vec<Pending> = Vec::new();
     loop {
         let mut feed = feed();
+        // The direct feed began while this waited for the lock (it begins
+        // under it, [`fill_direct`]): nothing is queued from now on, or a
+        // copy sent at the next submission would put these bytes over later
+        // ones written straight.
+        if let Some(base) = direct() {
+            drop(feed);
+            drop(made);
+            written_direct(at, end, event, base);
+            return;
+        }
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -1815,6 +1850,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         }
     }
     CARDS_OWN_ANY.store(!joined.is_empty(), Ordering::Release);
+    // The direct feed's set first, with its own lock let go before the
+    // feed's is taken (the direct feed takes them in the other order).
+    DIRECT_CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()).clone_from(&joined);
     feed().cards_own = joined;
 }
 
@@ -2833,6 +2871,288 @@ fn lie_line(frames: f64) {
         c[9],
         c[0] + c[9],
     );
+}
+
+/// The direct feed's switch, `LARP_FEED_DIRECT`: `1`, `on`, `true` or `yes`
+/// (case and surrounding whitespace ignored) turn it on; anything else, or
+/// unset, leaves it off.
+fn direct_switch(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
+    })
+}
+
+/// Whether the direct feed is asked for (`LARP_FEED_DIRECT`, off by
+/// default), read once.
+fn direct_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| direct_switch(std::env::var("LARP_FEED_DIRECT").ok().as_deref()))
+}
+
+/// Whether the direct feed is taken, given whether it is asked for and how
+/// the host gives card memory the CPU maps: only over D3D12 GPU upload
+/// heaps. NVAPI CPU-visible VRAM is not used for it (the fed heap is
+/// large, and BAR1 is shared with everything else that maps card memory);
+/// without GPU upload heaps the feed copies as it always has.
+fn direct_chosen(asked: bool, kind: Option<crate::host::CardMapped>) -> bool {
+    asked && kind == Some(crate::host::CardMapped::GpuUpload)
+}
+
+/// Whether the fed heap's card buffer is to be made over a GPU upload heap
+/// and mapped for the direct feed (`crate::shadow`'s `fed_copy`); `kind`:
+/// `Host::card_mapped_kind`. Says once why not, when asked for.
+pub(crate) fn direct_wanted(kind: Option<crate::host::CardMapped>) -> bool {
+    let asked = direct_asked();
+    let chosen = direct_chosen(asked, kind);
+    if asked && !chosen {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "the fed graphics heap: LARP_FEED_DIRECT asked for, but the host has no D3D12 GPU upload heaps; fed through copies"
+            )
+        });
+    }
+    chosen
+}
+
+/// The fed heap's card buffer mapped for the direct feed: `len` bytes at
+/// `at`, the heap's first byte at `at` (`crate::shadow`'s `fed_copy`). The
+/// memory is write-combined card memory: written, never read.
+///
+/// It owns the mapping: dropped, it unmaps the buffer (`unmap`), so a
+/// mapping the direct feed does not take (another fill came first, or it is
+/// too small) is undone before its buffer goes. The direct feed keeps the
+/// one it takes for the run ([`Mapped::keep`]).
+pub(crate) struct Mapped {
+    at: usize,
+    len: usize,
+    unmap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Mapped {
+    /// The mapping at `at`, undone by `unmap`. A null mapping is undone at
+    /// once and `None` comes back.
+    pub(crate) fn new(at: *mut u8, len: usize, unmap: Box<dyn FnOnce() + Send>) -> Option<Mapped> {
+        if at.is_null() {
+            unmap();
+            return None;
+        }
+        Some(Mapped { at: at as usize, len, unmap: Some(unmap) })
+    }
+
+    /// The mapping stays for the run: its address, with nothing to undo
+    /// when this goes.
+    fn keep(mut self) -> usize {
+        self.unmap = None;
+        self.at
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.unmap.take() {
+            unmap();
+        }
+    }
+}
+
+/// The mapped card buffer's address once the direct feed has begun
+/// ([`fill_direct`]); 0 before, or without it. Set once, under the feed's
+/// lock, after [`RANGE`].
+static DIRECT: AtomicUsize = AtomicUsize::new(0);
+
+fn direct() -> Option<usize> {
+    match DIRECT.load(Ordering::Acquire) {
+        0 => None,
+        at => Some(at),
+    }
+}
+
+/// [`Feed::cards_own`] for the direct feed, which takes no lock of the
+/// feed's ([`cards_own`] sets both). An announcement holds it for reading
+/// from its cut through its writes, so a flip that makes a range the card's
+/// waits until bytes already cut for it are written.
+static DIRECT_CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// The direct feed's locks: one per [`STRIPE_BYTES`] of the heap, modulo
+/// their number. A write takes those its range meets in ascending order
+/// ([`stripes`]), so two writes over the same bytes never interleave and
+/// the later one's bytes, taken later, are the ones left.
+static STRIPES: [Mutex<()>; STRIPE_COUNT] = [const { Mutex::new(()) }; STRIPE_COUNT];
+const STRIPE_COUNT: usize = 256;
+const STRIPE_SHIFT: u32 = 16;
+#[cfg(test)]
+const STRIPE_BYTES: usize = 1 << STRIPE_SHIFT;
+
+/// The stripes heap offsets `[a, b)` meet (`a < b`), as a set of
+/// [`STRIPE_COUNT`] bits.
+fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
+    let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
+    if last - first + 1 >= STRIPE_COUNT {
+        return [!0; STRIPE_COUNT / 64];
+    }
+    let mut set = [0u64; STRIPE_COUNT / 64];
+    for g in first..=last {
+        let i = g % STRIPE_COUNT;
+        set[i / 64] |= 1 << (i % 64);
+    }
+    set
+}
+
+/// The stripes of a set, in ascending order.
+fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
+    set.into_iter().enumerate().flat_map(|(w, mut bits)| {
+        std::iter::from_fn(move || {
+            (bits != 0).then(|| {
+                let i = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                w * 64 + i
+            })
+        })
+    })
+}
+
+/// Stores to write-combined memory out of the core's buffers before what
+/// follows: [`direct_write`] lets its stripes go after it, so another
+/// writer's bytes over the same range cannot land first, and the title's
+/// next submission finds them in card memory.
+#[inline]
+fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is part of x86-64. (On the pinned toolchain the
+    // intrinsic is still `unsafe` to call: E0133 without the block.)
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Heap offsets `[a, b)` of the mapped card buffer at `base` written by
+/// `write` (given the address of `a` in the mapping), whole and forward,
+/// under the range's stripes, and fenced before they are let go.
+fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
+    // Most pieces meet one or two stripes: their guards stay on the stack,
+    // and only a piece over more than four allocates.
+    let mut few: [Option<std::sync::MutexGuard<'static, ()>>; 4] = [const { None }; 4];
+    let mut many = Vec::new();
+    for (n, i) in stripe_order(stripes(a, b)).enumerate() {
+        let guard = STRIPES[i].lock().unwrap_or_else(|e| e.into_inner());
+        match few.get_mut(n) {
+            Some(slot) => *slot = Some(guard),
+            None => many.push(guard),
+        }
+    }
+    write((base + a) as *mut u8);
+    store_fence();
+    drop(many);
+    drop(few);
+}
+
+/// The first fill with the direct feed: the heap's whole range `[start,
+/// end)` written straight into the mapped card buffer, under the feed's
+/// lock; then the direct feed begins ([`DIRECT`], set under the same lock
+/// after [`RANGE`]). An announcement that took the lock before is dropped
+/// (the fill reads after it); one that takes it after writes straight
+/// ([`written`]). False if another fill came first.
+fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -> bool {
+    let mut feed = feed();
+    if feed.heap.is_some() {
+        return false;
+    }
+    let dst = mapped.at as *mut u8;
+    // With the check: taken into the model, and from there into the card
+    // buffer (not read back).
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        let mut model = vec![0; end - start];
+        take(start, model.as_mut_ptr(), end - start);
+        // SAFETY: the mapping holds the heap's range (`fill`); apart from
+        // the model.
+        unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), dst, end - start) };
+        feed.model = Some(model);
+    }
+    #[cfg(feature = "diagnostics")]
+    let modelled = feed.model.is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let modelled = false;
+    if !modelled {
+        take(start, dst, end - start);
+    }
+    store_fence();
+    feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+    let _ = FED.set(shadow.clone());
+    RANGE[0].store(start as u64, Ordering::Release);
+    RANGE[1].store(end as u64, Ordering::Release);
+    let megabytes = mapped.len >> 20;
+    DIRECT.store(mapped.keep(), Ordering::Release);
+    drop(feed);
+    tracing::info!(
+        "the title's graphics heap {start:#x}+{:#x}: one buffer in a GPU upload heap, {} MB, written straight from title \
+         memory at the title's announcements (LARP_FEED_DIRECT); nothing queued, nothing copied at submissions",
+        end - start,
+        megabytes
+    );
+    true
+}
+
+/// [`written`] with the direct feed: title bytes `[address, end)`, cut to
+/// the heap's range and without the card's own ranges, written straight
+/// into the mapped card buffer at `base` ([`direct_write`]), with no lock
+/// of the feed's but with the diagnostics check (`LARP_HEAP_CHECK`), whose
+/// model and follow-ups it keeps.
+fn written_direct(address: usize, end: usize, event: Event, base: usize) {
+    let heap = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    written_direct_in(address, end, event, base, heap, &DIRECT_CARDS_OWN);
+}
+
+/// [`written_direct`] over the heap `(hs, he)` with the card's own ranges
+/// in `cards` ([`CARDS_OWN`]; a test passes its own).
+fn written_direct_in(
+    address: usize,
+    end: usize,
+    event: Event,
+    base: usize,
+    (hs, he): (usize, usize),
+    cards: &std::sync::RwLock<Vec<(usize, usize)>>,
+) {
+    let (from, to) = (address.max(hs), end.min(he));
+    if from >= to {
+        return;
+    }
+    // Held over the cut and the writes ([`CARDS_OWN`]).
+    let own = cards.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let mut checked = if check_on() { Some(feed()) } else { None };
+    let mut kept = 0;
+    for (a, b) in outside(from, to, &own) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(Feed { model: Some(model), follow, .. }) = checked.as_deref_mut() {
+            let beside = &mut model[a - hs..b - hs];
+            take(a, beside.as_mut_ptr(), b - a);
+            // SAFETY: the mapping holds the heap's range; `[a, b)` lies in
+            // it, apart from the model.
+            direct_write(base, a - hs, b - hs, |dst| unsafe {
+                std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, b - a)
+            });
+            follow.stated(a, b, event, model, hs);
+            kept += b - a;
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (b - a) as u64);
+            continue;
+        }
+        direct_write(base, a - hs, b - hs, |dst| take(a, dst, b - a));
+        kept += b - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (b - a) as u64);
+    }
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+    #[cfg(feature = "diagnostics")]
+    drop(checked);
+    drop(own);
 }
 
 /// Whether copies wait for a submission ([`send`]).
@@ -4082,5 +4402,224 @@ mod tests {
             panic!("read_gap must never be called for sharded coalescing (at={gap_at}, len={})", dst.len());
         });
         assert_eq!(buf1, vec![0x55; 16]);
+    }
+
+    #[test]
+    fn direct_switch_is_off_unless_asked() {
+        assert!(!direct_switch(None));
+        for off in ["", "0", "off", "false", "no", "2", "direct"] {
+            assert!(!direct_switch(Some(off)), "{off:?} should leave it off");
+        }
+        for on in ["1", "on", "ON", "true", "Yes", " 1 ", "\t1\r\n"] {
+            assert!(direct_switch(Some(on)), "{on:?} should turn it on");
+        }
+    }
+
+    #[test]
+    fn direct_feed_only_over_gpu_upload_heaps() {
+        use crate::host::CardMapped;
+        assert!(direct_chosen(true, Some(CardMapped::GpuUpload)));
+        assert!(!direct_chosen(true, Some(CardMapped::Cvv)));
+        assert!(!direct_chosen(true, None));
+        assert!(!direct_chosen(false, Some(CardMapped::GpuUpload)));
+        assert!(!direct_chosen(false, None));
+    }
+
+    #[test]
+    fn mapped_refuses_a_null_mapping() {
+        use std::sync::atomic::AtomicU32;
+        static UNMAPS: AtomicU32 = AtomicU32::new(0);
+        let unmap = || -> Box<dyn FnOnce() + Send> { Box::new(|| { UNMAPS.fetch_add(1, Ordering::Relaxed); }) };
+        // A null mapping: undone at once, none given.
+        assert!(Mapped::new(std::ptr::null_mut(), 1 << 20, unmap()).is_none());
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
+        let mut byte = 0u8;
+        let m = Mapped::new(&mut byte, 1, unmap()).expect("a mapping");
+        assert_eq!((m.at, m.len), (&raw mut byte as usize, 1));
+    }
+
+    #[test]
+    fn a_mapping_not_taken_is_undone_and_a_kept_one_is_not() {
+        use std::sync::atomic::AtomicU32;
+        static UNMAPS: AtomicU32 = AtomicU32::new(0);
+        let unmap = || -> Box<dyn FnOnce() + Send> { Box::new(|| { UNMAPS.fetch_add(1, Ordering::Relaxed); }) };
+        let mut bytes = [0u8; 2];
+        // Not taken (another fill came first, or too small): undone when dropped.
+        drop(Mapped::new(&mut bytes[0], 1, unmap()).expect("a mapping"));
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
+        // Kept by the direct feed: its address, and never undone.
+        let kept = Mapped::new(&mut bytes[1], 1, unmap()).expect("a mapping").keep();
+        assert_eq!(kept, &raw mut bytes[1] as usize);
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
+    }
+
+    fn listed(a: usize, b: usize) -> Vec<usize> {
+        stripe_order(stripes(a, b)).collect()
+    }
+
+    #[test]
+    fn stripes_cover_the_range_in_ascending_order() {
+        let s = STRIPE_BYTES;
+        assert_eq!(listed(0, 1), [0]);
+        assert_eq!(listed(0, s), [0]);
+        assert_eq!(listed(s - 1, s + 1), [0, 1]);
+        assert_eq!(listed(3 * s + 5, 5 * s), [3, 4]);
+        // Past the last stripe the count wraps: still ascending, no repeats.
+        assert_eq!(listed((STRIPE_COUNT - 1) * s, (STRIPE_COUNT + 1) * s), [0, STRIPE_COUNT - 1]);
+        assert_eq!(listed(STRIPE_COUNT * s + 7, STRIPE_COUNT * s + 8), [0]);
+    }
+
+    #[test]
+    fn a_range_of_every_stripe_takes_each_once() {
+        let s = STRIPE_BYTES;
+        let all: Vec<usize> = (0..STRIPE_COUNT).collect();
+        assert_eq!(listed(0, STRIPE_COUNT * s), all);
+        assert_eq!(listed(5, 3 * STRIPE_COUNT * s), all);
+        assert_eq!(listed(s / 2, STRIPE_COUNT * s + 1), all);
+    }
+
+    #[test]
+    fn outside_cuts_out_the_cards_own_ranges() {
+        let cut = |from, to, own: &[(usize, usize)]| outside(from, to, own).into_iter().collect::<Vec<_>>();
+        assert_eq!(cut(0, 100, &[]), [(0, 100)]);
+        assert_eq!(cut(0, 100, &[(20, 30), (50, 60)]), [(0, 20), (30, 50), (60, 100)]);
+        assert_eq!(cut(25, 55, &[(20, 30), (50, 60)]), [(30, 50)]);
+        assert!(cut(20, 30, &[(10, 40)]).is_empty());
+        assert_eq!(cut(0, 10, &[(10, 20)]), [(0, 10)]);
+    }
+
+    /// Title memory of `len` bytes, each byte its offset's low bits plus
+    /// one (never zero), and a card buffer of the same size, zeroed.
+    fn heap_pair(len: usize) -> (Vec<u8>, Vec<u8>) {
+        ((0..len).map(|i| (i % 251) as u8 + 1).collect(), vec![0; len])
+    }
+
+    /// A direct write leaves the ranges the card owns as they are, and
+    /// writes everything else of the announcement.
+    #[test]
+    fn direct_writes_skip_the_cards_own_ranges() {
+        let (title, mut card) = heap_pair(4 * STRIPE_BYTES);
+        let (hs, he) = (title.as_ptr() as usize, title.as_ptr() as usize + title.len());
+        let base = card.as_mut_ptr() as usize;
+        card.fill(0xEE);
+        // One owned range inside a stripe, one across a stripe boundary.
+        let owned = [(hs + 100, hs + 300), (hs + STRIPE_BYTES - 40, hs + STRIPE_BYTES + 40)];
+        let cards = std::sync::RwLock::new(owned.to_vec());
+        // Announced: the whole heap and a little outside it on both sides.
+        written_direct_in(hs - 16, he + 16, Event::WriteBack, base, (hs, he), &cards);
+        for i in 0..title.len() {
+            let mine = owned.iter().any(|&(a, b)| (a - hs..b - hs).contains(&i));
+            if mine {
+                assert_eq!(card[i], 0xEE, "byte {i} is the card's and was written");
+            } else {
+                assert_eq!(card[i], title[i], "byte {i} was not written");
+            }
+        }
+    }
+
+    /// Announcements over the whole heap race with flips that make a range
+    /// the card's: once a flip's write lock is let go (as [`cards_own`]
+    /// does), no announcement writes into the range it owns, until the next
+    /// flip gives it back.
+    #[test]
+    fn no_direct_write_lands_in_a_range_while_the_card_owns_it() {
+        let (title, card) = heap_pair(3 * STRIPE_BYTES);
+        let title = Arc::new(title);
+        let card: Arc<Vec<std::sync::atomic::AtomicU8>> =
+            Arc::new(card.into_iter().map(std::sync::atomic::AtomicU8::new).collect());
+        let (hs, he) = (title.as_ptr() as usize, title.as_ptr() as usize + title.len());
+        let base = card.as_ptr() as usize;
+        let cards = Arc::new(std::sync::RwLock::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                let (title, card, cards, stop) = (title.clone(), card.clone(), cards.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let _keep = (&title, &card);
+                    let mut n = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Whole heap, or a part that crosses the owned range.
+                        let (a, b) = if (n + t) % 2 == 0 { (hs, he) } else { (hs + STRIPE_BYTES / 2, he - 8) };
+                        written_direct_in(a, b, Event::WriteBack, base, (hs, he), &cards);
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        // The owned range: across the first stripe boundary.
+        let (oa, ob) = (STRIPE_BYTES - 512, STRIPE_BYTES + 512);
+        let at = |i: usize| card[i].load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..200 {
+            // The flip: the range is the card's from here on.
+            cards.write().unwrap().clone_from(&vec![(hs + oa, hs + ob)]);
+            // The card writes its own bytes (0 is never a title byte), and
+            // they must stay while it owns them.
+            for i in oa..ob {
+                card[i].store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            for _ in 0..20 {
+                std::thread::yield_now();
+                assert!((oa..ob).all(|i| at(i) == 0), "a direct write landed in a range the card owns");
+            }
+            // The next flip gives it back.
+            cards.write().unwrap().clear();
+            std::thread::yield_now();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for w in writers {
+            w.join().expect("a writer");
+        }
+    }
+
+    /// Writers over overlapping ranges that cross stripes: each range ends
+    /// up whole from one writer, never a mix, and nothing deadlocks.
+    #[test]
+    fn direct_writes_over_the_same_bytes_never_interleave() {
+        let s = STRIPE_BYTES;
+        // Offsets past the first stripes, crossing three of them, and one
+        // range that wraps onto stripe 0 from the far end.
+        let ranges = [(s - 64, 2 * s + 64), (s / 2, s + s / 2), ((STRIPE_COUNT - 1) * s + 8, (STRIPE_COUNT + 1) * s)];
+        let len = (STRIPE_COUNT + 1) * s;
+        let memory: Vec<std::sync::atomic::AtomicU8> = (0..len).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        let memory = Arc::new(memory);
+        let base = memory.as_ptr() as usize;
+        let threads: Vec<_> = (1..=6u8)
+            .map(|t| {
+                let memory = memory.clone();
+                std::thread::spawn(move || {
+                    let _keep = &memory;
+                    for round in 0..60 {
+                        let (a, b) = ranges[(t as usize + round) % ranges.len()];
+                        direct_write(base, a, b, |dst| {
+                            for i in 0..b - a {
+                                // SAFETY: inside `memory`, of atomics.
+                                let cell = unsafe { &*(dst.add(i) as *const std::sync::atomic::AtomicU8) };
+                                cell.store(t, std::sync::atomic::Ordering::Relaxed);
+                                if i % 4096 == 0 {
+                                    std::thread::yield_now();
+                                }
+                            }
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("a writer");
+        }
+        // Each range was last written whole by one writer; ranges that
+        // overlap share the later writer's bytes where they meet, so check
+        // the parts only one range covers, and the shared part is one value.
+        let at = |i: usize| memory[i].load(std::sync::atomic::Ordering::Relaxed);
+        for &(a, b) in &ranges {
+            let own: Vec<usize> =
+                (a..b).filter(|&i| !ranges.iter().any(|&(c, d)| (c, d) != (a, b) && (c..d).contains(&i))).collect();
+            let first = at(own[0]);
+            assert_ne!(first, 0);
+            assert!(own.iter().all(|&i| at(i) == first), "range {a:#x}..{b:#x} mixed writers");
+        }
+        // Where two ranges meet, one writer's bytes, whole.
+        let (c, d) = (ranges[0].0.max(ranges[1].0), ranges[0].1.min(ranges[1].1));
+        assert!((c..d).all(|i| at(i) == at(c)));
     }
 }
