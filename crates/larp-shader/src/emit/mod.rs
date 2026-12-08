@@ -194,14 +194,60 @@ pub fn native_f16_rne() -> bool {
     *ON.get_or_init(|| matches!(std::env::var("LARP_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
 }
 
+fn parse_bool_switch(value: Option<&str>, default: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => default,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_NATIVE_F16_RNE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn set_test_native_f16_rne(on: Option<bool>) -> Option<bool> {
     TEST_NATIVE_F16_RNE.replace(on)
+}
+
+/// `LARP_W32_BARRIER_OPT` (opt-in, default off / `0`; `1`/`on`/`true`/`yes` enables):
+/// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
+/// elimination (intra-block covered/RAR/dead-tail TGSM barriers in
+/// `bitcode::opt::BARRIERS`, same-constant full-word `ds_write` and identical
+/// returnless commutative atomic run coalescing in `lds_left_out`, two-value
+/// `exchange_halves_two` batching, and uniform `v_readfirstlane_b32` elision).
+/// Gated on [`host_uses_wave32`]: always returns `false` on Wave64 / non-Wave32
+/// hosts even when `LARP_W32_BARRIER_OPT=1` is set.
+/// Keyed in the shader cache via the effective activation bit in
+/// `shader_cache::build` (not via raw `crate::SWITCHES`, so Wave64 hosts with
+/// `LARP_W32_BARRIER_OPT=1` keep the same cache key as unset).
+pub fn w32_barrier_opt() -> bool {
+    if !host_uses_wave32() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_BARRIER_OPT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_W32_BARRIER_OPT").ok().as_deref(), false))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -1573,5 +1619,52 @@ mod independent_loop_tests {
             );
         }
         lower::TEST_HOST_WAVE32.set(previous);
+    }
+}
+
+#[cfg(test)]
+mod w32_switch_tests {
+    use super::*;
+
+    #[test]
+    fn w32_barrier_opt_defaults_off_and_honors_enable_values() {
+        assert!(!parse_bool_switch(None, false));
+        assert!(!parse_bool_switch(Some(""), false));
+        assert!(!parse_bool_switch(Some("0"), false));
+        assert!(!parse_bool_switch(Some("off"), false));
+        assert!(!parse_bool_switch(Some("FALSE"), false));
+        assert!(!parse_bool_switch(Some(" no "), false));
+        assert!(!parse_bool_switch(Some("invalid"), false));
+        assert!(parse_bool_switch(Some("1"), false));
+        assert!(parse_bool_switch(Some("on"), false));
+        assert!(parse_bool_switch(Some("TRUE"), false));
+        assert!(parse_bool_switch(Some(" yes "), false));
+
+        struct Reset(Option<bool>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_W32_BARRIER_OPT.set(self.0);
+                lower::TEST_HOST_WAVE32.set(self.1);
+            }
+        }
+        let _guard = Reset(TEST_W32_BARRIER_OPT.get(), lower::TEST_HOST_WAVE32.get());
+
+        // On Wave32 hosts, the switch honors false/true.
+        lower::TEST_HOST_WAVE32.set(Some(true));
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(w32_barrier_opt());
+
+        // On Wave64 hosts, the pass stays disabled even when opted in.
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        assert!(!w32_barrier_opt());
+        TEST_W32_BARRIER_OPT.set(Some(false));
+        assert!(!w32_barrier_opt());
+
+        // Raw env var must not be hashed unconditionally via crate::SWITCHES;
+        // shader_cache::build hashes the effective w32_barrier_opt() bit instead.
+        assert!(!crate::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
     }
 }
