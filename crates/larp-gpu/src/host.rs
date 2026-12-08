@@ -4761,6 +4761,14 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Which `CardWork` pool a recorded card helper list belongs to.
+#[derive(Clone, Copy)]
+enum CardListKind {
+    Sync,
+    CheckDirect,
+    CheckCompute,
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -4772,6 +4780,9 @@ struct CardWork {
     /// After them, in the same submission: the compare of the declared
     /// ranges with their bytes from before. As `sync`.
     check: Vec<Prelude>,
+    /// Same as `check`, backed by `D3D12_COMMAND_LIST_TYPE_COMPUTE` allocators
+    /// and lists for hardware async-compute submissions (`LARP_ASYNC_COMPUTE_QUEUE=1`).
+    check_compute: Vec<Prelude>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -5515,9 +5526,8 @@ struct CardPlan {
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
-    /// The lists of ours the plan recorded (whether the compare, the
-    /// list), given back by `Host::card_done`.
-    lists: Vec<(bool, Prelude)>,
+    /// The lists of ours the plan recorded, given back by `Host::card_done`.
+    lists: Vec<(CardListKind, Prelude)>,
     /// With [`late`], the number of this plan's send of changed ranges
     /// (`QUEUE_ORDER`); else 0.
     sent_as: u64,
@@ -8696,15 +8706,17 @@ impl Host {
     /// of their own, they keep their allocators.
     #[track_caller]
     fn own_pair(&self) -> Option<Prelude> {
+        self.own_pair_for(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    #[track_caller]
+    fn own_pair_for(&self, list_type: D3D12_COMMAND_LIST_TYPE) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
-                let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(list_type)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, list_type, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -9144,11 +9156,19 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // What shaders of submissions before wrote, first (targeted per destination buffer).
+                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(owned.len());
+                let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(owned.len());
+                for send in &owned {
+                    let raw = send.copy.buffer.as_raw();
+                    if !seen.contains(&raw) {
+                        seen.push(raw);
+                        uav_barriers.push(uav_barrier_for(&send.copy.buffer));
+                    }
+                }
+                if !uav_barriers.is_empty() {
+                    list.ResourceBarrier(&uav_barriers);
+                }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -10189,6 +10209,7 @@ impl Host {
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
+                check_compute: Vec::new(),
                 fetch: list()?,
                 root,
                 pso,
@@ -10306,6 +10327,7 @@ impl Host {
         _runs: &[&HostList],
         back: &[Declared],
         flown: bool,
+        queue: usize,
         coalesce: Option<&mut PreludeSends>,
     ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
@@ -10396,7 +10418,7 @@ impl Host {
         {
             self.flush_prelude_sends(prelude);
         }
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut used: Vec<(CardListKind, Prelude)> = Vec::new();
         // When both `dirty` and `copies` are non-empty and touch completely
         // disjoint buffers, record `copies` in the same command list as `dirty`
         // (saving a command-list Reset/Close and an ExecuteCommandLists call).
@@ -10511,7 +10533,7 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             self.card_sent(crate::queues::GRAPHICS);
-            used.push((false, sync));
+            used.push((CardListKind::Sync, sync));
         }
         // Behind the send-up, in a list of their own when not merged above (every
         // buffer starts it in the common state and is in one state there: a copy's
@@ -10548,7 +10570,7 @@ impl Host {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
             self.card_sent(crate::queues::GRAPHICS);
-            used.push((false, sync));
+            used.push((CardListKind::Sync, sync));
         }
         // The copies' buffers live until the flight lands.
         let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
@@ -10594,7 +10616,15 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
+            let compute_check = queue == crate::queues::COMPUTE && crate::queues::async_compute_queue();
+            let check = if compute_check {
+                work.check_compute
+                    .pop()
+                    .or_else(|| self.own_pair_for(D3D12_COMMAND_LIST_TYPE_COMPUTE))
+            } else {
+                work.check.pop().or_else(|| self.own_pair())
+            };
+            let Some(check) = check else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -10606,16 +10636,19 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote, first (targeted per compared shadow buffer).
+                    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(plan.ranges.len());
+                    let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(plan.ranges.len());
+                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                        let raw = r.shadow.buffer.as_raw();
+                        if !seen.contains(&raw) {
+                            seen.push(raw);
+                            uav_barriers.push(uav_barrier_for(&r.shadow.buffer));
+                        }
+                    }
+                    if !uav_barriers.is_empty() {
+                        list.ResourceBarrier(&uav_barriers);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -10635,15 +10668,7 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        list.ResourceBarrier(&[uav_barrier_for(&work.differs.0)]);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -10674,7 +10699,10 @@ impl Host {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
-            plan.lists.push((true, check));
+            plan.lists.push((
+                if compute_check { CardListKind::CheckCompute } else { CardListKind::CheckDirect },
+                check,
+            ));
         }
         work.out += 1;
         Some(plan)
@@ -10700,8 +10728,12 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        for (kind, list) in plan.lists {
+            match kind {
+                CardListKind::Sync => work.sync.push(list),
+                CardListKind::CheckDirect => work.check.push(list),
+                CardListKind::CheckCompute => work.check_compute.push(list),
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -12588,7 +12620,7 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown, prelude_sends.as_mut());
+        let card = self.card_before(runs, &back, flown, queue, prelude_sends.as_mut());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -12748,15 +12780,15 @@ impl Host {
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
-        self.behind_copies(crate::queues::GRAPHICS);
+        self.behind_copies(queue);
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
-                    self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                let waited = self.send_lists(&mut submitted, queue, group).and_then(|value| {
+                    self.card_sent(queue);
+                    self.fences[queue].SetEventOnCompletion(value, self.event)
                 });
                 match waited {
                     Ok(()) => {
@@ -13604,9 +13636,14 @@ impl HostList {
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        // Legacy resource states legal on D3D12_COMMAND_LIST_TYPE_COMPUTE.
+        const COMPUTE_LEGACY_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
         let Some(rest) = copy.rest() else { return };
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
+        if self.is_compute() && ((rest & !COMPUTE_LEGACY_STATES != 0) || (to & !COMPUTE_LEGACY_STATES != 0)) {
+            return;
+        }
         let from = {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
@@ -13783,10 +13820,18 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(fills.len());
+                let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(fills.len());
+                for (_, _, shadow, _, _) in &fills {
+                    let raw = shadow.buffer.as_raw();
+                    if !seen.contains(&raw) {
+                        seen.push(raw);
+                        uav_barriers.push(uav_barrier_for(&shadow.buffer));
+                    }
+                }
+                if !uav_barriers.is_empty() {
+                    list.ResourceBarrier(&uav_barriers);
+                }
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -13794,9 +13839,17 @@ impl HostList {
                         chunks.push(chunk);
                     }
                 }
+                let read_state = if self.is_compute() {
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                        | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                        | D3D12_RESOURCE_STATE_COPY_SOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_GENERIC_READ
+                };
                 let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
                     .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
                     .collect();
                 list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
@@ -14106,26 +14159,24 @@ impl HostList {
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let constants = if self.is_compute() {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            // What shaders of this list wrote to the copy before, first; in
-            // the same call as the buffer's move to the copy state, both
-            // done before the copy.
-            let uav = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            };
+            // Batch buffer transition + targeted source UAV barrier in one call.
             if *readable {
                 self.list.ResourceBarrier(&[
                     transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    uav,
+                    uav_barrier_for(&shadow.buffer),
                 ]);
             } else {
-                self.list.ResourceBarrier(&[uav]);
+                self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
@@ -19874,6 +19925,19 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
 }
 
 pub(crate) fn transition(
