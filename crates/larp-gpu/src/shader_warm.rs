@@ -25,7 +25,7 @@
 //! executable and the archive): the runs after it, with nothing changed,
 //! do not read the archive again.
 //!
-//! Off unless asked for (`LARP_SHADER_WARM`): each thread holds a
+//! On unless turned off (`LARP_SHADER_WARM=0`). Each thread holds a
 //! translation's buffers, so the threads are capped by installed RAM
 //! ([`default_threads_for`]) and wait while Windows' commit headroom is
 //! under [`LOW_COMMIT_HEADROOM`], rather than push a low-RAM PC into its
@@ -35,8 +35,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use larp_game::sgd5;
 use larp_shader::HwStage;
@@ -50,19 +50,19 @@ pub fn use_archive(archive: PathBuf, marks: PathBuf) {
     let _ = ARCHIVE.set((archive, marks));
 }
 
-/// `LARP_SHADER_WARM`: unset, `0` or `off` for none (the default); `on`
-/// for [`default_threads`]; a number of threads.
+/// `LARP_SHADER_WARM`: `0` or `off` for none; a number of threads; unset,
+/// `on` or anything else, [`default_threads`].
 fn threads() -> usize {
     threads_from(std::env::var("LARP_SHADER_WARM").ok().as_deref(), default_threads)
 }
 
-/// [`threads`] for the variable's value; `default` is asked only for `on`.
-/// Anything unread is off.
+/// [`threads`] for the variable's value; `default` is asked only when the
+/// value names no count.
 fn threads_from(value: Option<&str>, default: impl FnOnce() -> usize) -> usize {
     match value.map(str::trim) {
-        Some("on" | "auto") => default(),
-        Some(v) => v.parse().unwrap_or(0),
-        None => 0,
+        Some("0" | "off") => 0,
+        Some(v) => v.parse().unwrap_or_else(|_| default()),
+        None => default(),
     }
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn start() {
         };
         let threads = threads();
         if threads == 0 {
-            tracing::info!("shader warm: off (LARP_SHADER_WARM=on to turn it on)");
+            tracing::info!("shader warm: off (LARP_SHADER_WARM)");
             return;
         }
         let spawned = std::thread::Builder::new()
@@ -128,6 +128,25 @@ pub(crate) fn start() {
         }
     });
 }
+
+/// The calling thread's CPU time (kernel and user) in nanoseconds; 0 when
+/// it cannot be read.
+fn thread_cpu_ns() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: our own thread's pseudo-handle and four writable FILETIMEs.
+    let read = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    if read.is_err() {
+        return 0;
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    // FILETIME counts 100 ns.
+    (ticks(kernel) + ticks(user)).saturating_mul(100)
+}
+
+/// How often a pass in progress says how far it is.
+const PROGRESS_EVERY: Duration = Duration::from_secs(60);
 
 fn lowest_priority() {
     // SAFETY: a plain call on our own thread.
@@ -163,28 +182,56 @@ fn run(archive: &Path, marks: &Path, threads: usize) {
     let next = AtomicUsize::new(0);
     let counts = Counts::default();
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let finished = AtomicBool::new(false);
     std::thread::scope(|s| {
-        for i in 0..threads.min(records.len()) {
-            let spawned = std::thread::Builder::new()
-                .name(format!("larp-shader-warm-{i}"))
-                .spawn_scoped(s, || {
-                    lowest_priority();
-                    loop {
-                        wait_for_headroom(&counts.headroom_waits);
-                        let Some(r) = records.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                            break;
-                        };
-                        warm(r, &listed, &counts, &failures);
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "shader warm: a thread not started");
+        let workers: Vec<_> = (0..threads.min(records.len()))
+            .filter_map(|i| {
+                let spawned = std::thread::Builder::new()
+                    .name(format!("larp-shader-warm-{i}"))
+                    .spawn_scoped(s, || {
+                        lowest_priority();
+                        let mut cpu = thread_cpu_ns();
+                        loop {
+                            wait_for_headroom(&counts.headroom_waits);
+                            let Some(r) = records.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                                break;
+                            };
+                            warm(r, &listed, &counts, &failures);
+                            let now = thread_cpu_ns();
+                            counts.cpu_ns.fetch_add(now.saturating_sub(cpu), Ordering::Relaxed);
+                            cpu = now;
+                        }
+                    });
+                spawned.map_err(|e| tracing::warn!(error = %e, "shader warm: a thread not started")).ok()
+            })
+            .collect();
+        // Says how far the pass is now and then: a run may end before it.
+        s.spawn(|| {
+            let mut said = Instant::now();
+            while !finished.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if said.elapsed() >= PROGRESS_EVERY {
+                    said = Instant::now();
+                    tracing::info!(
+                        done = next.load(Ordering::Relaxed).min(records.len()),
+                        records = records.len(),
+                        translated = counts.translated.load(Ordering::Relaxed),
+                        cpu_s = counts.cpu_ns.load(Ordering::Relaxed) / 1_000_000_000,
+                        s = began.elapsed().as_secs(),
+                        "shader warm: under way"
+                    );
+                }
             }
+        });
+        for worker in workers {
+            let _ = worker.join();
         }
+        finished.store(true, Ordering::Relaxed);
     });
     let get = |n: &AtomicUsize| n.load(Ordering::Relaxed);
     let retry = get(&counts.retry);
     tracing::info!(
+        cpu_s = counts.cpu_ns.load(Ordering::Relaxed) / 1_000_000_000,
         records = records.len(),
         translated = get(&counts.translated),
         already_cached = get(&counts.cached),
@@ -224,6 +271,8 @@ struct Counts {
     retry: AtomicUsize,
     /// Times a thread waited for commit headroom ([`wait_for_headroom`]).
     headroom_waits: AtomicUsize,
+    /// The threads' CPU time on the pass ([`thread_cpu_ns`]).
+    cpu_ns: AtomicU64,
 }
 
 /// Why a translation through the cache failed. The cache's error is text,
@@ -417,16 +466,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn off_unless_asked_for() {
+    fn on_unless_turned_off() {
         let three = || 3;
-        assert_eq!(threads_from(None, three), 0);
+        assert_eq!(threads_from(None, three), 3);
+        assert_eq!(threads_from(Some(" on "), three), 3);
+        assert_eq!(threads_from(Some("lots"), three), 3);
+        assert_eq!(threads_from(Some(""), three), 3);
         assert_eq!(threads_from(Some("0"), three), 0);
         assert_eq!(threads_from(Some(" off "), three), 0);
-        assert_eq!(threads_from(Some("lots"), three), 0);
-        assert_eq!(threads_from(Some(""), three), 0);
-        assert_eq!(threads_from(Some(" on "), three), 3);
-        assert_eq!(threads_from(Some("auto"), three), 3);
         assert_eq!(threads_from(Some("6"), three), 6);
+    }
+
+    #[test]
+    fn a_thread_reads_its_own_cpu_time() {
+        let before = thread_cpu_ns();
+        let mut x = 0u64;
+        for i in 0..20_000_000u64 {
+            x = std::hint::black_box(x.wrapping_add(i));
+        }
+        assert!(thread_cpu_ns() >= before);
     }
 
     #[test]
