@@ -3718,10 +3718,10 @@ impl Module {
                 // the same masked dword may still need its upper bits clear.
                 let [_, V::Inst(input)] = args.as_slice() else { return None };
                 let Op::Bin(Bin::And, a, b) = self.insts[*input as usize].op else { return None };
-                let keeps_half = |v| self.int_k(v).is_some_and(|(_, mask)| mask & 0xffff == 0xffff);
-                let raw = if keeps_half(b) {
+                let keeps_low_half = |v| self.int_k(v).is_some_and(|(_, value)| value & 0xffff == 0xffff);
+                let raw = if keeps_low_half(b) {
                     a
-                } else if keeps_half(a) {
+                } else if keeps_low_half(a) {
                     b
                 } else {
                     return None;
@@ -9977,12 +9977,23 @@ mod tests {
         let mut m = Module::default();
         let word = m.int(32);
         let float = m.float();
+        let void = m.void();
         let signature = m.func_ty(float, vec![word, word]);
         let convert = m.function("dx.op.legacyF16ToF32", signature, Some(Attr::ReadNone), false);
+        let signature = m.func_ty(void, vec![float]);
+        let keep_result = m.function("test.keepFloat", signature, None, false);
+        let signature = m.func_ty(void, vec![word]);
+        let keep_word = m.function("test.keepWord", signature, None, false);
         let block = m.new_block();
         let input = m.undef(word);
         let opcode = m.i32(131);
-        for (bits, reversed, redundant) in [(0xffff, false, true), (0x8000ffff, true, true), (0xfffe, false, false)] {
+        let mut masks = Vec::new();
+        for (bits, reversed, redundant, shared) in [
+            (0xffff, false, true, false),
+            (0x8000ffff, true, true, false),
+            (0xfffe, false, false, false),
+            (0xffff, false, true, true),
+        ] {
             let mask = m.i32(bits);
             let (a, b) = if reversed { (mask, input) } else { (input, mask) };
             let masked = m.bin(block, Bin::And, a, b);
@@ -9994,7 +10005,16 @@ mod tests {
             assert_eq!(changed, redundant);
             assert_eq!(args[1], if redundant { input } else { masked });
             let V::Inst(i) = masked else { unreachable!() };
-            assert!(matches!(m.insts[i as usize].op, Op::Bin(Bin::And, x, y) if (x, y) == (a, b)));
+            m.call(block, keep_result, vec![V::Inst(call)]);
+            if shared {
+                m.call(block, keep_word, vec![masked]);
+            }
+            masks.push((i, !redundant || shared));
+        }
+        m.terminate(block, Term::Ret);
+        m.drop_dead();
+        for (i, kept) in masks {
+            assert_eq!(m.blocks[block].body.contains(&i), kept);
         }
     }
 
