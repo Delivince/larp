@@ -8612,6 +8612,9 @@ impl Host {
         let mut dispatches = 0u32;
         let mut record_us = 0u64;
         let mut exec_us = 0u64;
+        // Ensure any earlier copy-queue fed-heap work (e.g. from a compute-only
+        // submission) completes before this graphics-queue scatter runs (reverse WAW).
+        self.behind_copies(crate::queues::GRAPHICS);
         // SAFETY: `list` is open on a fresh allocator; all buffers live until submission `number` finishes.
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
