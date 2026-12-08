@@ -131,6 +131,9 @@ struct FloatNonNeg {
     nonneg_zero: bool,
     /// Proves the value is strictly finite in `[+0.0, 1.0]` with sign bit `0`.
     unit_interval: bool,
+    /// Proves the value is never `±0.0` and never a subnormal that can flush to
+    /// `±0.0` under FTZ=1 (`|v| >= f32::MIN_POSITIVE`, `±Inf`, or `NaN`).
+    nonzero: bool,
 }
 
 /// What the instructions a module writes use, of the features a shader
@@ -762,6 +765,7 @@ impl Module {
                 }
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
+                    changed |= self.simplify_legacy_mul();
                     changed |= self.simplify_guarded_uses();
                     changed |= self.prune();
                     changed |= self.fold_uniform_wave_reads();
@@ -1106,119 +1110,314 @@ impl Module {
         )
     }
 
+    /// Whether `v` is a strictly negative, normal, finite `f32` constant
+    /// (`-f32::MAX <= k <= -f32::MIN_POSITIVE`).
+    fn is_neg_normal_f32_const(&self, v: V) -> bool {
+        matches!(
+            v,
+            V::Const(c) if matches!(
+                self.consts[c as usize].1,
+                Const::Float(bits) if (bits >> 31) == 1 && (0x0080_0000..0x7f80_0000).contains(&(bits & 0x7fff_ffff))
+            )
+        )
+    }
+
     /// Whether `v` is the exact `+0.0f32` constant (`0x0000_0000`, never `-0.0`).
     fn is_pos_zero_f32_const(&self, v: V) -> bool {
         matches!(v, V::Const(c) if matches!(self.consts[c as usize].1, Const::Float(0)))
     }
 
+    /// Computes [`FloatNonNeg`] from raw IEEE-754 `f32` bit pattern.
+    fn float_bits_const_info(bits: u32) -> FloatNonNeg {
+        let f = f32::from_bits(bits);
+        let sign0 = (bits >> 31) == 0;
+        let abs_bits = bits & 0x7fff_ffff;
+        let nonzero = abs_bits >= 0x0080_0000;
+        if f.is_finite() {
+            let e = f.abs().max(1e-30).log2().ceil();
+            FloatNonNeg {
+                bound: Some(e),
+                nonneg_zero: sign0,
+                unit_interval: sign0 && f <= 1.0,
+                nonzero,
+            }
+        } else {
+            FloatNonNeg {
+                bound: None,
+                nonneg_zero: !f.is_nan() && sign0,
+                unit_interval: false,
+                nonzero,
+            }
+        }
+    }
+
     /// Computes conservative, sound [`FloatNonNeg`] properties of an `f32` SSA
     /// value, valid under both FTZ=0 and FTZ=1.
     fn float_nonneg_info(&self, v: V, depth: u32) -> FloatNonNeg {
+        let mut memo = Vec::new();
+        let mut visiting = Vec::new();
+        self.float_nonneg_info_cached(v, depth, &mut memo, &mut visiting)
+    }
+
+    /// Traces an `i32` SSA value holding bitcast `f32` bits through `bitcast`,
+    /// `and 0x7fff_ffff` (sign-clear), `select`, and `phi`.
+    fn float_bits_info_cached(
+        &self,
+        v: V,
+        depth: u32,
+        memo: &mut Vec<Option<FloatNonNeg>>,
+        visiting: &mut Vec<bool>,
+    ) -> FloatNonNeg {
+        if let Some((32, k)) = self.int_k(v) {
+            return Self::float_bits_const_info(k as u32);
+        }
+        let V::Inst(i) = v else {
+            return FloatNonNeg::default();
+        };
+        let Some(depth) = depth.checked_sub(1) else {
+            return FloatNonNeg::default();
+        };
+        let idx = i as usize;
+        if !visiting.is_empty() {
+            if visiting[idx] {
+                return FloatNonNeg::default();
+            }
+            if let Some(cached) = memo[idx] {
+                return cached;
+            }
+            visiting[idx] = true;
+        }
+        let res = match &self.insts[idx].op {
+            Op::Cast(Cast::Bitcast, y)
+                if matches!(self.types[self.type_of(*y).0 as usize], TypeDef::Float) =>
+            {
+                self.float_nonneg_info_cached(*y, depth, memo, visiting)
+            }
+            Op::Bin(Bin::And, a, b) => {
+                let abs_src = if self.int_k(*b) == Some((32, 0x7fff_ffff)) {
+                    Some(*a)
+                } else if self.int_k(*a) == Some((32, 0x7fff_ffff)) {
+                    Some(*b)
+                } else {
+                    None
+                };
+                if let Some(src) = abs_src {
+                    let p = self.float_bits_info_cached(src, depth, memo, visiting);
+                    FloatNonNeg {
+                        bound: p.bound,
+                        nonneg_zero: true,
+                        unit_interval: p.unit_interval,
+                        nonzero: p.nonzero,
+                    }
+                } else {
+                    FloatNonNeg::default()
+                }
+            }
+            Op::Select(_, a, b) => {
+                let pa = self.float_bits_info_cached(*a, depth, memo, visiting);
+                let pb = self.float_bits_info_cached(*b, depth, memo, visiting);
+                FloatNonNeg {
+                    bound: pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb)),
+                    nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
+                    unit_interval: pa.unit_interval && pb.unit_interval,
+                    nonzero: pa.nonzero && pb.nonzero,
+                }
+            }
+            Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 8 => {
+                let mut acc = self.float_bits_info_cached(incoming[0].0, depth, memo, visiting);
+                for &(val, _) in &incoming[1..] {
+                    let p = self.float_bits_info_cached(val, depth, memo, visiting);
+                    acc.bound = acc.bound.zip(p.bound).map(|(ea, eb)| ea.max(eb));
+                    acc.nonneg_zero &= p.nonneg_zero;
+                    acc.unit_interval &= p.unit_interval;
+                    acc.nonzero &= p.nonzero;
+                    if acc.bound.is_none() && !acc.nonneg_zero && !acc.nonzero {
+                        acc = FloatNonNeg::default();
+                        break;
+                    }
+                }
+                acc
+            }
+            _ => FloatNonNeg::default(),
+        };
+        if !visiting.is_empty() {
+            visiting[idx] = false;
+            memo[idx] = Some(res);
+        }
+        res
+    }
+
+    /// Recognises `select(x > eps, rsqrt(x), +0.0)` (or equivalent predicate/operand
+    /// orientation) where `eps` is a positive normal `f32` constant, returning `eps`.
+    fn match_guarded_rsqrt_select(&self, cond: V, t: V, f: V) -> Option<f32> {
+        let V::Inst(cid) = cond else { return None };
+        let Op::Cmp(p, ca, cb) = self.insts[cid as usize].op else {
+            return None;
+        };
+        let rsqrt_arg = |v: V| -> Option<V> {
+            let V::Inst(id) = v else { return None };
+            let Op::Call(fn_id, args) = &self.insts[id as usize].op else {
+                return None;
+            };
+            if self.funcs[*fn_id as usize].name == "dx.op.unary.f32"
+                && args.len() == 2
+                && self.int_k(args[0]).is_some_and(|(_, c)| c == 25)
+            {
+                Some(args[1])
+            } else {
+                None
+            }
+        };
+        // True branch is rsqrt(x), false branch is +0.0 -> need `x > eps` or `x >= eps` (ordered).
+        if self.is_pos_zero_f32_const(f)
+            && let Some(rx) = rsqrt_arg(t)
+        {
+            if matches!(p, pred::OGT | pred::OGE)
+                && ca == rx
+                && self.is_pos_normal_f32_const(cb)
+            {
+                return self.float_k(cb);
+            }
+            if matches!(p, pred::OLT | pred::OLE)
+                && cb == rx
+                && self.is_pos_normal_f32_const(ca)
+            {
+                return self.float_k(ca);
+            }
+        }
+        // True branch is +0.0, false branch is rsqrt(x) -> need `!(x > eps)` i.e. `x <= eps` or `x < eps` (unordered).
+        if self.is_pos_zero_f32_const(t)
+            && let Some(rx) = rsqrt_arg(f)
+        {
+            if matches!(p, pred::ULE | pred::ULT)
+                && ca == rx
+                && self.is_pos_normal_f32_const(cb)
+            {
+                return self.float_k(cb);
+            }
+            if matches!(p, pred::UGE | pred::UGT)
+                && cb == rx
+                && self.is_pos_normal_f32_const(ca)
+            {
+                return self.float_k(ca);
+            }
+        }
+        None
+    }
+
+    fn float_nonneg_info_cached(
+        &self,
+        v: V,
+        depth: u32,
+        memo: &mut Vec<Option<FloatNonNeg>>,
+        visiting: &mut Vec<bool>,
+    ) -> FloatNonNeg {
         if let V::Const(c) = v {
             if let Const::Float(bits) = self.consts[c as usize].1 {
-                let f = f32::from_bits(bits);
-                let sign0 = (bits >> 31) == 0;
-                if f.is_finite() {
-                    let e = f.abs().max(1e-30).log2().ceil();
-                    return FloatNonNeg {
-                        bound: Some(e),
-                        nonneg_zero: sign0,
-                        unit_interval: sign0 && f <= 1.0,
-                    };
-                }
-                return FloatNonNeg {
-                    bound: None,
-                    nonneg_zero: !f.is_nan() && sign0,
-                    unit_interval: false,
-                };
+                return Self::float_bits_const_info(bits);
             }
             return FloatNonNeg::default();
         }
         let V::Inst(i) = v else {
             return FloatNonNeg::default();
         };
-        if !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) {
+        let idx = i as usize;
+        if !matches!(self.types[self.insts[idx].ty.0 as usize], TypeDef::Float) {
             return FloatNonNeg::default();
         }
         let Some(depth) = depth.checked_sub(1) else {
             return FloatNonNeg::default();
         };
-        let info = |x: V| self.float_nonneg_info(x, depth);
+        if !visiting.is_empty() {
+            if visiting[idx] {
+                return FloatNonNeg::default();
+            }
+            if let Some(cached) = memo[idx] {
+                return cached;
+            }
+            visiting[idx] = true;
+        }
         // Derived arithmetic caps below 2^126 to rule out overflow into `±Inf`.
         let held = |e: f32| (e < 126.0).then_some(e);
-        match &self.insts[i as usize].op {
+        let res = match &self.insts[idx].op {
             Op::Cast(Cast::UiToFp, x) => {
-                let Some(bits) = self.int_bits(self.type_of(*x)) else {
-                    return FloatNonNeg::default();
-                };
-                if bits <= 64 {
+                if let Some(bits) = self.int_bits(self.type_of(*x))
+                    && bits <= 64
+                {
                     FloatNonNeg {
                         bound: Some(bits as f32),
                         nonneg_zero: true,
                         unit_interval: bits == 1,
+                        nonzero: false,
                     }
                 } else {
                     FloatNonNeg::default()
                 }
             }
             Op::Cast(Cast::SiToFp, x) => {
-                let Some(bits) = self.int_bits(self.type_of(*x)) else {
-                    return FloatNonNeg::default();
-                };
-                if bits <= 64 {
+                if let Some(bits) = self.int_bits(self.type_of(*x))
+                    && bits <= 64
+                {
                     FloatNonNeg {
                         bound: Some(bits as f32),
                         nonneg_zero: false,
                         unit_interval: false,
+                        nonzero: false,
                     }
                 } else {
                     FloatNonNeg::default()
                 }
             }
             Op::Cast(Cast::Bitcast, x) => {
-                if let V::Inst(j) = *x
-                    && let Op::Cast(Cast::Bitcast, y) = self.insts[j as usize].op
-                    && self.type_of(y) == self.insts[i as usize].ty
-                {
-                    return info(y);
+                if self.int_bits(self.type_of(*x)) == Some(32) {
+                    self.float_bits_info_cached(*x, depth, memo, visiting)
+                } else {
+                    FloatNonNeg::default()
                 }
-                FloatNonNeg::default()
             }
             Op::Bin(Bin::Add, a, b) => {
-                let (pa, pb) = (info(*a), info(*b));
+                let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
+                let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
                 FloatNonNeg {
                     bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea.max(eb) + 1.0)),
                     nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
                     unit_interval: false,
+                    nonzero: pa.nonneg_zero && pb.nonneg_zero && (pa.nonzero || pb.nonzero),
                 }
             }
             Op::Bin(Bin::Sub, a, b) => {
-                let (pa, pb) = (info(*a), info(*b));
+                let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
+                let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
                 if pb.unit_interval
                     && let Some(ka) = self.float_k(*a)
                     && ka.is_finite()
                     && ka >= 1.0
                 {
-                    return FloatNonNeg {
+                    FloatNonNeg {
                         bound: pa.bound,
                         nonneg_zero: true,
                         unit_interval: ka == 1.0,
-                    };
-                }
-                FloatNonNeg {
-                    bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea.max(eb) + 1.0)),
-                    nonneg_zero: false,
-                    unit_interval: false,
+                        nonzero: ka > 1.0 && (ka - 1.0) >= f32::MIN_POSITIVE,
+                    }
+                } else {
+                    FloatNonNeg {
+                        bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea.max(eb) + 1.0)),
+                        nonneg_zero: false,
+                        unit_interval: false,
+                        nonzero: false,
+                    }
                 }
             }
             Op::Bin(Bin::Mul, a, b) => {
-                let (pa, pb) = (info(*a), info(*b));
+                let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
+                let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
                 let same = a == b;
                 FloatNonNeg {
                     bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea + eb)),
                     nonneg_zero: same || (pa.nonneg_zero && pb.nonneg_zero),
                     unit_interval: (pa.unit_interval && pb.unit_interval)
                         || (same && pa.bound.is_some_and(|e| e <= 0.0)),
+                    nonzero: false,
                 }
             }
             // In LLVM/DXIL bitcode, opcode 3 (`Bin::UDiv`) encodes `fdiv` on float types.
@@ -1226,198 +1425,274 @@ impl Module {
                 if self.is_nonzero_normal_f32_const(*b)
                     && let Some(kb) = self.float_k(*b)
                 {
-                    let pa = info(*a);
+                    let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
                     // `is_nonzero_normal_f32_const` guarantees `|kb| >= f32::MIN_POSITIVE`
                     // (2^-126), so `log2().floor()` is exact in `[-126.0, 127.0]`.
                     let ek = kb.abs().log2().floor();
-                    return FloatNonNeg {
+                    FloatNonNeg {
                         bound: pa.bound.and_then(|ea| held(ea - ek)),
                         nonneg_zero: pa.nonneg_zero && kb > 0.0,
                         unit_interval: pa.unit_interval && kb >= 1.0,
-                    };
+                        nonzero: false,
+                    }
+                } else if self.is_nonzero_normal_f32_const(*a)
+                    && let Some(ka) = self.float_k(*a)
+                    && ka.abs() >= 1.0
+                {
+                    let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
+                    // For |ka| >= 1.0 and |b| <= 2^120: |ka / b| >= 2^-120 >> MIN_POSITIVE
+                    // (even if b == 0 -> ±Inf, which is also nonzero).
+                    FloatNonNeg {
+                        bound: None,
+                        nonneg_zero: ka > 0.0 && pb.nonneg_zero,
+                        unit_interval: false,
+                        nonzero: pb.bound.is_some_and(|eb| eb <= 120.0),
+                    }
+                } else {
+                    FloatNonNeg::default()
                 }
-                FloatNonNeg::default()
             }
-            Op::Select(_, a, b) => {
-                let (pa, pb) = (info(*a), info(*b));
-                FloatNonNeg {
-                    bound: pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb)),
-                    nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
-                    unit_interval: pa.unit_interval && pb.unit_interval,
+            Op::Select(cond, a, b) => {
+                if let Some(eps) = self.match_guarded_rsqrt_select(*cond, *a, *b) {
+                    FloatNonNeg {
+                        bound: Some((-eps.log2() * 0.5).ceil().max(0.0)),
+                        nonneg_zero: true,
+                        unit_interval: false,
+                        nonzero: false,
+                    }
+                } else {
+                    let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
+                    let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
+                    FloatNonNeg {
+                        bound: pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb)),
+                        nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
+                        unit_interval: pa.unit_interval && pb.unit_interval,
+                        nonzero: pa.nonzero && pb.nonzero,
+                    }
                 }
             }
             Op::Phi(incoming) => {
                 if incoming.is_empty() || incoming.len() > 8 {
-                    return FloatNonNeg::default();
-                }
-                let mut acc = info(incoming[0].0);
-                for &(val, _) in &incoming[1..] {
-                    let p = info(val);
-                    acc.bound = acc.bound.zip(p.bound).map(|(ea, eb)| ea.max(eb));
-                    acc.nonneg_zero &= p.nonneg_zero;
-                    acc.unit_interval &= p.unit_interval;
-                    if acc.bound.is_none() && !acc.nonneg_zero {
-                        return FloatNonNeg::default();
+                    FloatNonNeg::default()
+                } else {
+                    let mut acc = self.float_nonneg_info_cached(incoming[0].0, depth, memo, visiting);
+                    for &(val, _) in &incoming[1..] {
+                        let p = self.float_nonneg_info_cached(val, depth, memo, visiting);
+                        acc.bound = acc.bound.zip(p.bound).map(|(ea, eb)| ea.max(eb));
+                        acc.nonneg_zero &= p.nonneg_zero;
+                        acc.unit_interval &= p.unit_interval;
+                        acc.nonzero &= p.nonzero;
+                        if acc.bound.is_none() && !acc.nonneg_zero && !acc.nonzero {
+                            acc = FloatNonNeg::default();
+                            break;
+                        }
                     }
+                    acc
                 }
-                acc
             }
             Op::Call(f, args) => {
-                let Some((_, code)) = args.first().and_then(|&a| self.int_k(a)) else {
-                    return FloatNonNeg::default();
-                };
-                match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
-                    // Saturate: D3D12/DXIL clamps to [+0.0, 1.0], NaN -> +0.0, -0.0 -> +0.0.
-                    ("dx.op.unary.f32", 7, [_]) => FloatNonNeg {
-                        bound: Some(0.0),
-                        nonneg_zero: true,
-                        unit_interval: true,
-                    },
-                    // FAbs: clears bit 31 unconditionally.
-                    ("dx.op.unary.f32", 6, [x]) => {
-                        let px = info(*x);
-                        FloatNonNeg {
-                            bound: px.bound,
+                if let Some((_, code)) = args.first().and_then(|&a| self.int_k(a)) {
+                    match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
+                        // Saturate: D3D12/DXIL clamps to [+0.0, 1.0], NaN -> +0.0, -0.0 -> +0.0.
+                        ("dx.op.unary.f32", 7, [_]) => FloatNonNeg {
+                            bound: Some(0.0),
                             nonneg_zero: true,
-                            unit_interval: px.unit_interval,
-                        }
-                    }
-                    // Exp (2^x): sign bit is always 0 for non-NaN; |x| <= 2^e <= 64 -> 2^x <= 2^(2^e).
-                    ("dx.op.unary.f32", 21, [x]) => {
-                        let px = info(*x);
-                        FloatNonNeg {
-                            bound: px.bound.and_then(|e| (e <= 6.0).then(|| 2f32.powf(e).ceil())),
-                            nonneg_zero: true,
-                            unit_interval: false,
-                        }
-                    }
-                    // Rsqrt: rsqrt(-0.0) == -Inf, so require x already nonneg_zero.
-                    ("dx.op.unary.f32", 25, [x]) => {
-                        let px = info(*x);
-                        FloatNonNeg {
-                            bound: None,
-                            nonneg_zero: px.nonneg_zero,
-                            unit_interval: false,
-                        }
-                    }
-                    // Sqrt: IEEE sqrt(-0.0) == -0.0, so require x already nonneg_zero.
-                    ("dx.op.unary.f32", 24, [x]) => {
-                        let px = info(*x);
-                        if px.nonneg_zero {
+                            unit_interval: true,
+                            nonzero: false,
+                        },
+                        // FAbs: clears bit 31 unconditionally.
+                        ("dx.op.unary.f32", 6, [x]) => {
+                            let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
                             FloatNonNeg {
-                                bound: px.bound.map(|e| (e * 0.5).ceil()),
+                                bound: px.bound,
                                 nonneg_zero: true,
                                 unit_interval: px.unit_interval,
+                                nonzero: px.nonzero,
                             }
-                        } else {
-                            FloatNonNeg::default()
                         }
-                    }
-                    // Frc: finite nonneg input -> [+0.0, 1.0); conservative on negative/-0.0.
-                    ("dx.op.unary.f32", 22, [x]) => {
-                        let px = info(*x);
-                        if px.bound.is_some() {
+                        // Exp (2^x): sign bit is always 0 for non-NaN; |x| <= 2^e <= 64 -> 2^x in [2^-64, 2^64].
+                        ("dx.op.unary.f32", 21, [x]) => {
+                            let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
+                            let safe_e = px.bound.filter(|&e| e <= 6.0);
                             FloatNonNeg {
-                                bound: Some(0.0),
-                                nonneg_zero: px.nonneg_zero,
-                                unit_interval: px.nonneg_zero,
+                                bound: safe_e.map(|e| 2f32.powf(e).ceil()),
+                                nonneg_zero: true,
+                                unit_interval: false,
+                                nonzero: safe_e.is_some(),
                             }
-                        } else {
-                            FloatNonNeg::default()
                         }
-                    }
-                    // Cos / Sin of finite input -> [-1.0, 1.0].
-                    ("dx.op.unary.f32", 12 | 13, [x]) => {
-                        let px = info(*x);
-                        FloatNonNeg {
-                            bound: px.bound.map(|_| 0.0),
-                            nonneg_zero: false,
-                            unit_interval: false,
-                        }
-                    }
-                    // Round_ne / Round_ni / Round_pi / Round_z.
-                    ("dx.op.unary.f32", 26..=29, [x]) => {
-                        let px = info(*x);
-                        FloatNonNeg {
-                            bound: px.bound.map(|e| e.ceil().max(0.0)),
-                            nonneg_zero: px.nonneg_zero,
-                            unit_interval: px.unit_interval,
-                        }
-                    }
-                    // FMax / FMin: strictly positive normal constant in FMax guarantees
-                    // result >= k > 0.0 (even for -0.0, -Inf, or NaN); FMax(x, +0.0) is
-                    // intentionally NOT treated as nonneg_zero (IEEE-754-2008 max(-0.0, +0.0)).
-                    ("dx.op.binary.f32", 35 | 36, [a, b]) => {
-                        let (pa, pb) = (info(*a), info(*b));
-                        let mut bound = pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb));
-                        let mut clamp_unit = false;
-                        if bound.is_none() {
-                            let other = if code == 35 { 36 } else { 35 };
-                            let (inner, outer_k) =
-                                if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
-                            if let Some(ko) = self.float_k(outer_k).filter(|k| k.is_finite())
-                                && let V::Inst(j) = inner
-                                && let Op::Call(ifn, iargs) = &self.insts[j as usize].op
-                                && self.funcs[*ifn as usize].name == "dx.op.binary.f32"
-                                && iargs.first().and_then(|&x| self.int_k(x)).map(|x| x.1)
-                                    == Some(other)
-                                && let Some(&inner_k) =
-                                    iargs[1..].iter().find(|&&x| self.float_k(x).is_some())
-                                && let Some(ki) = self.float_k(inner_k).filter(|k| k.is_finite())
+                        // Rsqrt: rsqrt(-0.0) == -Inf; rsqrt(FMax(y, eps)) is always finite in [0, 1/sqrt(eps)]
+                        // and nonzero when y is finite (so y != +Inf).
+                        ("dx.op.unary.f32", 25, [x]) => {
+                            let mut fmax_eps = None;
+                            if let V::Inst(xj) = *x
+                                && let Op::Call(xf, xargs) = &self.insts[xj as usize].op
+                                && self.funcs[*xf as usize].name == "dx.op.binary.f32"
+                                && xargs.len() == 3
+                                && self.int_k(xargs[0]).is_some_and(|(_, c)| c == 35)
                             {
-                                let eo = ko.abs().max(1e-30).log2().ceil();
-                                let ei = ki.abs().max(1e-30).log2().ceil();
-                                bound = Some(eo.max(ei));
-                                clamp_unit = self.is_pos_normal_f32_const(outer_k)
-                                    && self.is_pos_normal_f32_const(inner_k)
-                                    && ko <= 1.0
-                                    && ki <= 1.0;
+                                if self.is_pos_normal_f32_const(xargs[2]) {
+                                    fmax_eps = self.float_k(xargs[2]).map(|eps| (xargs[1], eps));
+                                } else if self.is_pos_normal_f32_const(xargs[1]) {
+                                    fmax_eps = self.float_k(xargs[1]).map(|eps| (xargs[2], eps));
+                                }
+                            }
+                            if let Some((y, eps)) = fmax_eps {
+                                let py = self.float_nonneg_info_cached(y, depth, memo, visiting);
+                                FloatNonNeg {
+                                    bound: Some((-eps.log2() * 0.5).ceil().max(0.0)),
+                                    nonneg_zero: true,
+                                    unit_interval: false,
+                                    nonzero: py.bound.is_some(),
+                                }
+                            } else {
+                                let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
+                                FloatNonNeg {
+                                    bound: None,
+                                    nonneg_zero: px.nonneg_zero,
+                                    unit_interval: false,
+                                    nonzero: px.bound.is_some(),
+                                }
                             }
                         }
-                        let nonneg_zero = if code == 35 {
-                            (pa.nonneg_zero && pb.nonneg_zero)
-                                || self.is_pos_normal_f32_const(*a)
-                                || self.is_pos_normal_f32_const(*b)
-                        } else {
-                            pa.nonneg_zero && pb.nonneg_zero
-                        };
-                        let unit_interval = (pa.unit_interval && pb.unit_interval) || clamp_unit;
-                        FloatNonNeg {
-                            bound,
-                            nonneg_zero,
-                            unit_interval,
+                        // Sqrt: IEEE sqrt(-0.0) == -0.0, so require x already nonneg_zero.
+                        ("dx.op.unary.f32", 24, [x]) => {
+                            let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
+                            if px.nonneg_zero {
+                                FloatNonNeg {
+                                    bound: px.bound.map(|e| (e * 0.5).ceil()),
+                                    nonneg_zero: true,
+                                    unit_interval: px.unit_interval,
+                                    nonzero: px.nonzero,
+                                }
+                            } else {
+                                FloatNonNeg::default()
+                            }
                         }
-                    }
-                    // FMad(a, b, c) = a * b + c.
-                    ("dx.op.tertiary.f32", 46, [a, b, c]) => {
-                        let (pa, pb, pc) = (info(*a), info(*b), info(*c));
-                        let ab_nonneg = (a == b) || (pa.nonneg_zero && pb.nonneg_zero);
-                        FloatNonNeg {
-                            bound: pa
-                                .bound
-                                .zip(pb.bound)
-                                .zip(pc.bound)
-                                .and_then(|((ea, eb), ec)| held((ea + eb).max(ec) + 1.0)),
-                            nonneg_zero: ab_nonneg && pc.nonneg_zero,
-                            unit_interval: false,
+                        // Frc: finite nonneg input -> [+0.0, 1.0); conservative on negative/-0.0.
+                        ("dx.op.unary.f32", 22, [x]) => {
+                            let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
+                            if px.bound.is_some() {
+                                FloatNonNeg {
+                                    bound: Some(0.0),
+                                    nonneg_zero: px.nonneg_zero,
+                                    unit_interval: px.nonneg_zero,
+                                    nonzero: false,
+                                }
+                            } else {
+                                FloatNonNeg::default()
+                            }
                         }
+                        // Cos / Sin of finite input -> [-1.0, 1.0].
+                        ("dx.op.unary.f32", 12 | 13, [x]) => {
+                            let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
+                            FloatNonNeg {
+                                bound: px.bound.map(|_| 0.0),
+                                nonneg_zero: false,
+                                unit_interval: false,
+                                nonzero: false,
+                            }
+                        }
+                        // Round_ne / Round_ni / Round_pi / Round_z.
+                        ("dx.op.unary.f32", 26..=29, [x]) => {
+                            let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
+                            FloatNonNeg {
+                                bound: px.bound.map(|e| e.ceil().max(0.0)),
+                                nonneg_zero: px.nonneg_zero,
+                                unit_interval: px.unit_interval,
+                                nonzero: false,
+                            }
+                        }
+                        // FMax / FMin: strictly positive normal constant in FMax guarantees
+                        // result >= k > 0.0 (even for -0.0, -Inf, or NaN); FMax(x, +0.0) is
+                        // intentionally NOT treated as nonneg_zero (IEEE-754-2008 maxNum(-0.0, +0.0)).
+                        ("dx.op.binary.f32", 35 | 36, [a, b]) => {
+                            let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
+                            let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
+                            let mut bound = pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb));
+                            let mut clamp_unit = false;
+                            if bound.is_none() {
+                                let other = if code == 35 { 36 } else { 35 };
+                                let (inner, outer_k) =
+                                    if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                                if let Some(ko) = self.float_k(outer_k).filter(|k| k.is_finite())
+                                    && let V::Inst(j) = inner
+                                    && let Op::Call(ifn, iargs) = &self.insts[j as usize].op
+                                    && self.funcs[*ifn as usize].name == "dx.op.binary.f32"
+                                    && iargs.first().and_then(|&x| self.int_k(x)).map(|x| x.1)
+                                        == Some(other)
+                                    && let Some(&inner_k) =
+                                        iargs[1..].iter().find(|&&x| self.float_k(x).is_some())
+                                    && let Some(ki) = self.float_k(inner_k).filter(|k| k.is_finite())
+                                {
+                                    let eo = ko.abs().max(1e-30).log2().ceil();
+                                    let ei = ki.abs().max(1e-30).log2().ceil();
+                                    bound = Some(eo.max(ei));
+                                    clamp_unit = self.is_pos_normal_f32_const(outer_k)
+                                        && self.is_pos_normal_f32_const(inner_k)
+                                        && ko <= 1.0
+                                        && ki <= 1.0;
+                                }
+                            }
+                            let pos_const = self.is_pos_normal_f32_const(*a)
+                                || self.is_pos_normal_f32_const(*b);
+                            let nonneg_zero = if code == 35 {
+                                (pa.nonneg_zero && pb.nonneg_zero) || pos_const
+                            } else {
+                                pa.nonneg_zero && pb.nonneg_zero
+                            };
+                            let unit_interval =
+                                (pa.unit_interval && pb.unit_interval) || clamp_unit;
+                            let nonzero = if code == 35 {
+                                pos_const || (pa.nonzero && pb.nonzero)
+                            } else {
+                                pa.nonzero && pb.nonzero
+                            };
+                            FloatNonNeg {
+                                bound,
+                                nonneg_zero,
+                                unit_interval,
+                                nonzero,
+                            }
+                        }
+                        // FMad(a, b, c) = a * b + c.
+                        ("dx.op.tertiary.f32", 46, [a, b, c]) => {
+                            let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
+                            let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
+                            let pc = self.float_nonneg_info_cached(*c, depth, memo, visiting);
+                            let ab_nonneg = (a == b) || (pa.nonneg_zero && pb.nonneg_zero);
+                            FloatNonNeg {
+                                bound: pa
+                                    .bound
+                                    .zip(pb.bound)
+                                    .zip(pc.bound)
+                                    .and_then(|((ea, eb), ec)| held((ea + eb).max(ec) + 1.0)),
+                                nonneg_zero: ab_nonneg && pc.nonneg_zero,
+                                unit_interval: false,
+                                nonzero: ab_nonneg && pc.nonneg_zero && pc.nonzero,
+                            }
+                        }
+                        _ => FloatNonNeg::default(),
                     }
-                    _ => FloatNonNeg::default(),
+                } else {
+                    FloatNonNeg::default()
                 }
             }
             _ => FloatNonNeg::default(),
+        };
+        if !visiting.is_empty() {
+            visiting[idx] = false;
+            memo[idx] = Some(res);
         }
+        res
     }
 
     /// Matches `v_mul_legacy_f32` zero-guard selects (`select(z, +0.0, fmul(a, b))`),
-    /// returning `(a, b, single_guarded_x)`:
-    /// - `Some((x, other, true))` for a single-factor guard `fcmp oeq x, +0.0`
-    ///   (e.g. after constant folding eliminates the other factor's zero check);
-    /// - `Some((a, b, false))` for a two-factor OR guard `(a == +0.0) || (b == +0.0)`.
-    ///
-    /// Intentionally does not match `FMin(FAbs(a), FAbs(b)) == +0.0`, because DXIL
-    /// allows `FMin` to flush subnormals while `fmul` may not.
-    fn match_legacy_mul_select(&self, cond: V, t: V, f: V) -> Option<(V, V, bool)> {
+    /// returning `(a, b, guard_a, guard_b_opt)`:
+    /// - `guard_b_opt == None`: single-factor guard `fcmp oeq a, +0.0`;
+    /// - `guard_b_opt == Some(c_b)`: two-factor OR guard `c_a || c_b` where `c_a`
+    ///   tests `a == +0.0` and `c_b` tests `b == +0.0`.
+    fn match_legacy_mul_select_parts(&self, cond: V, t: V, f: V) -> Option<(V, V, V, Option<V>)> {
         if !self.is_pos_zero_f32_const(t) {
             return None;
         }
@@ -1444,18 +1719,29 @@ impl Module {
         if let Some(asked) = is_oeq_zero(cond) {
             if asked == a || asked == b {
                 let (x, other) = if asked == a { (a, b) } else { (b, a) };
-                return Some((x, other, true));
+                return Some((x, other, cond, None));
             }
             return None;
         }
         if let V::Inst(cid) = cond
             && let Op::Bin(Bin::Or, c1, c2) = self.insts[cid as usize].op
             && let (Some(x1), Some(x2)) = (is_oeq_zero(c1), is_oeq_zero(c2))
-            && ((x1 == a && x2 == b) || (x1 == b && x2 == a))
         {
-            return Some((a, b, false));
+            if x1 == a && x2 == b {
+                return Some((a, b, c1, Some(c2)));
+            }
+            if x1 == b && x2 == a {
+                return Some((a, b, c2, Some(c1)));
+            }
         }
         None
+    }
+
+    /// Matches `v_mul_legacy_f32` zero-guard selects (`select(z, +0.0, fmul(a, b))`),
+    /// returning `(a, b, single_guarded_x)`.
+    fn match_legacy_mul_select(&self, cond: V, t: V, f: V) -> Option<(V, V, bool)> {
+        let (a, b, _, cb) = self.match_legacy_mul_select_parts(cond, t, f)?;
+        Some((a, b, cb.is_none()))
     }
 
     /// Whether `v` is an `i32` (or narrower) int-to-float conversion, which is
@@ -1483,16 +1769,292 @@ impl Module {
         let pa = self.float_nonneg_info(a, DEPTH);
         let pb = self.float_nonneg_info(b, DEPTH);
         let safe = if single {
-            (pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some())
+            pa.nonzero
+                || (pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some())
                 || (self.is_int_to_fp_no_neg_zero(a) && self.is_pos_normal_f32_const(b))
         } else {
-            (pa.nonneg_zero && pa.bound.is_some() && pb.nonneg_zero && pb.bound.is_some())
+            (pa.nonzero && pb.nonzero)
+                || (pa.nonneg_zero && pa.bound.is_some() && pb.nonneg_zero && pb.bound.is_some())
                 || (self.is_pos_normal_f32_const(a)
                     && (pb.nonneg_zero || self.is_int_to_fp_no_neg_zero(b)))
                 || (self.is_pos_normal_f32_const(b)
                     && (pa.nonneg_zero || self.is_int_to_fp_no_neg_zero(a)))
         };
         safe.then_some(f)
+    }
+
+    /// Returns `true` only if no downstream consumer of `root` can observe a
+    /// difference between `-0.0f32` and `+0.0f32` (conservative forward BFS
+    /// over a strict whitelist; rejects `fdiv` denominators, `Rsqrt`, stores,
+    /// outputs, texture ops, and integer bit-inspections).
+    fn sign_of_zero_unobserved(&self, root: u32, uses: &[Vec<u32>]) -> bool {
+        const MAX_VISITS: usize = 64;
+        let mut queue = Vec::with_capacity(16);
+        let mut seen = Vec::with_capacity(16);
+        queue.push(root);
+        seen.push(root);
+        let mut head = 0;
+        let finite_non_neg_zero = |v: V| -> bool {
+            matches!(
+                v,
+                V::Const(c) if matches!(
+                    self.consts[c as usize].1,
+                    Const::Float(bits) if f32::from_bits(bits).is_finite() && bits != 0x8000_0000
+                )
+            )
+        };
+        let finite_nonzero_or_neg_zero = |v: V| -> bool {
+            matches!(
+                v,
+                V::Const(c) if matches!(
+                    self.consts[c as usize].1,
+                    Const::Float(bits) if f32::from_bits(bits).is_finite() && bits != 0
+                )
+            )
+        };
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let curv = V::Inst(cur);
+            for &u in &uses[cur as usize] {
+                let u_ty = self.insts[u as usize].ty;
+                let u_is_float = matches!(self.types[u_ty.0 as usize], TypeDef::Float);
+                enum Step {
+                    Absorb,
+                    Propagate,
+                    Reject,
+                }
+                let step = match &self.insts[u as usize].op {
+                    // Float comparisons never distinguish -0.0 from +0.0.
+                    Op::Cmp(_, _, _) => Step::Absorb,
+                    Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => Step::Absorb,
+                    // Bitcast float -> i32: only safe if every i32 user clears bit 31
+                    // or bitcasts straight back to float.
+                    Op::Cast(Cast::Bitcast, _) if self.int_bits(u_ty) == Some(32) => {
+                        let mut ok = true;
+                        for &bu in &uses[u as usize] {
+                            match &self.insts[bu as usize].op {
+                                Op::Bin(Bin::And, a, b)
+                                    if self.int_k(*a) == Some((32, 0x7fff_ffff))
+                                        || self.int_k(*b) == Some((32, 0x7fff_ffff)) => {}
+                                Op::Cast(Cast::Bitcast, _)
+                                    if matches!(
+                                        self.types[self.insts[bu as usize].ty.0 as usize],
+                                        TypeDef::Float
+                                    ) =>
+                                {
+                                    if !seen.contains(&bu) {
+                                        if seen.len() >= MAX_VISITS {
+                                            return false;
+                                        }
+                                        seen.push(bu);
+                                        queue.push(bu);
+                                    }
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok { Step::Absorb } else { Step::Reject }
+                    }
+                    Op::Bin(Bin::Add, a, b) if u_is_float => {
+                        let other = if *a == curv { *b } else { *a };
+                        if finite_non_neg_zero(other) {
+                            Step::Absorb
+                        } else {
+                            Step::Propagate
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b) if u_is_float => {
+                        if *a == curv && *b != curv && finite_nonzero_or_neg_zero(*b) {
+                            // (-0.0) - (-0.0) == +0.0; (-0.0) - k == -k for k != 0.
+                            // Note: (-0.0) - (+0.0) == -0.0, so +0.0 does NOT absorb!
+                            Step::Absorb
+                        } else if *b == curv && *a != curv && finite_non_neg_zero(*a) {
+                            // (+0.0) - (±0.0) == +0.0; k - (±0.0) == k for k != 0.
+                            Step::Absorb
+                        } else {
+                            Step::Propagate
+                        }
+                    }
+                    Op::Bin(Bin::Mul, _, _) if u_is_float => Step::Propagate,
+                    // `fdiv`: denominator observes -0.0 (1 / -0.0 = -Inf != +Inf)!
+                    Op::Bin(Bin::UDiv, _, denom) if u_is_float => {
+                        if *denom == curv {
+                            Step::Reject
+                        } else {
+                            Step::Propagate
+                        }
+                    }
+                    Op::Select(_, _, _) | Op::Phi(_) if u_is_float => Step::Propagate,
+                    Op::Call(f, args) => {
+                        let code = args.first().and_then(|&a| self.int_k(a)).map(|(_, c)| c);
+                        match (self.funcs[*f as usize].name.as_str(), code, args.get(1..)) {
+                            // FAbs(6), Cos(12), Exp(21), Log(23) all collapse -0.0 == +0.0.
+                            ("dx.op.unary.f32", Some(6 | 12 | 21 | 23), _) => Step::Absorb,
+                            // Saturate(7), Sin(13), Tan(14), Frc(22), Sqrt(24), Round_*(26..=29)
+                            // preserve -0.0 or only affect zero sign -> propagate conservatively.
+                            ("dx.op.unary.f32", Some(7 | 13 | 14 | 22 | 24 | 26..=29), _) => {
+                                Step::Propagate
+                            }
+                            ("dx.op.binary.f32", Some(35), Some(&[a, b])) => {
+                                let other = if a == curv { b } else { a };
+                                if self.is_pos_normal_f32_const(other) {
+                                    Step::Absorb
+                                } else {
+                                    Step::Propagate
+                                }
+                            }
+                            ("dx.op.binary.f32", Some(36), Some(&[a, b])) => {
+                                let other = if a == curv { b } else { a };
+                                if self.is_neg_normal_f32_const(other) {
+                                    Step::Absorb
+                                } else {
+                                    Step::Propagate
+                                }
+                            }
+                            ("dx.op.tertiary.f32", Some(46), Some(&[_, _, c])) => {
+                                if c != curv && finite_non_neg_zero(c) {
+                                    Step::Absorb
+                                } else {
+                                    Step::Propagate
+                                }
+                            }
+                            _ => Step::Reject,
+                        }
+                    }
+                    _ => Step::Reject,
+                };
+                match step {
+                    Step::Absorb => {}
+                    Step::Propagate => {
+                        if !seen.contains(&u) {
+                            if seen.len() >= MAX_VISITS {
+                                return false;
+                            }
+                            seen.push(u);
+                            queue.push(u);
+                        }
+                    }
+                    Step::Reject => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// Deep memoized `v_mul_legacy_f32` guard folding and 2->1 guard reduction:
+    /// removes guards proven redundant either bit-exactly (via deeper `FloatNonNeg`
+    /// with `nonzero`, `bitcast`/`phi`/`select`, and guarded `rsqrt`) or when
+    /// `-0.0` vs `+0.0` is strictly unobserved by every downstream consumer.
+    fn simplify_legacy_mul(&mut self) -> bool {
+        let mut candidates: Vec<(u32, V, V, V, Option<V>, V)> = Vec::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                    && let Op::Select(c, t, f) = self.insts[i as usize].op
+                    && let Some((a, b, ca, cb)) = self.match_legacy_mul_select_parts(c, t, f)
+                {
+                    candidates.push((i, a, b, ca, cb, f));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        let n = self.insts.len();
+        let mut uses: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(def) = v {
+                        uses[def as usize].push(i);
+                    }
+                });
+            }
+        }
+        let mut memo: Vec<Option<FloatNonNeg>> = vec![None; n];
+        let mut visiting: Vec<bool> = vec![false; n];
+        let mut repl: Vec<Option<V>> = vec![None; n];
+        let mut reduced: Vec<(u32, V)> = Vec::new();
+        const DEPTH: u32 = 24;
+
+        for (i, a, b, ca, cb, f) in candidates {
+            if a == b {
+                repl[i as usize] = Some(f);
+                continue;
+            }
+            let pa = self.float_nonneg_info_cached(a, DEPTH, &mut memo, &mut visiting);
+            let pb = self.float_nonneg_info_cached(b, DEPTH, &mut memo, &mut visiting);
+            match cb {
+                None => {
+                    // Single-factor guard `select(a == 0, +0.0, a * b)`
+                    let exact = pa.nonzero
+                        || (pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some())
+                        || (self.is_int_to_fp_no_neg_zero(a) && self.is_pos_normal_f32_const(b));
+                    if exact || (pb.bound.is_some() && self.sign_of_zero_unobserved(i, &uses)) {
+                        repl[i as usize] = Some(f);
+                    }
+                }
+                Some(c_b) => {
+                    // Two-factor guard `select((a == 0) || (b == 0), +0.0, a * b)`
+                    let exact = (pa.nonzero && pb.nonzero)
+                        || (pa.nonneg_zero
+                            && pa.bound.is_some()
+                            && pb.nonneg_zero
+                            && pb.bound.is_some())
+                        || (self.is_pos_normal_f32_const(a)
+                            && (pb.nonneg_zero || self.is_int_to_fp_no_neg_zero(b)))
+                        || (self.is_pos_normal_f32_const(b)
+                            && (pa.nonneg_zero || self.is_int_to_fp_no_neg_zero(a)));
+                    if exact {
+                        repl[i as usize] = Some(f);
+                        continue;
+                    }
+                    let unobs =
+                        (pa.bound.is_some() || pb.bound.is_some()) && self.sign_of_zero_unobserved(i, &uses);
+                    if unobs && pa.bound.is_some() && pb.bound.is_some() {
+                        repl[i as usize] = Some(f);
+                        continue;
+                    }
+                    // Partial 2->1 guard reduction:
+                    if pa.nonzero {
+                        reduced.push((i, c_b));
+                    } else if pb.nonzero {
+                        reduced.push((i, ca));
+                    } else if unobs && pb.bound.is_some() {
+                        reduced.push((i, c_b));
+                    } else if unobs && pa.bound.is_some() {
+                        reduced.push((i, ca));
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for (i, new_cond) in reduced {
+            if let Op::Select(ref mut c, _, _) = self.insts[i as usize].op {
+                *c = new_cond;
+                changed = true;
+            }
+        }
+        if repl.iter().any(Option::is_some) {
+            let (blocks, insts) = (&mut self.blocks, &mut self.insts);
+            for blk in blocks.iter_mut() {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+            for blk in blocks.iter() {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                }
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// Strips low-16-bit bitwise modifications (`or`/`xor` with `< 65536`,
@@ -1704,6 +2266,16 @@ impl Module {
                                     }
                                     let ns = self.k(ty, bits, total);
                                     self.insts[i as usize].op = Op::Bin(Bin::LShr, x, ns);
+                                    *changed = true;
+                                }
+                            }
+                            Op::Bin(Bin::Shl, x, s1v) => {
+                                // `(x << s) >> s` is bit-exact `x & (all >> s)`.
+                                if let Some((_, s1)) = self.int_k(s1v)
+                                    && s1 == u64::from(s)
+                                {
+                                    let mask = self.k(ty, bits, all >> s);
+                                    self.insts[i as usize].op = Op::Bin(Bin::And, x, mask);
                                     *changed = true;
                                 }
                             }
@@ -2174,6 +2746,17 @@ impl Module {
                             cur_args.swap(1, 2);
                         }
                         *changed = true;
+                    }
+                    return None;
+                }
+                if name == "dx.op.binary.f32" && args.len() == 3 {
+                    let (opv, a, b) = (args[0], args[1], args[2]);
+                    let opcode = self.int_k(opv)?.1 as u32;
+                    if matches!(opcode, 35 | 36)
+                        && a == b
+                        && self.float_nonneg_info(a, 8).bound.is_some()
+                    {
+                        return Some(a);
                     }
                     return None;
                 }
@@ -2838,8 +3421,7 @@ impl Module {
             b.body.iter().any(|&i| {
                 matches!(&self.insts[i as usize].op, Op::Call(f, args)
                     if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
-                        && args.len() >= 4
-                        && is_false(self, args[3]))
+                        && args.len() >= 4)
             })
         });
         if !any_handle || self.blocks.len() <= 1 {
@@ -2899,7 +3481,7 @@ impl Module {
             a
         };
 
-        let mut handles: Vec<(u32, usize, HandleSig)> = Vec::new();
+        let mut handles: Vec<(u32, usize, bool, HandleSig)> = Vec::new();
         let mut groups: HashMap<HandleSig, Vec<(u32, usize)>> = HashMap::new();
         let mut sig_memo: Vec<Option<HandleSig>> = vec![None; self.insts.len()];
         for &b in &tree.order {
@@ -2907,11 +3489,11 @@ impl Module {
                 if let Op::Call(f, args) = &self.insts[i as usize].op
                     && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
                     && args.len() >= 4
-                    && is_false(self, args[3])
                     && let Some(sig) = self.inst_handle_sig(i, 16, &mut sig_memo)
                 {
+                    let uniform = is_false(self, args[3]);
                     groups.entry(sig.clone()).or_default().push((i, b));
-                    handles.push((i, b, sig));
+                    handles.push((i, b, uniform, sig));
                 }
             }
         }
@@ -2944,7 +3526,7 @@ impl Module {
             }
         };
 
-        for (h, b, sig) in handles {
+        for (h, b, uniform, sig) in handles {
             let Some(min_d) = handle_min_depth(h, &mut depth_memo) else {
                 continue;
             };
@@ -2960,17 +3542,19 @@ impl Module {
                     goal = Some(lca);
                 }
             }
-            for (header, in_loop) in &loops {
-                if !in_loop[b] || *header == 0 {
-                    continue;
-                }
-                let exit_dom = tree.idom[*header];
-                if exit_dom != usize::MAX
-                    && min_d <= depth[exit_dom]
-                    && depth[exit_dom] < depth[b]
-                    && goal.is_none_or(|g| depth[exit_dom] < depth[g])
-                {
-                    goal = Some(exit_dom);
+            if uniform {
+                for (header, in_loop) in &loops {
+                    if !in_loop[b] || *header == 0 {
+                        continue;
+                    }
+                    let exit_dom = tree.idom[*header];
+                    if exit_dom != usize::MAX
+                        && min_d <= depth[exit_dom]
+                        && depth[exit_dom] < depth[b]
+                        && goal.is_none_or(|g| depth[exit_dom] < depth[g])
+                    {
+                        goal = Some(exit_dom);
+                    }
                 }
             }
             if let Some(g) = goal
@@ -7040,6 +7624,189 @@ mod legacy_mul_fold_tests {
             2,
             "FMin(FAbs(a), FAbs(b)) == 0 guard must keep select (including 0x0000_0001 * f32::MAX)"
         );
+    }
+
+    #[test]
+    fn sign_of_zero_unobserved_and_partial_guard_reduction_with_negative_controls() {
+        let count_op_in = |m: &Module, pred_fn: &dyn Fn(&Op) -> bool| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&i| pred_fn(&m.insts[i as usize].op))
+                .count()
+        };
+
+        // 1) Positive: single-factor unknown * +0.5 feeding `fadd(_, 1.0)` -> folds completely.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, _) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let half = s.m.f32(0.5f32.to_bits());
+            let one = s.m.f32(1.0f32.to_bits());
+            let mul = emit_legacy_mul(&mut s, b, xf, half);
+            let sum = s.m.bin(b, Bin::Add, mul, one);
+            sink_f32(&mut s, b, sum);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 0, "single-factor feeding fadd(_, 1.0) must fold");
+        }
+
+        // 2) Positive: single-factor unknown * -2.0 feeding `fcmp` -> folds completely.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, _) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let neg2 = s.m.f32((-2.0f32).to_bits());
+            let zero = s.m.f32(0);
+            let one = s.m.f32(1.0f32.to_bits());
+            let mul = emit_legacy_mul(&mut s, b, xf, neg2);
+            let gt = s.m.cmp(b, pred::OGT, mul, zero);
+            let res = s.m.select(b, gt, one, zero);
+            sink_f32(&mut s, b, res);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            // Only the `gt ? 1.0 : 0.0` select remains, the legacy_mul select is gone.
+            assert_eq!(count_selects(&s.m), 1, "single-factor neg const feeding fcmp must fold");
+        }
+
+        // 3) Positive: two-factor `rsqrt(FMax(sat_x, 1e-4)) * unknown_y` -> partial 2->1 reduction
+        //    (rsqrt(FMax(finite, eps)) is finite && nonzero -> drops `a == 0` and `or`).
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let eps = s.m.f32(1e-4f32.to_bits());
+            let clamped = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[sat_x, eps]);
+            let rsq = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[clamped]);
+            let mul = emit_legacy_mul(&mut s, b, rsq, yf);
+            sink_f32(&mut s, b, mul);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 1, "select remains for unknown_y");
+            assert_eq!(
+                count_op_in(&s.m, &|op| matches!(op, Op::Bin(Bin::Or, _, _))),
+                0,
+                "2->1 reduction must drop the OR"
+            );
+            assert_eq!(
+                count_op_in(&s.m, &|op| matches!(op, Op::Cmp(pred::OEQ, _, _))),
+                1,
+                "2->1 reduction must leave only one OEQ"
+            );
+        }
+
+        // 4) Negative BLUE: single-factor feeding `fdiv(1.0, res)` MUST KEEP select (`1/-0.0 = -Inf`).
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, _) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let half = s.m.f32(0.5f32.to_bits());
+            let one = s.m.f32(1.0f32.to_bits());
+            let mul = emit_legacy_mul(&mut s, b, xf, half);
+            let inv = s.m.bin(b, Bin::UDiv, one, mul);
+            let gt = s.m.cmp(b, pred::OGT, inv, one);
+            let res = s.m.select(b, gt, one, half);
+            sink_f32(&mut s, b, res);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 2, "fdiv denominator observes -0.0 and MUST keep select");
+        }
+
+        // 5) Negative BLUE: single-factor feeding `fsub(res, +0.0)` then `Rsqrt` MUST KEEP select.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, _) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let half = s.m.f32(0.5f32.to_bits());
+            let zero = s.m.f32(0);
+            let mul = emit_legacy_mul(&mut s, b, xf, half);
+            let sub0 = s.m.bin(b, Bin::Sub, mul, zero);
+            let rsq = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[sub0]);
+            let gt = s.m.cmp(b, pred::OGT, rsq, zero);
+            let res = s.m.select(b, gt, half, zero);
+            sink_f32(&mut s, b, res);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 2, "fsub(_, +0.0) -> Rsqrt observes -0.0 and MUST keep select");
+        }
+
+        // 6) Negative BLUE: `rsqrt(FMax(unknown_x, 1e-4))` can be +0.0 when `unknown_x == +Inf`,
+        //    so with observed `-0.0` it must NOT drop `a == 0`.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let eps = s.m.f32(1e-4f32.to_bits());
+            let clamped = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[xf, eps]);
+            let rsq = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[clamped]);
+            let mul = emit_legacy_mul(&mut s, b, rsq, yf);
+            sink_f32(&mut s, b, mul);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(
+                count_op_in(&s.m, &|op| matches!(op, Op::Bin(Bin::Or, _, _))),
+                1,
+                "rsqrt(FMax(unknown, eps)) can be +0.0 for +Inf and must keep both guards when -0.0 is observed"
+            );
+        }
+
+        // 7) P2.1 + P2.2: `(x << 5) >> 5` -> `and x, 0x07ff_ffff`, `(x << 5) >> 4` stays,
+        //    and `FMax(sat_x, sat_x)` -> `sat_x` while `FMax(unknown, unknown)` stays.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let k5 = s.m.i32(5);
+            let k4 = s.m.i32(4);
+            let shl1 = s.m.bin(b, Bin::Shl, xi, k5);
+            let shr1 = s.m.bin(b, Bin::LShr, shl1, k5);
+            let shl2 = s.m.bin(b, Bin::Shl, yi, k5);
+            let shr2 = s.m.bin(b, Bin::LShr, shl2, k4);
+            let sum = s.m.bin(b, Bin::Add, shr1, shr2);
+            let sum_f = s.m.cast(b, Cast::Bitcast, sum, f32t);
+            sink_f32(&mut s, b, sum_f);
+
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let fmax_fin = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[sat_x, sat_x]);
+            let fmax_unk = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[xf, xf]);
+            let fsum = s.m.bin(b, Bin::Add, fmax_fin, fmax_unk);
+            sink_f32(&mut s, b, fsum);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+
+            assert_eq!(
+                count_op_in(&s.m, &|op| matches!(op, Op::Bin(Bin::And, _, _))),
+                1,
+                "(x << 5) >> 5 must fold to `and x, 0x07ff_ffff`"
+            );
+            assert_eq!(
+                count_op_in(&s.m, &|op| matches!(op, Op::Bin(Bin::LShr, _, _))),
+                1,
+                "only `(yi << 5) >> 4` keeps LShr"
+            );
+            assert_eq!(
+                count_op_in(&s.m, &|op| matches!(op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.binary.f32")),
+                1,
+                "FMax(sat_x, sat_x) must fold while FMax(unknown, unknown) stays"
+            );
+        }
     }
 }
 
