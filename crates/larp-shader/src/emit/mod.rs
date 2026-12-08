@@ -123,7 +123,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -214,7 +214,9 @@ pub(crate) fn set_test_native_f16_rne(on: Option<bool>) -> Option<bool> {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 128 coalescing contiguous raw SRV loads
+///   and cooperative wave scans, 256 raw SRV load reuse across write-free
+///   dominated blocks.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -1443,7 +1445,7 @@ mod tests {
         use super::bitcode::opt::{ALL, BARRIERS, HOIST, LICM, OPT_IN};
 
         assert_eq!(parse_shader_opt(None) & OPT_IN, 0);
-        assert_eq!(parse_shader_opt(Some("0x3ff")), ALL);
+        assert_eq!(parse_shader_opt(Some("0xfff")), ALL);
         assert_eq!(parse_shader_opt_licm(None), 0);
         assert_eq!(parse_shader_opt_licm(Some("")), 0);
         assert_eq!(parse_shader_opt_licm(Some("0")), 0);
