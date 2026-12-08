@@ -392,8 +392,8 @@ impl Context {
     }
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
-    /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// at even steps; returns any replaced history textures so the caller can retire them past GPU completion.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<Vec<ID3D12Resource>, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -405,11 +405,12 @@ impl Context {
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
-        // when theirs change.
+        // when theirs change. Allocate both replacements first so a failure never leaves mixed state, and return
+        // the prior resources for fence-retired release rather than dropping them while in flight.
         let like = |r: &ID3D12Resource| {
             // SAFETY: a live resource.
             let mut d = unsafe { r.GetDesc() };
@@ -424,10 +425,13 @@ impl Context {
                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
             })
         };
+        let mut retired = Vec::new();
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
-            history.valid = false;
+            let next_depth = make_resource(&like(f.depth), HISTORY_REST, "the depth before")?;
+            let next_vectors = make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?;
+            let h = &mut *history;
+            retired = replace_history_pair(&mut h.depth, &mut h.vectors, next_depth, next_vectors);
+            h.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
             return Err("no copies of the frame before".to_owned());
@@ -518,48 +522,53 @@ impl Context {
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
-        let all_uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-            },
-        };
         // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
         unsafe {
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+            let mut barriers = [uav_barrier_for(&self.keys), uav_barrier_for(&self.levels[0])];
+            let mut dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2], next_frame: bool| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                let targets = post_pass_uavs(pass, c.level as usize, next_frame);
+                if !targets.is_empty() {
+                    for (i, target) in targets.iter().enumerate() {
+                        barriers[i] = uav_barrier_for(match *target {
+                            UavTarget::Dilated => &self.dilated,
+                            UavTarget::Keys => &self.keys,
+                            UavTarget::Level(l) => &self.levels[l],
+                        });
+                    }
+                    list.ResourceBarrier(&barriers[..targets.len()]);
+                }
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, f.render, false);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
+                let next_frame = !show_b && k + 1 < count;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(CLEAR, table, &c, f.render, false);
+                    dispatch(KEYS, table, &c, f.render, false);
+                    dispatch(SCATTER, table, &c, f.render, false);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        dispatch(DOWN, table, &c, self.level_size[l + 1], false);
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(UP, table, &c, self.level_size[l], false);
                     }
                     c.level = 0;
                 }
-                dispatch(RESOLVE, table, &c, f.size);
+                dispatch(RESOLVE, table, &c, f.size, next_frame);
             }
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
@@ -580,7 +589,7 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
-        Ok(())
+        Ok(retired)
     }
 }
 
@@ -648,18 +657,12 @@ pub(crate) fn interface(
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
-    let all_uav = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    };
+    let output_uavs: Vec<_> = outputs.iter().map(uav_barrier_for).collect();
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
         // (the generator's writes to the frames finished before they are read here)
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.ResourceBarrier(&output_uavs);
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
@@ -668,7 +671,107 @@ pub(crate) fn interface(
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.ResourceBarrier(&output_uavs);
     }
     Ok(())
+}
+
+/// Replaces `depth` and `vectors` in place and returns any prior values so the caller can retire them after GPU work.
+fn replace_history_pair<T>(depth: &mut Option<T>, vectors: &mut Option<T>, next_depth: T, next_vectors: T) -> Vec<T> {
+    let mut retired = Vec::with_capacity(2);
+    if let Some(old) = depth.replace(next_depth) {
+        retired.push(old);
+    }
+    if let Some(old) = vectors.replace(next_vectors) {
+        retired.push(old);
+    }
+    retired
+}
+
+/// UAV resource written (or read and later overwritten) by an MVFG pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UavTarget {
+    Dilated,
+    Keys,
+    Level(usize),
+}
+
+/// Returns the targeted scratch UAV barriers required after `pass` (`level` for pyramid passes; `has_next_frame` for
+/// `RESOLVE` when `CLEAR` will overwrite scratch UAVs in the same `generate` call).
+fn post_pass_uavs(pass: usize, level: usize, has_next_frame: bool) -> &'static [UavTarget] {
+    match pass {
+        PREP => &[UavTarget::Dilated],
+        CLEAR => &[UavTarget::Keys, UavTarget::Level(0)],
+        KEYS => &[UavTarget::Keys],
+        SCATTER => &[UavTarget::Level(0)],
+        DOWN => match level {
+            0 => &[UavTarget::Level(1)],
+            1 => &[UavTarget::Level(2)],
+            2 => &[UavTarget::Level(3)],
+            3 => &[UavTarget::Level(4)],
+            4 => &[UavTarget::Level(5)],
+            5 => &[UavTarget::Level(6)],
+            _ => &[],
+        },
+        UP => match level {
+            0 => &[UavTarget::Level(0)],
+            1 => &[UavTarget::Level(1)],
+            2 => &[UavTarget::Level(2)],
+            3 => &[UavTarget::Level(3)],
+            4 => &[UavTarget::Level(4)],
+            5 => &[UavTarget::Level(5)],
+            _ => &[],
+        },
+        RESOLVE if has_next_frame => &[UavTarget::Keys, UavTarget::Level(0)],
+        RESOLVE => &[],
+        _ => &[],
+    }
+}
+
+/// Builds a resource-scoped D3D12 UAV barrier (`pResource != NULL`).
+fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLEAR, DOWN, KEYS, LEVELS, PREP, RESOLVE, SCATTER, UP, UavTarget, post_pass_uavs, replace_history_pair};
+
+    #[test]
+    fn replace_history_pair_returns_prior_entries_for_deferred_retirement() {
+        let mut depth = Some("old_depth");
+        let mut vectors = Some("old_vectors");
+        let retired = replace_history_pair(&mut depth, &mut vectors, "new_depth", "new_vectors");
+        assert_eq!(depth, Some("new_depth"));
+        assert_eq!(vectors, Some("new_vectors"));
+        assert_eq!(retired, vec!["old_depth", "old_vectors"]);
+
+        let mut empty_d = None;
+        let mut partial_v = Some("only_vectors");
+        let retired = replace_history_pair(&mut empty_d, &mut partial_v, "d2", "v2");
+        assert_eq!(retired, vec!["only_vectors"]);
+    }
+
+    #[test]
+    fn post_pass_uavs_covers_all_passes_without_global_barriers() {
+        assert_eq!(post_pass_uavs(PREP, 0, false), &[UavTarget::Dilated]);
+        assert_eq!(post_pass_uavs(CLEAR, 0, false), &[UavTarget::Keys, UavTarget::Level(0)]);
+        assert_eq!(post_pass_uavs(KEYS, 0, false), &[UavTarget::Keys]);
+        assert_eq!(post_pass_uavs(SCATTER, 0, false), &[UavTarget::Level(0)]);
+        for l in 0..LEVELS {
+            assert_eq!(post_pass_uavs(DOWN, l, false), &[UavTarget::Level(l + 1)]);
+            assert_eq!(post_pass_uavs(UP, l, false), &[UavTarget::Level(l)]);
+        }
+        assert_eq!(post_pass_uavs(RESOLVE, 0, true), &[UavTarget::Keys, UavTarget::Level(0)]);
+        assert_eq!(post_pass_uavs(RESOLVE, 0, false), &[]);
+    }
 }
