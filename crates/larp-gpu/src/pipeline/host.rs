@@ -694,6 +694,7 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
+        let promote_static_aniso_16 = crate::sampler::static_aniso_16_active();
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -811,8 +812,13 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            let promoted: Vec<larp_shader::emit::StaticSampler> = t
+                .static_samplers
+                .iter()
+                .map(|s| crate::sampler::promote_static_sampler(s, promote_static_aniso_16))
+                .collect();
+            places.extend(super::samplers::places(&host.device, &promoted));
+            for (n, s) in promoted.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
