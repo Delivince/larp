@@ -6004,6 +6004,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            built.reset_owing();
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -6027,11 +6028,12 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        let carried_entry = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        built.set_entry(i, carried_entry);
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -6082,9 +6084,8 @@ impl State {
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                built.set_entry(i, walked(e, &entry));
             }
-            built.owe();
             let reput = should_reput_table(changed, built.has_shift, host.shifts_held(), &built.words);
             if reput {
                 (built.chunk, built.offset, built.has_shift) = self.put(list, heap_key, host, &built.words, true)?;
@@ -7712,17 +7713,31 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
-    fn owe(&mut self) {
+    fn reset_owing(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
-        for &e in &self.entries {
-            if e & OWED != 0 {
-                let k = (e & crate::tablefill::INDEX) as usize;
-                self.owing[k / 64] |= 1 << (k % 64);
-                self.owed += 1;
-            }
+    }
+
+    fn note_owed(&mut self, e: u32) {
+        if e & OWED != 0 {
+            let k = (e & crate::tablefill::INDEX) as usize;
+            self.owing[k / 64] |= 1 << (k % 64);
+            self.owed += 1;
+        }
+    }
+
+    /// Record a rebuilt entry and its pending work in the same pass.
+    fn set_entry(&mut self, i: usize, e: u32) {
+        self.entries[i] = e;
+        self.note_owed(e);
+    }
+
+    /// Recompute pending work after invalidating a standing list.
+    fn owe(&mut self) {
+        self.reset_owing();
+        for i in 0..self.entries.len() {
+            self.note_owed(self.entries[i]);
         }
     }
 
@@ -8705,6 +8720,27 @@ mod tests {
         let own_has_shift = unsafe { write_table_words(own.as_mut_ptr(), &shifted_words, Some(&shifts), false) };
         assert!(!own_has_shift);
         assert_eq!(own, shifted_words);
+    }
+
+    #[test]
+    fn rebuilding_records_pending_work_by_slot_and_counts_each_entry() {
+        let mut built = Built { words: vec![0; 131], entries: vec![0; 4], ..Default::default() };
+        built.reset_owing();
+        // Layout order can differ from slot order. Two entries can name the same slot.
+        for (i, e) in [130 | OWED, 64, 1 | OWED, 1 | OWED].into_iter().enumerate() {
+            built.set_entry(i, e);
+        }
+        assert_eq!(built.entries, [130 | OWED, 64, 1 | OWED, 1 | OWED]);
+        assert_eq!(built.owed, 3);
+        assert_eq!(built.owing, [2, 0, 4]);
+
+        // A later build starts from scratch, including after a partial build.
+        built.words.truncate(2);
+        built.entries.truncate(1);
+        built.reset_owing();
+        built.set_entry(0, 1);
+        assert_eq!(built.owed, 0);
+        assert_eq!(built.owing, [0]);
     }
 
     #[test]
