@@ -1964,6 +1964,24 @@ impl Module {
                 }
                 None
             }
+            Op::Call(f, ref args) if self.funcs[f as usize].name == "dx.op.legacyF16ToF32" => {
+                // The conversion reads only the low 16 bits. Other users of
+                // the same masked dword may still need its upper bits clear.
+                let [_, V::Inst(input)] = args.as_slice() else { return None };
+                let Op::Bin(Bin::And, a, b) = self.insts[*input as usize].op else { return None };
+                let keeps_half = |v| self.int_k(v).is_some_and(|(_, mask)| mask & 0xffff == 0xffff);
+                let raw = if keeps_half(b) {
+                    a
+                } else if keeps_half(a) {
+                    b
+                } else {
+                    return None;
+                };
+                let Op::Call(_, args) = &mut self.insts[i as usize].op else { unreachable!() };
+                args[1] = raw;
+                *changed = true;
+                None
+            }
             Op::Cast(op, x) => {
                 let from = self.type_of(x);
                 let through = match x {
@@ -4605,6 +4623,31 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn half_conversion_only_needs_the_low_bits_of_its_input() {
+        let mut m = Module::default();
+        let word = m.int(32);
+        let float = m.float();
+        let signature = m.func_ty(float, vec![word, word]);
+        let convert = m.function("dx.op.legacyF16ToF32", signature, Some(Attr::ReadNone), false);
+        let block = m.new_block();
+        let input = m.undef(word);
+        let opcode = m.i32(131);
+        for (bits, reversed, redundant) in [(0xffff, false, true), (0x8000ffff, true, true), (0xfffe, false, false)] {
+            let mask = m.i32(bits);
+            let (a, b) = if reversed { (mask, input) } else { (input, mask) };
+            let masked = m.bin(block, Bin::And, a, b);
+            let V::Inst(call) = m.call(block, convert, vec![opcode, masked]) else { unreachable!() };
+            let mut changed = false;
+            m.simplify(call, &mut changed);
+            let Op::Call(_, args) = &m.insts[call as usize].op else { unreachable!() };
+            assert_eq!(changed, redundant);
+            assert_eq!(args[1], if redundant { input } else { masked });
+            let V::Inst(i) = masked else { unreachable!() };
+            assert!(matches!(m.insts[i as usize].op, Op::Bin(Bin::And, x, y) if (x, y) == (a, b)));
+        }
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {

@@ -662,6 +662,24 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    #[test]
+    fn half_conversion_ignores_the_other_half_of_the_register() {
+        // v_and_b32 v0, 0xffff, v1; v_cvt_f32_f16 v0, v0.
+        let shader = build_valu_cs(&[0x1b << 25 | 1 << 9 | 0xff, 0xffff, vop1(0x00b, 0, vgpr(0))]);
+        let cases = [
+            (0x0000, 0.0f32), (0x8000, -0.0), (0x0001, 2.0f32.powi(-24)),
+            (0xbc00, -1.0), (0x7bff, 65504.0), (0x7c00, f32::INFINITY), (0x7e00, f32::NAN),
+        ];
+        let inputs = cases.map(|(low, expected)| [0xa5a5_0000 | low, expected.to_bits(), 0, 0]);
+        run_cases(&shader, &inputs, |backend, [word, expected, ..], got| {
+            if f32::from_bits(expected).is_nan() {
+                assert!(f32::from_bits(got).is_nan(), "{backend}: {word:#x}");
+            } else {
+                assert_eq!(got, expected, "{backend}: {word:#x}");
+            }
+        });
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.
