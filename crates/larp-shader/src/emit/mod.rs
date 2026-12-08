@@ -532,6 +532,10 @@ fn psv_entry_name(d: &[u8]) -> Option<&[u8]> {
     Some(&name[..end])
 }
 
+// The entry-point prefix covers one material family (24 archived variants, 14 with matching
+// skips) whose hashes change with each permutation, so a by-hash list would need an entry
+// for each variant and miss new ones. Per-program rules still win because this lowering
+// runs only when no `by_hash` rule applies.
 fn terrain_producer(c: &Container) -> bool {
     c.part(FourCC::PSV0).and_then(|part| psv_entry_name(part.data))
         .is_some_and(|name| name.starts_with(b"MSTS_VS_TerrainTransformPassthrough_"))
