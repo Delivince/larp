@@ -5215,8 +5215,15 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if !rtz && super::native_f16_rne() {
-            return self.f16_bits_native_rne(f);
+        if super::native_f16_rne() {
+            if rtz && host_nvidia() {
+                // On NVIDIA D3D12, dx.op.legacyF32ToF16 (opcode 130) rounds toward zero in 1 hardware op
+                // instead of 42 integer ops (84 -> 2 ops per v_cvt_pkrtz_f16_f32).
+                return self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+            }
+            if !rtz {
+                return self.f16_bits_native_rne(f);
+            }
         }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
