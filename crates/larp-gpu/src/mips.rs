@@ -227,8 +227,9 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::mpsc;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1929,6 +1930,44 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    /// Its detile is on the detile thread ([`send_detile`]) and has not
+    /// landed: [`level_image`] waits for that landing (outside the handles'
+    /// lock) before it reads. None when the detile ran on the placing
+    /// thread ([`FALLBACK`], or the older synchronous way).
+    landing: Option<Arc<Land>>,
+}
+
+/// A deferred detile's landing: its thread sets the flag once its job is
+/// over — landed, skipped, or lost to a panic — and every waiter is woken.
+/// A waiter takes its own `Arc` of this out of the record and waits
+/// without the handles' lock ([`level_image`]), so the record can go
+/// before the job does ([`run_detile`]'s liveness check) without a lost
+/// wake.
+struct Land(Mutex<bool>, Condvar);
+
+impl Land {
+    fn fresh() -> Self {
+        Land(Mutex::new(false), Condvar::new())
+    }
+
+    /// Tells the landing. Idempotent: the job's thread and its loop may
+    /// both tell it.
+    fn land(&self) {
+        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.1.notify_all();
+    }
+
+    /// Waits for the landing. Unbounded on purpose: a detile always lands
+    /// (the thread signals every end of every job), and a timeout here
+    /// would hand `None` to front-end readers that take a live shown
+    /// handle's `None` as unreachable (`unreached`, apps/larp mips.rs).
+    fn wait(&self) {
+        let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.1.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -1949,15 +1988,25 @@ thread_local! {
     static NOTES: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A handle for loaded texture `l`, its texture complete at once: the bytes
-/// at `l.memory` are detiled here, on the calling thread, into upload
-/// memory by the full layout of `l.desc` (the levels and places the texture
-/// events take for the description, `crate::texevents::handle_shape`), and
-/// their upload is queued for the next submission's drain; the handle shows
-/// that texture from now on, and its level set never changes. The texture
-/// rests in the shader-read and copy-source states
+/// A handle for loaded texture `l`: the bytes at `l.memory` are detiled by
+/// the full layout of `l.desc` (the levels and places the texture events
+/// take for the description, `crate::texevents::handle_shape`) into upload
+/// memory, whose upload is queued for a submission's drain; the handle
+/// shows that texture from now on, and its level set never changes. The
+/// texture rests in the shader-read and copy-source states
 /// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
 /// thread's place ([`placed_pages`]). Never 0.
+///
+/// The detile runs off this thread where it can: the placing thread takes
+/// a snapshot of the bytes (the pages they lie in are given up to the
+/// system at the place's end, `crate::streamed::give_up`) and hands it to
+/// the detile thread, so a world traversal's place no longer stalls on the
+/// swizzle. The handle is live and its texture shown at once, as before;
+/// its bytes arrive with a later drain than they used to — the same
+/// visible-but-empty window a hand-out already has until its first drain,
+/// now a few submissions long. Over the snapshot budget, or where no
+/// thread took the job, the detile runs here, as it always did (counted
+/// by `FALLBACK`).
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
@@ -1973,6 +2022,19 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     };
     let prefix_len = l.row_prefix_len.min(bytes.len());
     let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
+    // The detile goes to the detile thread where it can (see this
+    // function's doc): the snapshot's bytes are reserved against the
+    // budget first, so one over-busy stretch falls back whole, and the
+    // reserve is given back at every end of the job — its thread's, the
+    // send's failure, and the refusals below.
+    let detile_possible = hosted.is_some() && !bytes.is_empty();
+    let cap = staged_cap();
+    let staged = detile_possible.then(|| STAGED.fetch_add(bytes.len(), Relaxed)).unwrap_or(0);
+    let defer = detile_possible && staged_fits(staged, bytes.len(), cap);
+    if detile_possible && !defer {
+        STAGED.fetch_sub(bytes.len(), Relaxed);
+    }
+    let land = defer.then(Land::fresh).map(Arc::new);
     let range = Range {
         kind: Kind::Whole,
         texinfo: l.texture,
@@ -1996,33 +2058,73 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix,
+            unsent: None,
+            sent: false,
+            landing: land.clone(),
+        })),
     };
+    // The detile's job, made where the detile would have run: the thread
+    // detiles a snapshot of the bytes; the fallback path keeps the
+    // placing thread's slice and detiles below, as always.
+    let mut job = defer.then(|| {
+        let shape = shape.as_ref().expect("a deferred detile's shape");
+        let hosted = hosted.as_ref().expect("a deferred detile's texture");
+        Job {
+            handle: 0,
+            named: texture,
+            shape: shape.clone(),
+            hosted: hosted.clone(),
+            bytes: Arc::from(bytes),
+            mips: shape.layout().desc.mips,
+            size: bytes.len(),
+            land: land.expect("a deferred detile's landing"),
+        }
+    });
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-            let layout = shape.layout();
-            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
-                premise(PLACE, || {
-                    format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                         where the layout puts them (size {:#x}): not uploaded",
-                        l.size, layout.size
-                    )
-                });
-            }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             record.shown = Some((0, shape.clone(), hosted.clone()));
+            if job.is_none() {
+                // The placing thread's own detile: the shape's whole level
+                // set, from the bytes where the layout puts them.
+                let mips = shape.layout().desc.mips;
+                let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+                let layout = shape.layout();
+                let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+                let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
+                if d.misplaced || missing > 0 {
+                    premise(PLACE, || {
+                        format!(
+                            "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                             where the layout puts them (size {:#x}): not uploaded",
+                            l.size, layout.size
+                        )
+                    });
+                }
+                if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+                    && let Some(loading) = record.loaded.as_mut()
+                {
+                    loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                }
+                if d.upload.is_none()
+                    && let Some(loading) = record.loaded.as_mut()
+                {
+                    // No upload memory was cut for this detile: tell sent
+                    // at once, the same telling [`publish_detiled`] makes
+                    // — a reader before the first drain must not find the
+                    // record with neither `unsent` nor `sent`
+                    // ([`level_image`]'s readers take the card, which
+                    // holds what a NO_UPLOAD hand-out's holds).
+                    loading.sent = true;
+                }
+                ops.extend(d.upload);
+                ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+            }
         }
         _ => premise(PLACE, || {
             format!(
@@ -2036,22 +2138,570 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         if handle == HANDLE {
             return handle;
         }
-        // The entry and the ops under the queue's lock, as at a change's
-        // completion: a drain takes both or neither.
-        if let (Some(shape), Some(hosted)) = (&shape, &hosted)
-            && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
-        {
-            *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+        if let (Some(shape), Some(hosted)) = (&shape, &hosted) {
+            if job.is_some() {
+                // The entry is the registry's at once: a view resolves to
+                // the texture, whose bytes the detile thread is bringing.
+                // Its upload and Shows queue with the landing's publish
+                // ([`run_detile`]); a drain without them loses nothing —
+                // a drain of no ops, and a handle's texture waits for no
+                // op at its entry (`texevents`).
+                crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+            } else if let Some(Op::Shows { handle: h, .. }) = ops.last_mut() {
+                // The entry and the ops under the queue's lock, as at a
+                // change's completion: a drain takes both or neither.
+                *h = handle;
+                let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+                crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+                queued.extend(ops);
+            }
         }
         handle
     });
-    if handle != HANDLE {
-        NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
+    if handle == HANDLE {
+        // No record was stored, so a job would find nothing: its staged
+        // bytes come back here.
+        if let Some(job) = job.take() {
+            STAGED.fetch_sub(job.size, Relaxed);
+            job.land.land();
+        }
+        return HANDLE;
     }
+    if let Some(job) = job.as_mut() {
+        job.handle = handle;
+    }
+    if let Some(job) = job.take() {
+        match send_detile(job) {
+            Ok(()) => add(DEFERRED, 1),
+            Err(job) => {
+                // No thread took it: the old path, right here. A panic
+                // of the detile does not unwind into the title's thread:
+                // the record stops sending readers to wait
+                // ([`detile_failed`]), the staged bytes come back, and
+                // the landing is told.
+                add(FALLBACK, 1);
+                let landed =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_detile(&job))).is_ok();
+                if !landed {
+                    detile_failed(job.handle);
+                }
+                STAGED.fetch_sub(job.size, Relaxed);
+                job.land.land();
+            }
+        }
+    }
+    NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     handle
+}
+
+/// The bytes of detiles the detile thread owes ([`send_detile`]): over the
+/// budget, the detile stays on the placing thread ([`hand_out_loaded`]),
+/// so one busy stretch cannot grow the snapshot backlog without bound. A
+/// job's bytes come back at every end of it (its thread's loop); the
+/// placing thread takes its own back wherever it does the detile itself.
+static STAGED: AtomicUsize = AtomicUsize::new(0);
+
+/// The staged-snapshot budget's ceiling, as `texevents` `BOUND` is for its
+/// own queue's uploads.
+const STAGED_BUDGET_MAX: usize = 256 << 20;
+
+/// The share of the memory the host still has free that the snapshots may
+/// take: an eighth of the lesser of the free physical RAM and the commit
+/// headroom, so the cap is bound by what was measured, all the way to
+/// zero (a 4 GiB machine with 1 GiB free stages 128 MiB; with 64 MiB
+/// free, 8; with none, nothing defers), and a texture bigger than the
+/// cap's room detiles on the placing thread whole ([`staged_fits`]).
+const STAGED_BUDGET_SHARE: u64 = 8;
+
+/// The staged budget now: an eighth of the lesser of the host's available
+/// physical RAM and its commit headroom (`crate::host::
+/// available_physical_ram` and `crate::host::available_commit_headroom`;
+/// `GlobalMemoryStatusEx` under Wine numbers both — the same probe
+/// `ram_idle_ms` scales its timeouts by), under the ceiling
+/// [`STAGED_BUDGET_MAX`]. Physical free RAM alone would miss a commit
+/// charge already standing against it, which is what pushes a host into
+/// the pagefile. A probe that failed measures nothing, and nothing is
+/// reserved on a measurement that failed: where neither probe answered,
+/// the budget is zero — the detile stays on the placing thread, as on
+/// `main`.
+fn staged_cap() -> usize {
+    staged_cap_for(
+        crate::host::available_physical_ram(),
+        crate::host::available_commit_headroom(),
+    )
+}
+
+/// [`staged_cap`]'s arithmetic, pure, so the bounds hold in a test: an
+/// eighth of the least the probes measured, under the ceiling — no
+/// floor — and zero where nothing was measured, which stages nothing.
+fn staged_cap_for(phys: Option<u64>, commit: Option<u64>) -> usize {
+    let measured = match (phys, commit) {
+        (Some(p), Some(c)) => p.min(c),
+        (Some(p), None) => p,
+        (None, Some(c)) => c,
+        (None, None) => 0,
+    };
+    usize::try_from(measured / STAGED_BUDGET_SHARE)
+        .unwrap_or(STAGED_BUDGET_MAX)
+        .min(STAGED_BUDGET_MAX)
+}
+
+/// Whether `add` staged bytes fit (`staged`: the total staged now, `cap`:
+/// [`staged_cap`] at the caller). A pure read: the taking back of an
+/// over-budget reserve is the caller's.
+fn staged_fits(staged: usize, add: usize, cap: usize) -> bool {
+    staged.saturating_add(add) <= cap
+}
+
+/// A loaded detile for the detile thread: everything [`detile`] needs, the
+/// snapshot instead of the title's bytes (which are given up at the
+/// place's end), and the landing to tell when it is over.
+struct Job {
+    /// The handle, as [`insert`] made it; the job is made with 0 and the
+    /// handle is written after the record is in.
+    handle: u64,
+    /// The texture's address, as the hand-out's premises name it.
+    named: usize,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    bytes: Arc<[u8]>,
+    mips: u32,
+    /// The staged bytes to give back to the budget at the job's end.
+    size: usize,
+    land: Arc<Land>,
+}
+
+/// Sends a job to the detile thread (`larp-detile`, started at the first
+/// one), or gives it back (`Err`) where the thread never started or the
+/// send failed: the caller runs it itself, on the placing thread. (The
+/// thread never leaves its `for` loop — its body catches panics and its
+/// sender lives for the process — so a failure here is a spawn that
+/// failed after all, or none at all; no job of a living thread is ever
+/// stranded, and with it no landing is never told.)
+fn send_detile(job: Job) -> Result<(), Job> {
+    static THREAD: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = mpsc::channel::<Job>();
+        let work = move || {
+            crate::host::frame_thread();
+            for job in receive {
+                // One job's panic must not take the thread down: the jobs
+                // behind it would strand their landings, and their staged
+                // bytes would never come back to the budget. Whatever
+                // became of the job — landed, skipped, or lost to a panic
+                // — its record stops sending readers to wait
+                // ([`detile_failed`]), its bytes are back, and its
+                // landing is told.
+                let landed =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_detile(&job))).is_ok();
+                if !landed {
+                    detile_failed(job.handle);
+                }
+                STAGED.fetch_sub(job.size, Relaxed);
+                job.land.land();
+            }
+        };
+        match std::thread::Builder::new().name("larp-detile".into()).spawn(work) {
+            Ok(_) => Some(Mutex::new(send)),
+            Err(e) => {
+                tracing::warn!("mips: no detile thread, loaded textures detile on the placing thread: {e}");
+                None
+            }
+        }
+    });
+    match thread {
+        Some(send) => send_or_take(send, job),
+        None => Err(job),
+    }
+}
+
+/// Sends `value`, or gives it back (`Err`) where the receiver is gone.
+fn send_or_take<T>(send: &Mutex<mpsc::Sender<T>>, value: T) -> Result<(), T> {
+    let send = send.lock().unwrap_or_else(|e| e.into_inner());
+    send.send(value).map_err(|e| e.0)
+}
+
+/// A job's detile, on the detile thread or the placing thread
+/// ([`send_detile`]'s fallback): the shape's whole level set from the
+/// snapshot, its upload queued with its Shows, and the `unsent` published
+/// in the record for [`level_image`] until the drain. The loop that calls
+/// this gives the staged bytes back and tells the landing.
+fn run_detile(job: &Job) {
+    // The handle may be gone already (nothing names it any more:
+    // `field_names` false, or `object_gone`): then nothing is owed it —
+    // not the detile, not its ops. (A hand-out's ops were queued at once
+    // and could land after a free; a job runs later and knows.)
+    let live = with_mips(|m| record(m, job.handle).is_ok());
+    if !live {
+        return;
+    }
+    let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None, LOADED_BYTES, false);
+    let layout = job.shape.layout();
+    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let missing = (job.mips * slices) as usize - d.done.len().min((job.mips * slices) as usize);
+    if d.misplaced || missing > 0 {
+        premise(PLACE, || {
+            format!(
+                "loaded texture {:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                 where the layout puts them (size {:#x}): not uploaded",
+                job.named, job.bytes.len(), layout.size
+            )
+        });
+    }
+    let base = d.base;
+    let (ops, unsent) = loaded_ops(job.handle, d.upload, base, &job.hosted);
+    publish_detiled(job.handle, ops, unsent);
+}
+
+/// A finished job's publication, on the detile thread or the placing
+/// thread's fallback: `unsent` into the record with its landing gone — a
+/// job with no upload told sent at once, in the same step, so no reader
+/// the landing wakes finds a record with neither `unsent` nor `sent`
+/// (the Shows only tells the registry at its later drain) — and its ops
+/// queued, and only while the same live loaded record is still
+/// there. The pre-check at [`run_detile`]'s start is a cheap skip; this
+/// is the guarantee: a handle released while its detile ran is owed
+/// nothing (its record can no longer be found), so its ops are dropped —
+/// the upload memory with them — and its staged bytes come back at the
+/// caller's end of the job, as at any other. True when published.
+fn publish_detiled(handle: u64, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
+    with_mips(|m| match record(m, handle) {
+        Ok(r) => match r.loaded.as_mut() {
+            Some(l) => {
+                let no_upload = unsent.is_none();
+                if let Some(u) = unsent {
+                    l.unsent = Some(u);
+                }
+                // The landing is told: no later reader of the record
+                // waits for it (a waiter that took the landing's `Arc`
+                // before is woken by the caller's telling all the same).
+                l.landing = None;
+                // With an upload, the reader goes to the record's
+                // `unsent` from here. Without one — the upload could not
+                // be cut, or no piece of the level set was in the
+                // snapshot — the drain's `sent` is what moves a reader
+                // of [`level_image`] to the card, and the Shows only
+                // drains at a later submission: a reader woken by the
+                // landing's telling would, before then, find nothing to
+                // wait for and no upload to read. So a job with no
+                // upload is told sent in the same step its landing goes:
+                // from this moment the record always says one of the
+                // two things a reader acts on (`unsent`, or `sent`), and
+                // the undrained stretch is never observable. What such
+                // a texture on the card holds is what a NO_UPLOAD
+                // hand-out's holds — the defined result of a detile
+                // whose upload could not be made. The drain's later
+                // `sent` says the same twice.
+                if no_upload {
+                    l.sent = true;
+                }
+                // The Shows is always among the ops (with no upload
+                // too): at the drain it tells the registry
+                // (`texevents::handle_sent`) and remakes the showing
+                // slots — there its `sent` is a second telling of what
+                // the record was already told above.
+                queue(ops);
+                true
+            }
+            // Not a loaded record (a handle's kind never changes; this
+            // cannot happen): nothing is owed it.
+            None => false,
+        },
+        // The handle is gone: nothing is owed it.
+        Err(_) => false,
+    })
+}
+
+/// A job was lost to a panic (the detile thread's `catch_unwind`, or the
+/// placing thread's own fallback): its record — if it still lives — must
+/// stop sending readers to wait, and must say what they read instead.
+/// Its landing goes and, its `unsent` never having been published (the
+/// publication and the landing's going are one step under the lock), it
+/// counts as sent with no upload: [`level_image`]'s readers take the
+/// handle's texture on the card from then on, which holds what a
+/// NO_UPLOAD hand-out's holds — the defined result of a detile that did
+/// not land, the same class as an upload that cannot be made, and never
+/// a wait.
+fn detile_failed(handle: u64) {
+    with_mips(|m| {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.landing = None;
+            if l.unsent.is_none() {
+                l.sent = true;
+            }
+        }
+    });
+}
+
+/// The ops a loaded detile queues, and what of it goes in the record: its
+/// upload first where upload memory was cut for it (with the `Unsent` the
+/// record keeps until the drain), and its `Shows` always — with no upload
+/// too, whose Shows at the drain tells the registry and remakes the
+/// showing slots (the record itself is told sent at its publication,
+/// [`publish_detiled`]).
+fn loaded_ops(handle: u64, upload: Option<Op>, base: *const u8, hosted: &Arc<Hosted>) -> (Vec<Op>, Option<Unsent>) {
+    let unsent = match &upload {
+        Some(Op::Upload { buffer, copies, .. }) => Some(Unsent { _buffer: buffer.clone(), base, copies: copies.clone() }),
+        _ => None,
+    };
+    let mut ops = Vec::with_capacity(2);
+    if let Some(op) = upload {
+        ops.push(op);
+    }
+    ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    (ops, unsent)
+}
+
+#[cfg(test)]
+mod loaded_detile_tests {
+    use super::{
+        detile_failed, publish_detiled, send_or_take, staged_cap, staged_cap_for, staged_fits, Land, STAGED,
+        STAGED_BUDGET_MAX,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// The budget admits a reserve up to the whole budget, refuses one
+    /// byte more, and the caller's taking back leaves no trace: a refused
+    /// detile must not push every later one onto the placing thread.
+    #[test]
+    fn the_snapshot_budget_refuses_only_what_does_not_fit() {
+        let cap = STAGED_BUDGET_MAX;
+        assert!(staged_fits(0, 256 << 20, cap));
+        assert!(!staged_fits(1, 256 << 20, cap));
+        assert!(staged_fits((256 << 20) - 1, 1, cap));
+        assert!(!staged_fits((256 << 20) - 1, 2, cap));
+        // One byte more than a whole budget's worth never fits.
+        assert!(!staged_fits(0, (256 << 20) + 1, cap));
+    }
+
+    /// The reserve-and-give-back contract on the real budget: a fitting
+    /// reserve shows in the total, a refused one is given back whole, and
+    /// the budget ends where it began.
+    #[test]
+    fn the_snapshot_budget_leaves_no_trace_behind_a_refusal() {
+        let cap = STAGED_BUDGET_MAX;
+        let was = STAGED.load(Relaxed);
+        let staged = STAGED.fetch_add(1 << 20, Relaxed);
+        assert!(staged_fits(staged, 1 << 20, cap));
+        let staged = STAGED.fetch_add((256 << 20) + 1, Relaxed);
+        assert!(!staged_fits(staged, (256 << 20) + 1, cap));
+        STAGED.fetch_sub((256 << 20) + 1, Relaxed);
+        STAGED.fetch_sub(1 << 20, Relaxed);
+        assert_eq!(STAGED.load(Relaxed), was);
+    }
+
+    /// A told landing wakes waiters that come after it (a job's thread
+    /// and its loop may both tell it), and its waiters that arrived
+    /// first are woken by a later telling, not before it.
+    #[test]
+    fn a_landing_is_told_once_and_wakes_every_waiter() {
+        let land = Arc::new(Land::fresh());
+        land.land();
+        land.land();
+        for _ in 0..4 {
+            let land = land.clone();
+            std::thread::spawn(move || land.wait()).join().expect("a waiter of a told landing");
+        }
+    }
+
+    #[test]
+    fn waiters_wait_until_a_later_landing_wakes_them() {
+        let land = Arc::new(Land::fresh());
+        let waiters: Vec<_> = (0..4)
+            .map(|_| {
+                let land = land.clone();
+                std::thread::spawn(move || land.wait())
+            })
+            .collect();
+        // A moment for the waiters to reach their wait (not needed for
+        // the result: one that has not reached it yet reads the told
+        // flag at once), then the landing — told twice, as the job's
+        // thread and its loop both would.
+        std::thread::sleep(Duration::from_millis(50));
+        land.land();
+        land.land();
+        for waiter in waiters {
+            waiter.join().expect("a woken waiter");
+        }
+    }
+
+    /// A send succeeds while a receiver lives, and gives the value back
+    /// (`Err`) once it does not — the caller's inline fallback, which
+    /// must then give the staged bytes back and tell the landing itself.
+    #[test]
+    fn a_send_fails_whole_when_the_receiver_is_gone() {
+        let (send, receive) = std::sync::mpsc::channel::<usize>();
+        let send = Mutex::new(send);
+        assert_eq!(send_or_take(&send, 7), Ok(()));
+        assert_eq!(receive.recv(), Ok(7));
+        drop(receive);
+        assert_eq!(send_or_take(&send, 9), Err(9));
+    }
+
+    /// The next synthetic handle: a map's key is the address, and tests
+    /// must not collide on it.
+    static NEXT: AtomicU64 = AtomicU64::new(0xE000_0000);
+
+    /// A synthetic loaded record, in the map: its handle (never
+    /// [`super::HANDLE`]). The caller releases it with
+    /// [`super::field_names`] `false` when done.
+    fn a_loaded_record(landing: Option<Arc<Land>>) -> u64 {
+        let desc = [7u32; 14];
+        let record = super::Record {
+            range: super::Range {
+                kind: super::Kind::Whole,
+                texinfo: NEXT.fetch_add(1 << 20, Relaxed) as usize,
+                class: 0,
+                desc,
+                first: 0,
+                size: 1 << 20,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: crate::resource::placed_desc_key(&desc),
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 0,
+            changes: std::collections::VecDeque::new(),
+            next_change: 0,
+            cpu_slices: std::collections::BTreeMap::new(),
+            cpu_image: None,
+            loaded: Some(Box::new(super::Loading {
+                field: false,
+                told: false,
+                objects: 0,
+                row_prefix: None,
+                unsent: None,
+                sent: false,
+                landing,
+            })),
+        };
+        let handle = super::with_mips(|m| super::insert(m, record));
+        assert_ne!(handle, super::HANDLE, "the synthetic record is in");
+        handle
+    }
+
+    /// A detile lost to a panic stops the record's wait and says what its
+    /// readers read instead: the landing gone and `sent` with no upload —
+    /// the defined no-upload result, never a wait.
+    #[test]
+    fn a_failed_detile_stops_the_wait_and_says_what_is_read() {
+        let handle = a_loaded_record(Some(Arc::new(Land::fresh())));
+        let land = super::with_mips(|m| {
+            let r = super::record(m, handle).expect("the record");
+            r.loaded.as_ref().expect("the loaded record").landing.clone().expect("the landing")
+        });
+        let waiter = {
+            let land = land.clone();
+            std::thread::spawn(move || land.wait())
+        };
+        // A moment for the waiter to reach its wait (not needed for the
+        // result: a waiter that has not reached it reads the told flag at
+        // once), then the failure the loop's catch raises, and the
+        // telling after it.
+        std::thread::sleep(Duration::from_millis(50));
+        detile_failed(handle);
+        land.land();
+        waiter.join().expect("a woken waiter");
+        let seen = super::with_mips(|m| {
+            let r = super::record(m, handle).expect("the record");
+            let l = r.loaded.as_ref().expect("the loaded record");
+            (l.landing.is_some(), l.sent, l.unsent.is_some())
+        });
+        assert_eq!(seen, (false, true, false), "no wait, and the defined no-upload read");
+        super::field_names(handle, false);
+    }
+
+    /// A no-upload job leaves its reader no gap: its publication tells
+    /// sent in the same step it tells the landing, so a waiter the
+    /// landing wakes reads the card from then on — never a record with
+    /// neither `unsent` nor `sent`, though the drain holding its Shows
+    /// may still be submissions away.
+    #[test]
+    fn a_no_upload_publication_leaves_no_gap_for_its_reader() {
+        let handle = a_loaded_record(Some(Arc::new(Land::fresh())));
+        let land = super::with_mips(|m| {
+            let r = super::record(m, handle).expect("the record");
+            r.loaded.as_ref().expect("the loaded record").landing.clone().expect("the landing")
+        });
+        let waiter = {
+            let land = land.clone();
+            std::thread::spawn(move || land.wait())
+        };
+        // A moment for the waiter to reach its wait (not needed for the
+        // result: a waiter that has not reached it reads the told flag
+        // at once), then the publication of a job whose detile made no
+        // upload, and the telling after it — no drain in between.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(publish_detiled(handle, Vec::new(), None), "published while it lives");
+        land.land();
+        waiter.join().expect("a woken waiter");
+        let seen = super::with_mips(|m| {
+            let r = super::record(m, handle).expect("the record");
+            let l = r.loaded.as_ref().expect("the loaded record");
+            (l.landing.is_some(), l.unsent.is_some(), l.sent)
+        });
+        assert_eq!(seen, (false, false, true), "no gap: the woken reader reads the card");
+        super::field_names(handle, false);
+    }
+
+    /// A handle released while its detile ran is owed nothing: the
+    /// publication finds no loaded record and drops the job's ops.
+    #[test]
+    fn a_gone_handle_is_owed_no_publication() {
+        let handle = a_loaded_record(Some(Arc::new(Land::fresh())));
+        assert!(publish_detiled(handle, Vec::new(), None), "published while it lives");
+        super::field_names(handle, false);
+        assert!(!publish_detiled(handle, Vec::new(), None), "a gone handle is owed nothing");
+    }
+
+    /// The cap's arithmetic: an eighth of the least the probes measured,
+    /// under the ceiling — never past it, and bound all the way down: a
+    /// small measurement makes a small cap (no floor), none at all makes
+    /// a zero cap, and a zero cap stages nothing.
+    #[test]
+    fn the_cap_is_an_eighth_of_the_least_measurement_under_the_ceiling() {
+        let m = 1u64 << 20;
+        assert_eq!(staged_cap_for(Some(4 * 1024 * m), Some(2 * 1024 * m)) as u64, 256 * m, "the ceiling");
+        assert_eq!(staged_cap_for(Some(2 * 1024 * m), Some(4 * 1024 * m)) as u64, 256 * m, "the ceiling");
+        assert_eq!(
+            staged_cap_for(Some(2 * 1024 * m), Some(2 * 1024 * m)) as u64,
+            256 * m,
+            "the ceiling"
+        );
+        assert_eq!(staged_cap_for(Some(1024 * m), Some(1024 * m)) as u64, 128 * m);
+        // The low end is bound too: under pressure the cap shrinks to the
+        // measurement, and nothing is owed a floor.
+        assert_eq!(staged_cap_for(Some(64 * m), Some(64 * m)) as u64, 8 * m);
+        assert_eq!(staged_cap_for(Some(16 * m), Some(512 * m)) as u64, 2 * m);
+        assert_eq!(staged_cap_for(Some(0), Some(1 << 30)), 0, "nothing free, nothing stages");
+        // The lesser of the two probes leads: commit pressure bounds the
+        // reserve as physical pressure does.
+        assert_eq!(staged_cap_for(Some(1 << 30), Some(128 * m)) as u64, 16 * m);
+        // A probe that failed measures nothing: what the other measured
+        // still bounds, and what neither measured reserves nothing — the
+        // detile stays on the placing thread, as on main.
+        assert_eq!(staged_cap_for(Some(1 << 30), None) as u64, 128 * m);
+        assert_eq!(staged_cap_for(None, Some(512 * m)) as u64, 64 * m);
+        assert_eq!(staged_cap_for(None, None), 0, "no measurement, no reserve");
+        // The fits arithmetic agrees with a zero cap.
+        assert!(!staged_fits(0, 1, staged_cap_for(None, None)));
+        assert!(!staged_fits(0, 1, 0));
+    }
+
+    /// The live probes, on this host: whatever it has free, the cap never
+    /// passes the ceiling.
+    #[test]
+    fn the_live_cap_never_passes_the_ceiling() {
+        assert!(staged_cap() <= STAGED_BUDGET_MAX);
+    }
 }
 
 /// Whether `handle` is a loaded handle that lives.
@@ -2310,59 +2960,81 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
     }
-    let got = with_mips(|m| {
-        let r = match record(m, handle) {
-            Ok(r) => r,
-            Err(kind) => {
-                premise(kind, || format!("level_image({handle:#x}, {level})"));
-                return None;
-            }
-        };
-        let texinfo = r.range.texinfo;
-        let Some(l) = r.loaded.as_ref() else {
-            premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
-            return None;
-        };
-        if l.objects > 0 {
-            premise(READ_OBJECT, || {
-                format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
-            });
-            return None;
-        }
-        let Some((_, shape, hosted)) = r.shown.clone() else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
-            return None;
-        };
-        let Some(plan) = plan(&shape, &hosted, level) else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
-            return None;
-        };
-        match &l.unsent {
-            Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+    let got = loop {
+        let looked = with_mips(|m| -> Result<Option<Got>, Arc<Land>> {
+            let r = match record(m, handle) {
+                Ok(r) => r,
+                Err(kind) => {
+                    premise(kind, || format!("level_image({handle:#x}, {level})"));
+                    return Ok(None);
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+            };
+            let texinfo = r.range.texinfo;
+            let Some(l) = r.loaded.as_ref() else {
+                premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
+                return Ok(None);
+            };
+            if l.objects > 0 {
+                premise(READ_OBJECT, || {
+                    format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
+                });
+                return Ok(None);
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
-            None => {
-                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
-                None
+            let Some((_, shape, hosted)) = r.shown.clone() else {
+                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
+                return Ok(None);
+            };
+            let Some(plan) = plan(&shape, &hosted, level) else {
+                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
+                return Ok(None);
+            };
+            // A deferred detile ([`hand_out_loaded`]) may still be running:
+            // take its landing out and wait for it outside the handles'
+            // lock, then look again.
+            if let Some(land) = l.landing.clone() {
+                return Err(land);
+            }
+            match &l.unsent {
+                Some(u) => {
+                    // Each piece where the detiling put it.
+                    let mut at = Vec::with_capacity(plan.parts.len());
+                    for &(sub, _) in &plan.parts {
+                        let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
+                            premise(NOT_READ, || {
+                                format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                            });
+                            return Ok(None);
+                        };
+                        at.push((sub, f));
+                    }
+                    // SAFETY: the upload memory's mapping holds each footprint
+                    // (the buffer is kept under the lock held here).
+                    let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
+                    add(IMAGES_UPLOAD, 1);
+                    Ok(Some(Got::Image(plan.image(bytes))))
+                }
+                None if l.sent => Ok(Some(Got::Card(hosted, plan))),
+                None => {
+                    premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
+                    Ok(None)
+                }
+            }
+        });
+        match looked {
+            Ok(got) => break got,
+            Err(land) => {
+                // The wait is unbounded on purpose: a job always lands (its
+                // thread tells every end of every job — landed, skipped, or
+                // lost to a panic), and a timeout here would hand `None` to
+                // front-end readers that take a live shown handle's `None`
+                // as unreachable (`unreached`, apps/larp mips.rs).
+                let began = std::time::Instant::now();
+                land.wait();
+                add(LANDING_US, u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX));
             }
         }
-    })?;
+    };
+    let Some(got) = got else { return None };
     let (hosted, plan) = match got {
         Got::Image(image) => return Some(image),
         Got::Card(hosted, plan) => (hosted, plan),
@@ -2707,7 +3379,16 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+/// Loaded textures whose detile went to the detile thread
+/// ([`send_detile`]).
+const DEFERRED: usize = 44;
+/// Loaded textures detiled on the placing thread: over the staged budget
+/// ([`staged_fits`]), or where the thread did not take the job.
+const FALLBACK: usize = 45;
+/// Microseconds title threads spent waiting for a deferred detile to land
+/// ([`level_image`]).
+const LANDING_US: usize = 46;
+const COUNTS: usize = 47;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2761,11 +3442,16 @@ pub(crate) fn line(frames: f64) {
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
-                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
+                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB ({:.2} handed to the detile thread, {:.2} on the placing thread, {:.3} ms spent at landings); staged at the detile thread {:.3} MB of a {:.3} MB cap; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
                 c[LOADED_HANDED],
                 c[LOADED_RELEASED],
                 c[UNNAMED],
                 mb(LOADED_BYTES),
+                c[DEFERRED],
+                c[FALLBACK],
+                c[LANDING_US] / 1e3,
+                STAGED.load(Relaxed) as f64 / 1e6,
+                staged_cap() as f64 / 1e6,
                 c[OBJECTS_MADE],
                 c[IMAGES_UPLOAD],
                 c[IMAGES_CARD],
