@@ -2006,6 +2006,53 @@ struct Had {
     words: Vec<u32>,
 }
 
+const USER_DATA_STACK_DWORDS: usize = 64;
+
+/// Backing storage for `State::bind`'s `user_data` dwords: stack-allocated up
+/// to `USER_DATA_STACK_DWORDS`, falling back to `Scratch::values` above that
+/// threshold to avoid heap traffic on the common path.
+enum UserDataValues {
+    Stack { buf: [u32; USER_DATA_STACK_DWORDS], len: usize },
+    Heap(Vec<u32>),
+}
+
+impl UserDataValues {
+    #[inline]
+    fn take(dwords: usize, scratch: &mut Vec<u32>) -> Self {
+        if dwords <= USER_DATA_STACK_DWORDS {
+            Self::Stack { buf: [0; USER_DATA_STACK_DWORDS], len: dwords }
+        } else {
+            let mut v = std::mem::take(scratch);
+            v.clear();
+            v.resize(dwords, 0);
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u32] {
+        match self {
+            Self::Stack { buf, len } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn put_back(self, scratch: &mut Vec<u32>) {
+        if let Self::Heap(v) = self {
+            *scratch = v;
+        }
+    }
+}
+
 /// The root arguments the host list has, by bind point (graphics, compute)
 /// and root parameter, as the binds sent them under the root signature set
 /// there ([`State::host_roots`]): a bind sends an argument only if it is
@@ -3382,20 +3429,8 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let dwords = dwords as usize;
-                let mut stack_values = [0u32; 64];
-                let mut heap_values = if dwords > stack_values.len() {
-                    let mut v = std::mem::take(&mut self.scratch.values);
-                    v.clear();
-                    v.resize(dwords, 0);
-                    Some(v)
-                } else {
-                    None
-                };
-                let values: &mut [u32] = match heap_values.as_mut() {
-                    Some(v) => v.as_mut_slice(),
-                    None => &mut stack_values[..dwords],
-                };
+                let mut values_buf = UserDataValues::take(dwords as usize, &mut self.scratch.values);
+                let values = values_buf.as_mut_slice();
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
@@ -3419,11 +3454,9 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, values) };
-                if let Some(v) = heap_values {
-                    self.scratch.values = v;
-                }
+                // SAFETY: an open list; `values_buf` covers the parameter.
+                unsafe { self.sent.constants(list, compute, param, values_buf.as_slice()) };
+                values_buf.put_back(&mut self.scratch.values);
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
@@ -7974,6 +8007,37 @@ mod tests {
     fn with_host_signature_returns_none_without_host_device() {
         assert!(!has_host_signature(0, 16));
         assert!(with_host_signature(0, 16, |_| ()).is_none());
+    }
+
+    #[test]
+    fn user_data_values_boundary_0_64_and_65_matches_heap_backed_behavior() {
+        let mut scratch = Vec::new();
+        let mut sent_new = Sent::default();
+        let mut sent_ref = Sent::default();
+
+        for (step, &dwords) in [0usize, 1, 64, 65, 64, 0, 65].iter().enumerate() {
+            let mut buf = UserDataValues::take(dwords, &mut scratch);
+            assert_eq!(matches!(buf, UserDataValues::Stack { .. }), dwords <= USER_DATA_STACK_DWORDS);
+            assert_eq!(buf.as_slice().len(), dwords);
+            assert!(buf.as_slice().iter().all(|&w| w == 0));
+
+            let mut reference = vec![0u32; dwords];
+            for i in (0..dwords).step_by(3) {
+                let word = (step as u32) << 16 | i as u32 | 1;
+                buf.as_mut_slice()[i] = word;
+                reference[i] = word;
+            }
+
+            assert_eq!(buf.as_slice(), reference.as_slice());
+            let r_new = sent_new.update_constants(false, 0, buf.as_slice());
+            let r_ref = sent_ref.update_constants(false, 0, &reference);
+            assert_eq!(r_new, r_ref);
+
+            buf.put_back(&mut scratch);
+            if dwords > USER_DATA_STACK_DWORDS {
+                assert!(scratch.capacity() >= dwords);
+            }
+        }
     }
 }
 
