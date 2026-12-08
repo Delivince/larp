@@ -431,12 +431,21 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_RULE: std::cell::Cell<Option<Rule>> = const { std::cell::Cell::new(None) };
+}
+
 /// The rule for the program in `c`, if it has one.
 pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    #[cfg(test)]
+    if let Some(rule) = TEST_RULE.get() {
+        return Some(rule);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -456,13 +465,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
+    let program = super::translated_program(&c).ok();
+    rules_for_program(&c, program.as_ref())
+}
+
+pub(super) fn rules_for_program(c: &Container, program: Option<&crate::native::NativeProgram>) -> [u8; 32] {
+    let h = hash(c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
-    for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
+    for rule in program.into_iter().flat_map(|p| code_rules(&p.code)) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
         f.usize(*len);
@@ -474,7 +487,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);

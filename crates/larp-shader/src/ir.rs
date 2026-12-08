@@ -749,6 +749,7 @@ pub(crate) fn gone_on() -> bool {
 thread_local! {
     /// See [`gone_on`].
     static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SCALAR_LOAD_SKIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -788,6 +789,29 @@ pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let r = f();
     GONE.set(before);
     r
+}
+
+/// Whether this attempt strips the proven scalar-load skips.
+pub(crate) fn scalar_load_skips() -> bool {
+    SCALAR_LOAD_SKIPS.get()
+}
+
+pub(crate) fn with_scalar_load_skips<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset {
+        gone: bool,
+        scalar_load_skips: bool,
+    }
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GONE.set(self.gone);
+            SCALAR_LOAD_SKIPS.set(self.scalar_load_skips);
+        }
+    }
+    let _reset = Reset {
+        gone: GONE.replace(true),
+        scalar_load_skips: SCALAR_LOAD_SKIPS.replace(true),
+    };
+    f()
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -987,6 +1011,119 @@ fn unfit(p: &Program) -> Vec<usize> {
     bad
 }
 
+/// Predicate straight-line scalar-load regions instead of treating the
+/// native wave-wide EXECZ test as a per-lane control-flow edge.
+pub(crate) fn without_scalar_load_skips(p: &Program) -> Option<Program> {
+    let mut selected = scalar_load_skip_sites(p).peekable();
+    selected.peek()?;
+    let live = live_values(p);
+    strip(
+        p,
+        selected.filter_map(|(branch, join, body)| {
+            (!join_reads_scalar_load(p, join, body, &live)).then_some(branch)
+        }).collect(),
+    )
+}
+
+fn scalar_load_skip_sites(p: &Program) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+    let exec = [Reg::S(EXEC), Reg::S(EXEC + 1)];
+    p.blocks.iter().enumerate().filter_map(move |(b, block)| {
+        let Exit::Branch { taken, not_taken } = block.exit else {
+            return None;
+        };
+        let branch = block.insts.last()?;
+        if branch.name() != "s_cbranch_execz" {
+            return None;
+        }
+        let body = &p.blocks[not_taken];
+        if body.exit != Exit::Jump(taken) || body.preds.as_slice() != [b] {
+            return None;
+        }
+        let mut scalar_load = false;
+        for inst in &body.insts {
+            if inst.name().starts_with("s_buffer_load_dword") || inst.name().starts_with("s_load_dword") {
+                scalar_load = true;
+            } else if inst.name() != "s_waitcnt"
+                && !(matches!(inst.fields, Fields::Valu(_))
+                    && !inst.writes.is_empty()
+                    && inst.writes.iter().all(|(reg, _)| matches!(reg, Reg::V(_))))
+            {
+                return None;
+            }
+        }
+        if !scalar_load {
+            return None;
+        }
+
+        // Prove that the compare supplied this branch's EXEC and the join
+        // restores the EXEC that the compare narrowed.
+        let restore = p.blocks[taken].insts.first()?;
+        if restore.name() != "s_mov_b64" || !exec.iter().all(|reg| restore.write(*reg).is_some()) {
+            return None;
+        }
+        let compare = block.insts.iter().rev().find(|i| {
+            i.name().starts_with("v_cmpx_")
+                && exec.iter().all(|&reg| i.write(reg).is_some_and(|v| branch.read(reg) == Some(v)))
+        })?;
+        let saved = restore.reads.as_slice();
+        let same_save = saved.len() == 2 && block.insts.iter().any(|i| {
+            i.name() == "s_mov_b64"
+                && saved.iter().all(|&(reg, value)| i.write(reg) == Some(value))
+                && exec.iter().all(|&reg| i.read(reg).is_some() && i.read(reg) == compare.read(reg))
+        });
+        same_save.then_some((b, taken, not_taken))
+    })
+}
+
+fn join_reads_scalar_load(p: &Program, join: usize, body: usize, live: &std::collections::HashSet<Value>) -> bool {
+    p.blocks[join].phis.iter().any(|phi| {
+        let scalar = matches!(phi.reg, Reg::S(c) if c != EXEC && c != EXEC + 1) || phi.reg == Reg::Scc;
+        scalar && live.contains(&phi.value)
+            && p.blocks[body].insts.iter().any(|inst| {
+                inst.write(phi.reg).is_some_and(|value| phi.args.contains(&value))
+            })
+    })
+}
+
+fn live_values(p: &Program) -> std::collections::HashSet<Value> {
+    // Values something reads, directly or through joins. A scalar operation none of whose
+    // results is read reads nothing either (the compiler restores EXEC from a saved mask
+    // and overwrites it at once where two branches end together).
+    let mut live: std::collections::HashSet<Value> = Default::default();
+    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+        let name = inst.name();
+        matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
+            && !(name.starts_with("s_setpc")
+                || name.starts_with("s_swappc")
+                || name.starts_with("s_call")
+                || name.starts_with("s_rfe")
+                || name.starts_with("s_movrel")
+                || name.starts_with("s_subvector"))
+            && inst.writes.iter().all(|w| !live.contains(&w.1))
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for inst in &block.insts {
+                if !idle(inst, &live) {
+                    for r in &inst.reads {
+                        changed |= live.insert(r.1);
+                    }
+                }
+            }
+            for phi in &block.phis {
+                if live.contains(&phi.value) {
+                    for &a in &phi.args {
+                        changed |= live.insert(a);
+                    }
+                }
+            }
+        }
+    }
+    live
+}
+
 /// As [`without_early_outs`], and also without the branches that only skip a
 /// region when no lane is left for it: an `s_cbranch_execz` whose target is
 /// where the skipped code ends up anyway (`if (c) { ... }` with nothing
@@ -1017,21 +1154,6 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
-    // Values something reads, directly or through joins. A scalar operation none of whose
-    // results is read reads nothing either (the compiler restores EXEC from a saved mask
-    // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
-        let name = inst.name();
-        matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
-            && !(name.starts_with("s_setpc")
-                || name.starts_with("s_swappc")
-                || name.starts_with("s_call")
-                || name.starts_with("s_rfe")
-                || name.starts_with("s_movrel")
-                || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
-    };
     for block in &p.blocks {
         for inst in &block.insts {
             if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
@@ -1042,26 +1164,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         }
     }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block in &p.blocks {
-            for inst in &block.insts {
-                if !idle(inst, &live) {
-                    for r in &inst.reads {
-                        changed |= live.insert(r.1);
-                    }
-                }
-            }
-            for phi in &block.phis {
-                if live.contains(&phi.value) {
-                    for &a in &phi.args {
-                        changed |= live.insert(a);
-                    }
-                }
-            }
-        }
-    }
+    let live = live_values(p);
     let root = |mut v: Value| {
         while deep && let Some(&c) = copy.get(&v) {
             v = c;
@@ -1355,7 +1458,14 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
             region[x] = true;
             stack.extend(p.blocks[x].exit.successors());
         }
-        let ends = (0..n).any(|x| at_target(x) && p.blocks[x].exit == Exit::End);
+        // A final join can restore EXEC. A wave that skips the loads still
+        // has to run the join and the instructions that follow the restore.
+        let ends = (0..n).any(|x| {
+            at_target(x) && p.blocks[x].exit == Exit::End
+                && (!scalar_load_skips() || !p.blocks[x].insts.iter().any(|i| {
+                    i.write(Reg::S(EXEC)).is_some() || i.write(Reg::S(EXEC + 1)).is_some()
+                }))
+        });
         let to = (0..n).find(|&x| at_target(x));
         out.push(Left { block: b, region, ends, to });
     }
