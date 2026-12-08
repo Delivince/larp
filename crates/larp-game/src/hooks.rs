@@ -1306,6 +1306,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub timer_min_step: Option<TimerMinStepPatch>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2031,7 +2032,55 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    timer_min_step: Some(TimerMinStepPatch {
+        // vmovss xmm4, dword ptr [rip+0x046237E2] (title+0x684_9844) in fwTimer::AdvanceClock.
+        advance_clock_rva: 0x222_605A,
+        advance_clock_bytes: [0xC5, 0xFA, 0x10, 0x25, 0xE2, 0x37, 0x62, 0x04],
+        // vmovss xmm1, dword ptr [rip+0x04622FE8] (title+0x684_9844) in fwTimer::Update.
+        update_rva: 0x222_6854,
+        update_bytes: [0xC5, 0xFA, 0x10, 0x0D, 0xE8, 0x2F, 0x62, 0x04],
+        min_step_rva: 0x684_9844,
+        abs_min_step_rva: 0x684_7660,
+    }),
 }];
+
+/// Retargets the two `vmovss` loads of `g_game_timer_min_step` (`1/frameRateLimit`)
+/// in `fwTimer::AdvanceClock` and `fwTimer::Update` to `g_game_timer_abs_min_step`
+/// (`1/3000s = 0.00033333333f`, initialized by `fwTimer::Init` at `title+0x222_6190`).
+///
+/// Without this patch, running above the title's console clock rate (e.g. >60 FPS or
+/// with `frameRateLimit = 0`, where `get_target_fps` falls back to 30.0f) clamps `dt`
+/// upward to `1/60s` or `1/30s`, speeding up game time ("lightspeed"). Retargeting the
+/// RIP-relative displacement preserves instruction length, keeps `g_clamp_to_min_step`
+/// (`title+0x745_3CC0`) and the main-loop update order intact, and holds true 1:1 wall
+/// time up to 3000 FPS.
+#[derive(Debug, Clone, Copy)]
+pub struct TimerMinStepPatch {
+    pub advance_clock_rva: usize,
+    pub advance_clock_bytes: [u8; 8],
+    pub update_rva: usize,
+    pub update_bytes: [u8; 8],
+    pub min_step_rva: usize,
+    pub abs_min_step_rva: usize,
+}
+
+impl TimerMinStepPatch {
+    fn retarget(rva: usize, orig: [u8; 8], target_rva: usize) -> Option<[u8; 8]> {
+        let next = rva as i64 + 8;
+        let rel = i32::try_from(target_rva as i64 - next).ok()?;
+        let mut out = orig;
+        out[4..8].copy_from_slice(&rel.to_le_bytes());
+        Some(out)
+    }
+
+    pub fn patched_advance_clock(&self) -> Option<[u8; 8]> {
+        Self::retarget(self.advance_clock_rva, self.advance_clock_bytes, self.abs_min_step_rva)
+    }
+
+    pub fn patched_update(&self) -> Option<[u8; 8]> {
+        Self::retarget(self.update_rva, self.update_bytes, self.abs_min_step_rva)
+    }
+}
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a
@@ -2095,5 +2144,32 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// Both `fwTimer` min-step loads start at `g_game_timer_min_step` and
+    /// retarget cleanly to `g_game_timer_abs_min_step` (1/3000 s) without
+    /// changing opcode, register, or instruction length.
+    #[test]
+    fn timer_min_step_retargets_both_loads_to_abs_min_step() {
+        for h in HOOKS {
+            let Some(p) = h.timer_min_step else { continue };
+            for (rva, orig, patched) in [
+                (p.advance_clock_rva, p.advance_clock_bytes, p.patched_advance_clock()),
+                (p.update_rva, p.update_bytes, p.patched_update()),
+            ] {
+                let next = rva as i64 + 8;
+                let old_rel = i32::from_le_bytes(orig[4..8].try_into().unwrap()) as i64;
+                assert_eq!(next + old_rel, p.min_step_rva as i64, "original load targets min_step_rva");
+                let new = patched.expect("abs_min_step_rva in RIP-relative range");
+                assert_eq!(new[..4], orig[..4], "opcode and ModRM unchanged");
+                let new_rel = i32::from_le_bytes(new[4..8].try_into().unwrap()) as i64;
+                assert_eq!(next + new_rel, p.abs_min_step_rva as i64, "patched load targets abs_min_step_rva");
+            }
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.timer_min_step)
+            .expect("the build's entry");
+        assert_eq!(p.patched_advance_clock(), Some([0xC5, 0xFA, 0x10, 0x25, 0xFE, 0x15, 0x62, 0x04]));
+        assert_eq!(p.patched_update(), Some([0xC5, 0xFA, 0x10, 0x0D, 0x04, 0x0E, 0x62, 0x04]));
     }
 }

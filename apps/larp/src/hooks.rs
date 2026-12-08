@@ -2372,6 +2372,40 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
+/// Retargets `fwTimer::AdvanceClock` and `fwTimer::Update` from
+/// `g_game_timer_min_step` (`1/frameRateLimit`) to `g_game_timer_abs_min_step`
+/// (`1/3000 s`) so running above 60 FPS (or `uncapped`) never speeds up game
+/// time. Call before the title runs.
+pub fn timer_min_step(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.timer_min_step.as_ref()) else {
+        tracing::warn!("hook: none for this build (timer_min_step): >60 FPS would speed up game time");
+        return;
+    };
+    let (Some(new_adv), Some(new_upd)) = (p.patched_advance_clock(), p.patched_update()) else {
+        tracing::warn!("hook: timer_min_step targets out of RIP-relative range");
+        return;
+    };
+    // SAFETY: table is for this exact image hash, mapped at `base`, no title
+    // code runs yet; each patch replaces only the 4-byte RIP-relative
+    // displacement of an 8-byte `vmovss` load with identical register/length.
+    let adv = unsafe { larp_loader::patch(base + p.advance_clock_rva, &p.advance_clock_bytes, &new_adv) };
+    let upd = unsafe { larp_loader::patch(base + p.update_rva, &p.update_bytes, &new_upd) };
+    match (adv, upd) {
+        (Ok(()), Ok(())) => {
+            println!("frame rate     unlocked game clock min-step (1/3000s) for >60 FPS without speedup");
+            tracing::info!(
+                "hook: timer_min_step patched at title+{:#x} and title+{:#x} -> title+{:#x}",
+                p.advance_clock_rva,
+                p.update_rva,
+                p.abs_min_step_rva
+            );
+        }
+        (a, u) => {
+            tracing::warn!("hook: timer_min_step not fully patched: advance={a:?}, update={u:?}");
+        }
+    }
+}
+
 /// The title's camera selector as it was, the accessor of the object that
 /// holds the view mode, and the mode's offset in it
 /// (`larp_game::hooks::FirstPerson`).

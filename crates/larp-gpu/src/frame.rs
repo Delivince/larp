@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -24,6 +24,10 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Uncapped tick period (1000 Hz, matching the title's own `frameRateLimit == 0` -> 1000 us).
+const UNCAPPED: Duration = Duration::from_micros(1_000);
+/// Sentinel meaning no high-refresh override is active (follow the title's `SetFrameIntervalX`).
+const NO_OVERRIDE: u32 = u32::MAX;
 
 struct Clock {
     start: Instant,
@@ -34,6 +38,43 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Last raw interval in microseconds requested by the title via `SetFrameIntervalX`.
+static TITLE_INTERVAL_US: AtomicU32 = AtomicU32::new(0);
+/// Optional >60 FPS / uncapped (0) override from `frame_rate` / `LARP_FRAME_RATE`.
+static OVERRIDE_FPS: AtomicU32 = AtomicU32::new(NO_OVERRIDE);
+
+fn effective_interval(title_us: u32, override_fps: u32) -> Duration {
+    match override_fps {
+        0 => UNCAPPED,
+        fps if fps != NO_OVERRIDE && fps > 60 => {
+            Duration::from_nanos(1_000_000_000 / u64::from(fps.min(1000)))
+        }
+        _ => match title_us {
+            0 => SIXTIETH,
+            us => Duration::from_micros(u64::from(us)),
+        },
+    }
+}
+
+/// Overrides the console's 60 Hz frame-interval table when the user selects
+/// a rate above 60 FPS (`Some(90..=1000)`) or uncapped (`Some(0)`). Passing
+/// `None` or `Some(1..=60)` restores the title's own `SetFrameIntervalX` rate.
+pub fn set_rate_override(fps: Option<u32>) {
+    let encoded = match fps {
+        Some(0) => 0,
+        Some(n) if n > 60 => n.min(1000),
+        _ => NO_OVERRIDE,
+    };
+    OVERRIDE_FPS.store(encoded, Ordering::Relaxed);
+    let title_us = TITLE_INTERVAL_US.load(Ordering::Relaxed);
+    let interval = effective_interval(title_us, encoded);
+    let mut guard = clock();
+    if guard.is_some() {
+        let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
+        *guard = Some(Clock { start: Instant::now(), interval, first });
+    }
+    tracing::info!(?interval, override_fps = ?fps, "frame interval: rate override updated");
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -49,11 +90,10 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    TITLE_INTERVAL_US.store(length, Ordering::Relaxed);
+    let override_fps = OVERRIDE_FPS.load(Ordering::Relaxed);
+    let interval = effective_interval(length, override_fps);
+    tracing::info!(?interval, title_us = length, override_fps, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -202,4 +242,46 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_and_console_rates_use_title_interval() {
+        assert_eq!(effective_interval(16_667, NO_OVERRIDE), Duration::from_micros(16_667));
+        assert_eq!(effective_interval(33_333, NO_OVERRIDE), Duration::from_micros(33_333));
+        assert_eq!(effective_interval(16_667, 60), Duration::from_micros(16_667));
+        assert_eq!(effective_interval(33_333, 30), Duration::from_micros(33_333));
+        assert_eq!(effective_interval(0, NO_OVERRIDE), SIXTIETH);
+    }
+
+    #[test]
+    fn high_refresh_and_uncapped_override_60hz_title_table() {
+        assert_eq!(effective_interval(16_667, 90), Duration::from_nanos(11_111_111));
+        assert_eq!(effective_interval(16_667, 120), Duration::from_nanos(8_333_333));
+        assert_eq!(effective_interval(16_667, 144), Duration::from_nanos(6_944_444));
+        assert_eq!(effective_interval(16_667, 240), Duration::from_nanos(4_166_666));
+        assert_eq!(effective_interval(16_667, 0), Duration::from_micros(1_000));
+        assert_eq!(effective_interval(16_667, 5000), Duration::from_micros(1_000));
+    }
+
+    #[test]
+    fn live_rate_override_updates_clock_and_restores_title_interval() {
+        set_rate_override(None);
+        set_interval(std::ptr::null(), std::ptr::null(), 16_667, 3, 0);
+        assert_eq!(clock().as_ref().unwrap().interval, Duration::from_micros(16_667));
+        set_rate_override(Some(240));
+        assert_eq!(clock().as_ref().unwrap().interval, Duration::from_nanos(4_166_666));
+        // A later 60 Hz SetFrameIntervalX from the title keeps our 240 Hz override.
+        set_interval(std::ptr::null(), std::ptr::null(), 16_667, 3, 0);
+        assert_eq!(clock().as_ref().unwrap().interval, Duration::from_nanos(4_166_666));
+        set_rate_override(Some(0));
+        assert_eq!(clock().as_ref().unwrap().interval, UNCAPPED);
+        // Restoring to 60/None returns immediately to the title's 16_667 us interval.
+        set_rate_override(Some(60));
+        assert_eq!(clock().as_ref().unwrap().interval, Duration::from_micros(16_667));
+        set_rate_override(None);
+    }
 }

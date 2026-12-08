@@ -242,12 +242,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => {
+            let t = text.trim();
+            if s.env == Some("LARP_FRAME_RATE")
+                && (t.eq_ignore_ascii_case("uncapped") || t == "0")
+            {
+                Some(0.0)
+            } else {
+                t.parse::<u32>()
+                    .ok()
+                    .filter(|r| (1..=1000).contains(r))
+                    .map(f64::from)
+            }
+        }
         // One of the option's own values, by its text, or its number; off
         // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -668,6 +675,9 @@ pub fn load(path: PathBuf) {
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::set_rate_override(o.written().map(|v| v as u32));
+        }
     }
     let set: Vec<String> = opts
         .iter()
@@ -964,6 +974,9 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::set_rate_override(o.written().map(|v| v as u32));
+        }
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
@@ -1065,6 +1078,9 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::set_rate_override(o.written().map(|v| v as u32));
+        }
         if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
@@ -1147,6 +1163,32 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn frame_rate_accepts_high_refresh_and_uncapped() {
+        let fr = SETTINGS
+            .iter()
+            .find(|s| s.key == "frame_rate")
+            .expect("frame_rate setting exists");
+        for (raw, expected) in [
+            ("30", 30.0),
+            ("40", 40.0),
+            ("60", 60.0),
+            ("90", 90.0),
+            ("120", 120.0),
+            ("144", 144.0),
+            ("240", 240.0),
+            ("uncapped", 0.0),
+            ("UNCAPPED", 0.0),
+        ] {
+            let idx = parse(fr, raw)
+                .expect(raw)
+                .expect("choice index");
+            assert_eq!(fr.choices[idx].value, expected, "frame_rate={raw}");
+        }
+        assert_eq!(parse(fr, "default"), Some(None));
+        assert_eq!(parse(fr, "9999"), None);
     }
 
     #[test]
