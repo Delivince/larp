@@ -183,8 +183,22 @@ pub fn loop_report() -> bool {
 /// in it after the clean-up. Off by default.
 /// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`]).
 pub fn native_f16_rne() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_F16_RNE.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("LARP_NATIVE_F16_RNE").ok().as_deref().map(str::trim), Some("1")))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE_F16_RNE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_native_f16_rne(on: Option<bool>) -> Option<bool> {
+    TEST_NATIVE_F16_RNE.replace(on)
 }
 
 /// The clean-up passes that run over a translated program before it is

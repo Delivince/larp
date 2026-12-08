@@ -1132,6 +1132,73 @@ mod gpu {
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
         }
+        #[test]
+        fn pkrtz_f16_nvidia_hardware_matches_rdna2_baseline() {
+            struct ResetF16(Option<bool>, bool);
+            impl Drop for ResetF16 {
+                fn drop(&mut self) {
+                    crate::emit::set_test_native_f16_rne(self.0);
+                    crate::emit::set_host_nvidia(self.1);
+                }
+            }
+            let prev_f16 = crate::emit::set_test_native_f16_rne(Some(false));
+            let prev_nv = crate::emit::host_nvidia();
+            crate::emit::set_host_nvidia(true);
+            let _guard = ResetF16(prev_f16, prev_nv);
+
+            let vals: &[f32] = &[
+                0.0, -0.0, 1.0, -1.0, 0.5, -0.5,
+                1.0004883, // half-way tie between 1.0 and 1.0 + 2^-10
+                1.0009766,
+                -1.0004883,
+                1e-5, -1e-5, 5.96e-8, 1e-10,
+                65504.0, -65504.0,
+                65519.0, -65519.0,
+                65520.0, -65520.0,
+                100000.0, -100000.0,
+                f32::INFINITY, f32::NEG_INFINITY,
+                f32::from_bits(0x7FC0_0000), // qNaN
+            ];
+            let cases: Vec<[u32; 4]> = vals.chunks(2).map(|c| {
+                let a = c[0].to_bits();
+                let b = c.get(1).copied().unwrap_or(0.0).to_bits();
+                [a, b, 0, 0]
+            }).collect();
+
+            // VOP2 0x2f = v_cvt_pkrtz_f16_f32 v0, v1, v2
+            let body = [vop2(0x2f, 0, 2, vgpr(1))];
+
+            crate::emit::set_test_native_f16_rne(Some(false));
+            let base_dxil = with_float_bits(0, || build_valu_cs(&body));
+            let base = eval_shader(0, &body, &cases);
+
+            crate::emit::set_test_native_f16_rne(Some(true));
+            let fast_dxil = with_float_bits(0, || build_valu_cs(&body));
+            println!("DXIL_BYTES: base={} fast={} saved={}", base_dxil.dxil.len(), fast_dxil.dxil.len(), base_dxil.dxil.len() as isize - fast_dxil.dxil.len() as isize);
+            assert!(fast_dxil.dxil.len() < base_dxil.dxil.len(), "fast DXIL was not smaller than baseline!");
+            let fast = eval_shader(0, &body, &cases);
+
+            assert!(!base.is_empty(), "base returned no adapters!");
+            assert_eq!(fast.len(), base.len(), "fast adapter count mismatch! base={} fast={}", base.len(), fast.len());
+            for ((label_b, b_res), (label_f, f_res)) in base.iter().zip(fast.iter()) {
+                println!("ADAPTER {label_f}: len={} sample_65520={:#010x} (base {:#010x}) sample_100k={:#010x} (base {:#010x})",
+                    f_res.len(), f_res[9], b_res[9], f_res[10], b_res[10]);
+                assert_eq!(label_b, label_f);
+                for (&[a, b, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                    let lo0 = g0 & 0xFFFF;
+                    let lo1 = g1 & 0xFFFF;
+                    let hi0 = g0 >> 16;
+                    let hi1 = g1 >> 16;
+                    let nan_eq = |x: u32, y: u32| x == y || (((x & 0x7C00) == 0x7C00 && (x & 0x03FF) != 0) && ((y & 0x7C00) == 0x7C00 && (y & 0x03FF) != 0));
+                    assert!(
+                        nan_eq(lo1, lo0) && nan_eq(hi1, hi0),
+                        "{label_f} pkrtz_f16 ({} [{a:#010x}], {} [{b:#010x}]): fast={g1:#010x} (lo={lo1:#06x} hi={hi1:#06x}), base={g0:#010x} (lo={lo0:#06x} hi={hi0:#06x})",
+                        f32::from_bits(a), f32::from_bits(b)
+                    );
+                }
+            }
+        }
+
     }
 
     const VCC_LO: u32 = 106;
