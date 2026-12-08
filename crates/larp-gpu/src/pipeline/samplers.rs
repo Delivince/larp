@@ -465,14 +465,14 @@ mod tests {
         use std::cell::Cell;
         let mut made: Vec<Words> = TITLE.to_vec();
         let seeded_len = TITLE.len();
-        assert_eq!(made.len(), 25);
+        assert_eq!(made.len(), TITLE.len());
         let run_flag = Cell::new(false);
         let take_run = || {
             run_flag.set(true);
             0x0123_4567_89ab_cdef_0011_2233_4455_6677u128
         };
 
-        // Original TITLE samplers stay deterministic at 0..25 with zero run() fallback.
+        // Original TITLE samplers stay deterministic at 0..TITLE.len() with zero run() fallback.
         for (i, w) in TITLE.iter().enumerate() {
             run_flag.set(false);
             let name = places_in(&mut made, seeded_len, &[sampler(w)], take_run, |_| panic!("unexpected new sampler"));
@@ -481,13 +481,13 @@ mod tests {
         }
 
         // When TITLE_ANISO16 was NOT primed (`seeded_len == TITLE.len()`), a 16x sampler
-        // dynamically landing at slot 25 must NOT be misclassified as seeded.
+        // dynamically landing at slot TITLE.len() must NOT be misclassified as seeded.
         let mut added = 0usize;
         run_flag.set(false);
         let prom_places =
             places_in(&mut made, seeded_len, &[sampler(&TITLE_ANISO16[0])], take_run, |_| added += 1);
         assert_eq!(added, 1);
-        assert!(run_flag.get(), "unprimed 16x sampler at slot 25 must carry run() suffix");
+        assert!(run_flag.get(), "unprimed 16x sampler at slot TITLE.len() must carry run() suffix");
         assert_eq!(prom_places.len(), 14 + 4 + 4 + 16);
         assert_eq!(made.len(), TITLE.len() + 1);
     }
