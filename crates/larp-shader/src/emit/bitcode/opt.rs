@@ -464,6 +464,7 @@ impl Module {
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
+                    changed |= self.split_i64_pair_eq();
                     changed |= self.prune();
                 }
                 if !changed {
@@ -474,6 +475,133 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// Splits 64-bit equality/inequality comparisons over packed 32-bit pairs
+    /// `icmp eq/ne i64 ((zext hi1 << 32) | zext lo1), ((zext hi2 << 32) | zext lo2)`
+    /// (including `zext`-only halves, `shl 32`-only halves, carry-free `add`,
+    /// and 64-bit constants) into native 32-bit comparisons combined by `and`/`or`:
+    /// - `eq`: `(lo1 == lo2) & (hi1 == hi2)`
+    /// - `ne`: `(lo1 != lo2) | (hi1 != hi2)`
+    ///
+    /// Eliminates synthetic 64-bit pair packing (`zext` + `shl 32` + `or` +
+    /// `icmp i64`) while leaving true 64-bit arithmetic and relational
+    /// comparisons untouched.
+    fn split_i64_pair_eq(&mut self) -> bool {
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Half32 {
+            Val(V),
+            Const(u32),
+        }
+
+        let zext_i32 = |m: &Module, v: V| -> Option<V> {
+            let V::Inst(id) = v else { return None };
+            match m.insts[id as usize].op {
+                Op::Cast(Cast::ZExt, src) if m.int_bits(m.type_of(src)) == Some(32) => Some(src),
+                _ => None,
+            }
+        };
+        let shl32_zext_i32 = |m: &Module, v: V| -> Option<V> {
+            let V::Inst(id) = v else { return None };
+            match m.insts[id as usize].op {
+                Op::Bin(Bin::Shl, base, sh) if m.int_k(sh) == Some((64, 32)) => zext_i32(m, base),
+                _ => None,
+            }
+        };
+        let unpack = |m: &Module, v: V| -> Option<(Half32, Half32)> {
+            if let Some((64, k)) = m.int_k(v) {
+                return Some((Half32::Const(k as u32), Half32::Const((k >> 32) as u32)));
+            }
+            if let Some(lo) = zext_i32(m, v) {
+                return Some((Half32::Val(lo), Half32::Const(0)));
+            }
+            if let Some(hi) = shl32_zext_i32(m, v) {
+                return Some((Half32::Const(0), Half32::Val(hi)));
+            }
+            let V::Inst(id) = v else { return None };
+            let Op::Bin(Bin::Or | Bin::Add, x, y) = m.insts[id as usize].op else {
+                return None;
+            };
+            let match_ordered = |a: V, b: V| -> Option<(Half32, Half32)> {
+                if let (Some(lo), Some(hi)) = (zext_i32(m, a), shl32_zext_i32(m, b)) {
+                    return Some((Half32::Val(lo), Half32::Val(hi)));
+                }
+                if let (Some(hi), Some((64, k))) = (shl32_zext_i32(m, a), m.int_k(b))
+                    && (k >> 32) == 0
+                {
+                    return Some((Half32::Const(k as u32), Half32::Val(hi)));
+                }
+                if let (Some(lo), Some((64, k))) = (zext_i32(m, a), m.int_k(b))
+                    && (k & 0xffff_ffff) == 0
+                {
+                    return Some((Half32::Val(lo), Half32::Const((k >> 32) as u32)));
+                }
+                None
+            };
+            match_ordered(x, y).or_else(|| match_ordered(y, x))
+        };
+
+        let reached = self.reached();
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(body.len());
+            for inst_id in body {
+                if let Op::Cmp(p @ (pred::EQ | pred::NE), a, b_val) = self.insts[inst_id as usize].op
+                    && self.int_bits(self.type_of(a)) == Some(64)
+                    && let (Some((lo1, hi1)), Some((lo2, hi2))) = (unpack(self, a), unpack(self, b_val))
+                {
+                    let to_v = |m: &mut Module, h: Half32| match h {
+                        Half32::Val(v) => v,
+                        Half32::Const(k) => m.i32(k),
+                    };
+                    if hi1 == hi2 {
+                        let l1 = to_v(self, lo1);
+                        let l2 = to_v(self, lo2);
+                        self.insts[inst_id as usize].op = Op::Cmp(p, l1, l2);
+                        new_body.push(inst_id);
+                    } else if lo1 == lo2 {
+                        let h1 = to_v(self, hi1);
+                        let h2 = to_v(self, hi2);
+                        self.insts[inst_id as usize].op = Op::Cmp(p, h1, h2);
+                        new_body.push(inst_id);
+                    } else {
+                        let i1t = self.insts[inst_id as usize].ty;
+                        let l1 = to_v(self, lo1);
+                        let l2 = to_v(self, lo2);
+                        let h1 = to_v(self, hi1);
+                        let h2 = to_v(self, hi2);
+                        let cmp_lo_id = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i1t,
+                            op: Op::Cmp(p, l1, l2),
+                        });
+                        let cmp_hi_id = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i1t,
+                            op: Op::Cmp(p, h1, h2),
+                        });
+                        let comb = if p == pred::EQ { Bin::And } else { Bin::Or };
+                        self.insts[inst_id as usize].op =
+                            Op::Bin(comb, V::Inst(cmp_lo_id), V::Inst(cmp_hi_id));
+                        new_body.push(cmp_lo_id);
+                        new_body.push(cmp_hi_id);
+                        new_body.push(inst_id);
+                    }
+                    changed = true;
+                } else {
+                    new_body.push(inst_id);
+                }
+            }
+            self.blocks[b].body = new_body;
+        }
+        changed
     }
 
     /// Per function: what a call of it does.
@@ -1785,6 +1913,154 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn split_i64_pair_eq_and_non_pair_guards() {
+        let run = |passes: u32, case: u8| -> (usize, usize, bool) {
+            let mut m = Module::default();
+            let (void, i32t, i64t) = (m.void(), m.int(32), m.int(64));
+            let in_ty = m.func_ty(i32t, vec![i32t]);
+            m.ptr(in_ty);
+            let src = m.function("dx.op.loadInput.i32", in_ty, Some(Attr::ReadNone), false);
+            let sink_ty = m.func_ty(void, vec![i32t]);
+            m.ptr(sink_ty);
+            let sink = m.function("dx.op.storeOutput.i32", sink_ty, Some(Attr::NoUnwind), false);
+            let main_ty = m.func_ty(void, vec![]);
+            m.ptr(main_ty);
+            m.function("main", main_ty, None, true);
+
+            let b = m.new_block();
+            let (k0, k1, k2, k3) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3));
+            let sh32 = m.k(i64t, 64, 32);
+            let lo1 = m.call(b, src, vec![k0]);
+            let hi1 = m.call(b, src, vec![k1]);
+            let lo2 = m.call(b, src, vec![k2]);
+            let hi2 = m.call(b, src, vec![k3]);
+
+            let pack = |m: &mut Module, lo: V, hi: V, op: Bin, flip: bool| -> V {
+                let zhi = m.cast(b, Cast::ZExt, hi, i64t);
+                let shi = m.bin(b, Bin::Shl, zhi, sh32);
+                let zlo = m.cast(b, Cast::ZExt, lo, i64t);
+                if flip {
+                    m.bin(b, op, shi, zlo)
+                } else {
+                    m.bin(b, op, zlo, shi)
+                }
+            };
+
+            let cmp = match case {
+                // Positive 0: waterfall `icmp eq i64 (or (zext lo1) (shl (zext hi1) 32)), (or ...)`
+                0 => {
+                    let p1 = pack(&mut m, lo1, hi1, Bin::Or, false);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, true);
+                    m.cmp(b, pred::EQ, p1, p2)
+                }
+                // Positive 1: `icmp ne i64 (add ...)`, 64-bit constant
+                1 => {
+                    let p1 = pack(&mut m, lo1, hi1, Bin::Add, false);
+                    let k64 = m.k(i64t, 64, 0x1234_5678_9abc_def0u64);
+                    m.cmp(b, pred::NE, p1, k64)
+                }
+                // Positive 2: `icmp eq i64 (zext lo1), (zext lo2)` (matching high=0 -> 1 i32 cmp)
+                2 => {
+                    let z1 = m.cast(b, Cast::ZExt, lo1, i64t);
+                    let z2 = m.cast(b, Cast::ZExt, lo2, i64t);
+                    m.cmp(b, pred::EQ, z1, z2)
+                }
+                // Positive 3: `icmp ne i64 (shl (zext hi1) 32), (shl (zext hi2) 32)` (matching low=0 -> 1 i32 cmp)
+                3 => {
+                    let z1 = m.cast(b, Cast::ZExt, hi1, i64t);
+                    let s1 = m.bin(b, Bin::Shl, z1, sh32);
+                    let z2 = m.cast(b, Cast::ZExt, hi2, i64t);
+                    let s2 = m.bin(b, Bin::Shl, z2, sh32);
+                    m.cmp(b, pred::NE, s1, s2)
+                }
+                // Positive 4: half-constant packs `(shl (zext hi1) 32) | k_lo` vs `(zext lo2) + k_hi`
+                4 => {
+                    let zhi = m.cast(b, Cast::ZExt, hi1, i64t);
+                    let shi = m.bin(b, Bin::Shl, zhi, sh32);
+                    let klo = m.k(i64t, 64, 0x0000_0000_0000_0042u64);
+                    let p1 = m.bin(b, Bin::Or, shi, klo);
+                    let zlo = m.cast(b, Cast::ZExt, lo2, i64t);
+                    let khi = m.k(i64t, 64, 0xabcd_0000_0000_0000u64);
+                    let p2 = m.bin(b, Bin::Add, zlo, khi);
+                    m.cmp(b, pred::EQ, p1, p2)
+                }
+                // Negative 5: relational `icmp ult i64` -> MUST keep i64
+                5 => {
+                    let p1 = pack(&mut m, lo1, hi1, Bin::Or, false);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, false);
+                    m.cmp(b, pred::IULT, p1, p2)
+                }
+                // Negative 6: true 64-bit `mul i64` -> MUST keep i64
+                6 => {
+                    let z1 = m.cast(b, Cast::ZExt, lo1, i64t);
+                    let z2 = m.cast(b, Cast::ZExt, hi1, i64t);
+                    let prod = m.bin(b, Bin::Mul, z1, z2);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, false);
+                    m.cmp(b, pred::EQ, prod, p2)
+                }
+                // Negative 7: overlapping-bit `add (zext lo1), k_with_low_bits` can carry into bit 32 -> MUST keep i64
+                7 => {
+                    let zlo = m.cast(b, Cast::ZExt, lo1, i64t);
+                    let k_overlap = m.k(i64t, 64, 0x0000_0001_0000_0001u64);
+                    let sum = m.bin(b, Bin::Add, zlo, k_overlap);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, false);
+                    m.cmp(b, pred::EQ, sum, p2)
+                }
+                // Negative 8: sign-extended `sext i32 -> i64` (high 32 bits depend on sign bit) -> MUST keep i64
+                8 => {
+                    let s1 = m.cast(b, Cast::SExt, lo1, i64t);
+                    let z2 = m.cast(b, Cast::ZExt, lo2, i64t);
+                    m.cmp(b, pred::EQ, s1, z2)
+                }
+                // Negative 9: non-32 shift `(shl (zext hi1) 31)` -> MUST keep i64
+                _ => {
+                    let sh31 = m.k(i64t, 64, 31);
+                    let zhi = m.cast(b, Cast::ZExt, hi1, i64t);
+                    let shi = m.bin(b, Bin::Shl, zhi, sh31);
+                    let zlo = m.cast(b, Cast::ZExt, lo1, i64t);
+                    let p1 = m.bin(b, Bin::Or, zlo, shi);
+                    let p2 = pack(&mut m, lo2, hi2, Bin::Or, false);
+                    m.cmp(b, pred::EQ, p1, p2)
+                }
+            };
+            let out = m.select(b, cmp, k1, k0);
+            m.call(b, sink, vec![out]);
+            m.terminate(b, Term::Ret);
+            m.optimise(passes);
+
+            let i64_insts = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    let inst = &m.insts[id as usize];
+                    m.int_bits(inst.ty) == Some(64)
+                        || matches!(inst.op, Op::Cmp(_, a, _) if m.int_bits(m.type_of(a)) == Some(64))
+                })
+                .count();
+            let i32_cmps = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Cmp(_, a, _) if m.int_bits(m.type_of(a)) == Some(32))
+                })
+                .count();
+            (i64_insts, i32_cmps, m.usage().int64)
+        };
+
+        assert_eq!(run(FOLD | DEAD, 0), (0, 2, false), "packed i64 eq must split into 2 i32 cmps + 0 i64 ops");
+        assert_eq!(run(FOLD | DEAD, 1), (0, 2, false), "packed i64 ne const must split into 2 i32 cmps + 0 i64 ops");
+        assert_eq!(run(FOLD | DEAD, 2), (0, 1, false), "zext-only i64 eq must collapse to 1 i32 cmp + 0 i64 ops");
+        assert_eq!(run(FOLD | DEAD, 3), (0, 1, false), "shl32-only i64 ne must collapse to 1 i32 cmp + 0 i64 ops");
+        assert_eq!(run(FOLD | DEAD, 4), (0, 2, false), "half-constant packed eq must split into 2 i32 cmps + 0 i64 ops");
+        assert!(run(FOLD | DEAD, 5).0 > 0, "relational icmp ult i64 must stay i64");
+        assert!(run(FOLD | DEAD, 6).0 > 0, "true i64 mul comparison must stay i64");
+        assert!(run(FOLD | DEAD, 7).0 > 0, "carry-capable add must stay i64");
+        assert!(run(FOLD | DEAD, 8).0 > 0, "sext i32 -> i64 must stay i64");
+        assert!(run(FOLD | DEAD, 9).0 > 0, "non-32 shift must stay i64");
+        assert!(run(DEAD, 0).0 > 0, "optimise without FOLD must leave i64 eq untouched");
     }
 
     #[test]
