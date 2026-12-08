@@ -102,8 +102,9 @@ const POLL_EVERY_MS: u64 = 50;
 /// The next size: small, medium, off, and small again.
 pub fn toggle() {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
+    // Under the sampler's lock, which the panel's job holds from its check to
+    // its show ([`sampler::publish`]), so that a panel being made as it is
+    // hidden is not shown after.
     let _sampler = sampler::lock();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
     if now == Size::Off {
@@ -240,7 +241,9 @@ mod sampler {
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
 
-    /// What the panel is made from, kept while it shows.
+    /// What the panel is made from, kept while it shows. (Not `Clone`: the
+    /// panel's making off the present gets [`Sampler::copy_from`] into a
+    /// copy whose buffers are kept, [`COPIES`].)
     pub(super) struct Sampler {
         /// The [`session`] it was started in: shown again, it starts anew.
         session: u32,
@@ -260,10 +263,92 @@ mod sampler {
         columns: u16,
     }
 
+    impl Sampler {
+        /// A sampler of `session` with no frames yet, its graph's and
+        /// presents' buffers made to their full length.
+        fn new(session: u32, now: Instant) -> Self {
+            Self {
+                session,
+                last: now,
+                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
+                minute: VecDeque::new(),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                columns: COLUMNS,
+            }
+        }
+
+        /// `self` made the same as `from`, in its own buffers: they grow only
+        /// when `from`'s hold more than they ever did, so a copy into one used
+        /// before allocates nothing.
+        pub(super) fn copy_from(&mut self, from: &Sampler) {
+            // (Taken apart so that a field added is a field copied.)
+            let Sampler { session, last, times, minute, minute_ms, refreshed, presents, columns } = from;
+            self.session = *session;
+            self.last = *last;
+            self.times.clear();
+            self.times.extend(times.iter().copied());
+            self.minute.clear();
+            self.minute.extend(minute.iter().copied());
+            self.minute_ms = *minute_ms;
+            self.refreshed = *refreshed;
+            self.presents.clear();
+            self.presents.extend(presents.iter().copied());
+            self.columns = *columns;
+        }
+    }
+
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The copies of the figures the panel is made from off the present:
+    /// the one waiting for the overlay's thread, and a spare it gave back.
+    /// A refresh copies the sampler into the waiting copy, or else into the
+    /// spare, so the copy's buffers are made once and kept: the present does
+    /// not allocate for it. A new copy is made only when neither is there
+    /// (the first refresh, or the thread still making the panel from the
+    /// last one): at most two are ever kept. Taken alone and briefly by
+    /// both sides (the present holds the sampler's lock around it; the
+    /// thread never holds it while it takes the sampler's).
+    pub(super) struct Copies {
+        pub(super) waiting: Option<Sampler>,
+        pub(super) spare: Option<Sampler>,
+    }
+
+    pub(super) static COPIES: Mutex<Copies> = Mutex::new(Copies { waiting: None, spare: None });
+
+    pub(super) fn copies() -> MutexGuard<'static, Copies> {
+        COPIES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts a copy of `s` where the overlay's thread takes it
+    /// ([`make_waiting`]), in a copy kept from before if there is one.
+    pub(super) fn stage(s: &Sampler) {
+        let mut c = copies();
+        let mut copy = match c.waiting.take().or_else(|| c.spare.take()) {
+            Some(copy) => copy,
+            None => Sampler::new(s.session, s.last),
+        };
+        copy.copy_from(s);
+        c.waiting = Some(copy);
+    }
+
+    /// Makes the panel of the waiting copy of the figures and shows it
+    /// ([`publish`]), then keeps the copy as the spare. Nothing waiting: a
+    /// job before this one took it (a later refresh's copy, the newer).
+    /// It captures nothing, so its job's box allocates nothing either.
+    pub(super) fn make_waiting() {
+        let Some(figures) = copies().waiting.take() else { return };
+        let panel = figures.panel().fit(figures.columns);
+        publish(figures.session, panel, || ());
+        let mut c = copies();
+        if c.spare.is_none() {
+            c.spare = Some(figures);
+        }
     }
 
     /// One of the title's frames reached the host's present (on either
@@ -286,16 +371,7 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.session != session(t)) {
-            *held = Some(Sampler {
-                session: session(t),
-                last: now,
-                times: VecDeque::with_capacity(graph(COLUMNS) + 1),
-                minute: VecDeque::new(),
-                minute_ms: 0.0,
-                refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                columns: COLUMNS,
-            });
+            *held = Some(Sampler::new(session(t), now));
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
@@ -319,9 +395,51 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
+        if crate::perf_flags::overlay_off_present() {
+            // Made on the overlay's thread from a copy of the figures (in
+            // buffers kept from the refreshes before: no allocation here);
+            // shown unless the panel was put away or shown anew meanwhile.
+            // With no such thread running, made here, as before it.
+            stage(s);
+            drop(held);
+            if let Err(job) = super::super::off_present(super::super::LANE_PANEL, make_waiting) {
+                job();
+            }
+            return;
+        }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
+    }
+
+    /// Shows `panel`, made from the figures of `session`, unless the panel was
+    /// put away or shown anew since. The check and the show are made under
+    /// the sampler's lock, which F9 and the menu hold while they change the
+    /// size and hide the panel: a panel is not shown after it was put away.
+    /// (The lock order is the sampler's, then the overlay's own, as theirs.)
+    /// The session is checked against the one the size names now as well as
+    /// the sampler's: the sampler is made anew only at the next frame, so
+    /// after off and medium again (F9, or the menu off the present) it is
+    /// still of the session before until then.
+    /// `between` runs after the check and before the show: nothing, but for
+    /// the tests, which put the other side there.
+    pub(super) fn publish(session: u32, panel: Panel, between: impl FnOnce()) {
+        let mut held = lock();
+        let t = TOGGLES.load(Ordering::Acquire);
+        match held.as_mut() {
+            Some(s) if Size::of(t) == Size::Medium && super::session(t) == session && s.session == session => {
+                s.columns = s.columns.max(panel.columns);
+            }
+            _ => return,
+        }
+        between();
+        super::super::show_in_corner(panel);
+    }
+
+    /// A sampler of `session` with nothing yet (for the tests).
+    #[cfg(test)]
+    pub(super) fn made(session: u32) -> Sampler {
+        Sampler::new(session, Instant::now())
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -568,5 +686,244 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Instant, Sampler, copies, stage};
+        use std::time::Duration;
+
+        /// A sampler of `frames` frames of `ms` each: its graph full, a
+        /// minute's lows of them, five presents' counts.
+        fn sampled(session: u32, frames: usize, ms: f32) -> Sampler {
+            let start = Instant::now();
+            let mut s = Sampler::new(session, start);
+            for i in 0..frames {
+                s.times.push_back(ms + i as f32 * 0.01);
+                s.minute.push_back(ms + i as f32 * 0.01);
+                s.minute_ms += ms;
+            }
+            while s.times.len() > super::graph(s.columns) {
+                s.times.pop_front();
+            }
+            for i in 0..5u64 {
+                s.presents.push_back((start + Duration::from_millis(250 * i), 60 * i));
+            }
+            s.refreshed = Some(start);
+            s.columns = 34;
+            s
+        }
+
+        fn same(a: &Sampler, b: &Sampler) -> bool {
+            a.session == b.session
+                && a.last == b.last
+                && a.times == b.times
+                && a.minute == b.minute
+                && a.minute_ms == b.minute_ms
+                && a.refreshed == b.refreshed
+                && a.presents == b.presents
+                && a.columns == b.columns
+        }
+
+        /// Where a copy's buffers are and how much they hold.
+        fn buffers(s: &Sampler) -> [(usize, usize); 3] {
+            [
+                (s.times.as_slices().0.as_ptr() as usize, s.times.capacity()),
+                (s.minute.as_slices().0.as_ptr() as usize, s.minute.capacity()),
+                (s.presents.as_slices().0.as_ptr() as usize, s.presents.capacity()),
+            ]
+        }
+
+        #[test]
+        fn a_refresh_copies_the_figures_into_the_buffers_kept_from_the_last() {
+            *copies() = super::Copies { waiting: None, spare: None };
+            // A minute at 30 fps, then at 25: the second copy is no longer.
+            let (first, second) = (sampled(1, 1800, 33.3), sampled(1, 1500, 40.0));
+            stage(&first);
+            let copy = copies().waiting.take().expect("staged");
+            assert!(same(&copy, &first), "the copy differs from the sampler");
+            let kept = buffers(&copy);
+            // (The overlay's thread gives it back once the panel is made.)
+            copies().spare = Some(copy);
+            stage(&second);
+            let copy = copies().waiting.take().expect("staged");
+            assert!(copies().spare.is_none(), "the spare was not the one used");
+            assert!(same(&copy, &second), "the copy differs from the sampler");
+            assert_eq!(buffers(&copy), kept, "a refresh made new buffers for the copy");
+            // A refresh before the thread took the copy waiting copies into that one.
+            copies().waiting = Some(copy);
+            stage(&first);
+            let c = copies();
+            assert!(c.spare.is_none());
+            let copy = c.waiting.as_ref().expect("staged");
+            assert!(same(copy, &first));
+            assert_eq!(buffers(copy), kept, "a refresh made new buffers for the copy");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sampler::{lock, made, publish};
+    use super::{Ordering, TOGGLES, toggle};
+    use crate::overlay::{Panel, Place, SLOTS};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    /// The tests share the sampler, F9's count and the corner: one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// How long the held job waits for the other side to get ahead of it.
+    const LONG_ENOUGH: Duration = Duration::from_millis(300);
+
+    fn panel() -> Panel {
+        Panel { columns: 30, rows: Vec::new() }
+    }
+
+    fn corner_shown() -> bool {
+        SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire)
+    }
+
+    /// The panel at medium size (F9 pressed twice), its sampler of its session, the corner empty.
+    fn medium_and_empty() -> u32 {
+        TOGGLES.store(2, Ordering::Release);
+        crate::overlay::hide_corner();
+        let session = super::session(2);
+        *lock() = Some(made(session));
+        session
+    }
+
+    #[test]
+    fn a_panel_put_away_between_the_check_and_the_show_stays_away() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        let (checked, is_checked) = channel();
+        let (toggled, is_toggled) = channel();
+        let job = std::thread::spawn(move || {
+            publish(session, panel(), || {
+                checked.send(()).expect("receiver alive");
+                // F9 gets this long to turn the panel off before the show; held by
+                // the sampler's lock it cannot, and is done after.
+                let _ = is_toggled.recv_timeout(LONG_ENOUGH);
+            });
+        });
+        is_checked.recv_timeout(Duration::from_secs(5)).expect("the check passed");
+        let f9 = std::thread::spawn(move || {
+            toggle();
+            let _ = toggled.send(());
+        });
+        job.join().expect("the job");
+        f9.join().expect("F9");
+        assert_eq!(super::size(), super::Size::Off);
+        assert!(!corner_shown(), "the panel was shown after F9 put it away");
+    }
+
+    #[test]
+    fn a_panel_of_a_session_gone_is_not_shown_in_the_next() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        // Off, small, and medium again: the next session, its sampler made anew.
+        for _ in 0..3 {
+            toggle();
+        }
+        assert_eq!(super::size(), super::Size::Medium);
+        let next = super::session(TOGGLES.load(Ordering::Acquire));
+        assert_ne!(next, session);
+        *lock() = Some(made(next));
+        crate::overlay::hide_corner();
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown");
+        // (And its own session's panel is shown.)
+        publish(next, panel(), || ());
+        assert!(corner_shown());
+        crate::overlay::hide_corner();
+    }
+
+    #[test]
+    fn a_panel_of_a_session_gone_is_not_shown_before_the_sampler_is_made_anew() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Through F9: off, small and medium again, with no frame between, so the
+        // sampler is still of the session before.
+        let session = medium_and_empty();
+        for _ in 0..3 {
+            toggle();
+        }
+        assert_eq!(super::size(), super::Size::Medium);
+        assert_ne!(super::session(TOGGLES.load(Ordering::Acquire)), session);
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown before the sampler was made anew");
+        // Through the menu: off, then medium at once.
+        let session = medium_and_empty();
+        toggle();
+        super::set_size(super::Size::Medium);
+        assert_eq!(super::size(), super::Size::Medium);
+        assert_ne!(super::session(TOGGLES.load(Ordering::Acquire)), session);
+        publish(session, panel(), || panic!("the check passed for a session gone"));
+        assert!(!corner_shown(), "a panel of the session before was shown after the menu's off and medium");
+        // The panel's own session is still shown.
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        assert!(corner_shown());
+        crate::overlay::hide_corner();
+    }
+
+    /// The output the tests' pictures are made for (a picture's tag is this
+    /// output, the corner's epoch read before its making and its panel's
+    /// number).
+    const OUTPUT: (u32, u32, i32, (u32, u32)) = (3840, 2160, 28, (4096, 4096));
+
+    #[test]
+    fn a_medium_picture_of_a_session_gone_is_dropped_after_off_and_on() {
+        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::epoch_at;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        assert!(corner_shown());
+        // A picture of this session, made across the hide that follows, finishing late.
+        let made_in_a = epoch_at(Place::Corner);
+        // Same session: another refresh keeps the epoch and the picture is taken.
+        publish(session, panel(), || ());
+        assert_eq!(epoch_at(Place::Corner), made_in_a);
+        assert_eq!(verdict((OUTPUT, made_in_a, 50), OUTPUT, epoch_at(Place::Corner), 10), Verdict::Take);
+        // Off, small, medium: session B, shown anew.
+        for _ in 0..3 {
+            toggle();
+        }
+        let next = super::session(TOGGLES.load(Ordering::Acquire));
+        assert_ne!(next, session);
+        *lock() = Some(made(next));
+        publish(next, panel(), || ());
+        assert!(corner_shown());
+        let now = epoch_at(Place::Corner);
+        assert_ne!(now, made_in_a);
+        assert_eq!(verdict((OUTPUT, made_in_a, 9999), OUTPUT, now, 0), Verdict::Drop, "session A's picture was taken in session B");
+        // B's own picture is taken.
+        assert_eq!(verdict((OUTPUT, now, 1), OUTPUT, now, 0), Verdict::Take);
+        crate::overlay::hide_corner();
+    }
+
+    #[test]
+    fn a_medium_picture_is_dropped_once_the_small_panel_is_shown() {
+        use crate::overlay::copy::{Verdict, verdict};
+        use crate::overlay::epoch_at;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let session = medium_and_empty();
+        publish(session, panel(), || ());
+        let medium = epoch_at(Place::Corner);
+        // The small panel's picture painted in the corner, as `painted` puts it.
+        crate::overlay::show_painted_in_corner(std::sync::Arc::new(|_, _| None));
+        let small = epoch_at(Place::Corner);
+        assert_ne!(small, medium);
+        assert_eq!(verdict((OUTPUT, medium, 9999), OUTPUT, small, 0), Verdict::Drop);
+        // And through F9: medium, off, small.
+        crate::overlay::hide_corner();
+        publish(session, panel(), || ());
+        let medium = epoch_at(Place::Corner);
+        toggle();
+        toggle();
+        assert_eq!(super::size(), super::Size::Small);
+        crate::overlay::show_painted_in_corner(std::sync::Arc::new(|_, _| None));
+        assert_eq!(verdict((OUTPUT, medium, 9999), OUTPUT, epoch_at(Place::Corner), 0), Verdict::Drop);
+        crate::overlay::hide_corner();
     }
 }

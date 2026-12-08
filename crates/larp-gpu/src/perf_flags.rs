@@ -23,6 +23,17 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// `LARP_OVERLAY_OFF_PRESENT` (on unless `0`/`off`): the performance panel
+/// is made and drawn into a picture on a thread of its own
+/// (`crate::overlay::off_present`); the present takes the last finished
+/// picture and never waits for one. Off, both run on the present (about
+/// 15 ms at each refresh at 4K). For A/B runs.
+#[inline]
+pub(crate) fn overlay_off_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OVERLAY_OFF_PRESENT", "overlay: the panel made and drawn off the present")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
