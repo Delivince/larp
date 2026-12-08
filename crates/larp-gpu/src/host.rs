@@ -108,6 +108,13 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Fence signalled on `queues[GRAPHICS]` after each `heap_scatter_send`
+    /// dispatch so subsequent `copy_queue` fed-heap fallbacks (WAW) and
+    /// `COMPUTE` queue submissions (RAW) order behind any outstanding scatter.
+    scatter_fence: ID3D12Fence,
+    scatter_sent: std::sync::atomic::AtomicU64,
+    scatter_waited_copy: std::sync::atomic::AtomicU64,
+    scatter_waited_compute: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -3145,6 +3152,7 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let scatter_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -3171,6 +3179,10 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            scatter_fence,
+            scatter_sent: std::sync::atomic::AtomicU64::new(0),
+            scatter_waited_copy: std::sync::atomic::AtomicU64::new(0),
+            scatter_waited_compute: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             messages,
@@ -4449,9 +4461,46 @@ fn checked_scatter_range(start_idx: usize, end_idx: usize) -> Option<(u32, u32)>
     Some((start, count))
 }
 
+/// Determines whether another queue needs a `Wait(&scatter_fence, sent)` for
+/// an outstanding graphics-queue heap scatter. Returns `None` if no scatter was
+/// sent, if this queue already waited for `sent`, or if `completed >= sent`.
+fn scatter_wait_needed(
+    sent: u64,
+    waited: &std::sync::atomic::AtomicU64,
+    completed: u64,
+) -> Option<u64> {
+    if sent == 0 {
+        return None;
+    }
+    let prev = waited.load(Ordering::Relaxed);
+    if sent <= prev {
+        return None;
+    }
+    waited.store(sent, Ordering::Relaxed);
+    if completed >= sent {
+        return None;
+    }
+    Some(sent)
+}
+
 #[cfg(test)]
 mod scatter_range_tests {
-    use super::{MAX_SCATTER_ENTRIES, checked_scatter_range};
+    use super::{MAX_SCATTER_ENTRIES, checked_scatter_range, scatter_wait_needed};
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn scatter_wait_orders_outstanding_work_and_skips_completed_or_duplicate() {
+        let waited = AtomicU64::new(0);
+        // Nothing sent yet -> no wait.
+        assert_eq!(scatter_wait_needed(0, &waited, 0), None);
+        // Scatter 1 in flight -> emit wait for 1, then suppress duplicate wait.
+        assert_eq!(scatter_wait_needed(1, &waited, 0), Some(1));
+        assert_eq!(scatter_wait_needed(1, &waited, 0), None);
+        // Scatter 2 already completed on GPU -> no wait emitted, cursor advances.
+        assert_eq!(scatter_wait_needed(2, &waited, 2), None);
+        // Scatter 3 in flight -> emit wait for 3.
+        assert_eq!(scatter_wait_needed(3, &waited, 2), Some(3));
+    }
 
     #[test]
     fn scatter_range_accepts_in_bounds_and_rejects_32bit_byte_overflow() {
@@ -8523,6 +8572,8 @@ impl Host {
                 let te0 = std::time::Instant::now();
                 list.Close()?;
                 self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                let scatter_val = self.scatter_sent.fetch_add(1, Ordering::AcqRel) + 1;
+                self.queues[crate::queues::GRAPHICS].Signal(&self.scatter_fence, scatter_val)?;
                 exec_us = te0.elapsed().as_micros() as u64;
                 Ok(())
             })
@@ -8560,6 +8611,11 @@ impl Host {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
+        }
+        // Order fallback fed-heap copies on the copy queue behind any still-
+        // outstanding graphics-queue scatter dispatch (prevents cross-queue WAW).
+        if copies.iter().any(|c| matches!(c.class, CopyClass::Heap)) {
+            self.copies_behind_scatter();
         }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
@@ -8686,6 +8742,9 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        if queue == crate::queues::COMPUTE {
+            self.compute_behind_scatter();
+        }
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -10727,6 +10786,30 @@ impl Host {
     /// graphics queue before this wait is on the copy queue, and a host
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
+    fn copies_behind_scatter(&self) {
+        let sent = self.scatter_sent.load(Ordering::Acquire);
+        // SAFETY: a plain fence completion query.
+        let completed = unsafe { self.scatter_fence.GetCompletedValue() };
+        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_copy, completed) {
+            // SAFETY: copy_queue and scatter_fence are live; `value` was signalled on GRAPHICS.
+            if let Err(e) = unsafe { self.copy_queue.Wait(&self.scatter_fence, value) } {
+                fail(format_args!("copy queue could not wait for heap scatter ({e})"));
+            }
+        }
+    }
+
+    fn compute_behind_scatter(&self) {
+        let sent = self.scatter_sent.load(Ordering::Acquire);
+        // SAFETY: a plain fence completion query.
+        let completed = unsafe { self.scatter_fence.GetCompletedValue() };
+        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_compute, completed) {
+            // SAFETY: compute queue and scatter_fence are live; `value` was signalled on GRAPHICS.
+            if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&self.scatter_fence, value) } {
+                fail(format_args!("compute queue could not wait for heap scatter ({e})"));
+            }
+        }
+    }
+
     fn copies_behind_tiles(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
