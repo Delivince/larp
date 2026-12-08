@@ -3983,7 +3983,7 @@ impl State {
         if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
             return gpu;
         }
-        let at = table_constants(list, host, &mut self.memo, address, size);
+        let at = table_constants(list, host, &mut self.memo, &mut self.fed_held, address, size);
         // A point-in-list snapshot (card copy or piece system copy) is of the bytes where
         // the list stands: the list's shaders or copies may write them before another bind.
         let keep = !matches!(at, Some(Constants::Copied(..)));
@@ -7692,6 +7692,7 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
     bytes_word_of(list, host, &r)
 }
 
+#[cfg(feature = "diagnostics")]
 fn bytes_word_of(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
@@ -8728,8 +8729,17 @@ mod tests {
 
     #[test]
     fn with_host_signature_returns_none_without_host_device() {
-        assert!(!has_host_signature(0, 16));
-        assert!(with_host_signature(0, 16, |_| ()).is_none());
+        if crate::host::host().is_none() {
+            assert!(!has_host_signature(0, 16));
+            assert!(with_host_signature(0, 16, |_| ()).is_none());
+        } else {
+            use windows::core::Interface;
+            assert!(has_host_signature(0, 16));
+            let first = with_host_signature(0, 16, |s| s.as_raw() as usize);
+            let second = with_host_signature(0, 16, |s| s.as_raw() as usize);
+            assert!(first.is_some());
+            assert_eq!(first, second);
+        }
     }
 
     #[test]
