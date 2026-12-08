@@ -96,8 +96,8 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
-    /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// One or more phis whose incoming value has no DXIL form were read: redo with them missing.
+    Retry(Vec<(Value, Why)>),
     /// Branches a stripped form left out (by block) with a meeting of the group behind
     /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
     /// and those behind which lanes may not leave loops on their own ([`Lower::exit`]);
@@ -117,8 +117,12 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
+            Err(Stop::Retry(more)) => {
+                let before = bad.len();
+                for (v, why) in more {
+                    bad.entry(v).or_insert(why);
+                }
+                if bad.len() == before {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
@@ -14970,8 +14974,15 @@ impl<'a> Lower<'a> {
         // edge taken for dead may be live.
         if marked.is_some_and(|n| n != self.read_phis.len()) {
             let live = self.live_edges();
-            if let Some(&(v, _, why)) = zeroed.iter().find(|z| live.contains(&(z.0, z.1))) {
-                return Err(Stop::Retry(v, why));
+            let mut retries: Vec<(Value, Why)> = Vec::new();
+            let mut seen_retry: HashSet<Value> = HashSet::new();
+            for &(v, edge, why) in &zeroed {
+                if live.contains(&(v, edge)) && seen_retry.insert(v) {
+                    retries.push((v, why));
+                }
+            }
+            if !retries.is_empty() {
+                return Err(Stop::Retry(retries));
             }
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
@@ -15037,6 +15048,7 @@ impl<'a> Lower<'a> {
         // is never read.
         let live = self.live_edges();
         marked.get_or_insert(self.read_phis.len());
+        let mut retries: Vec<(Value, Why)> = Vec::new();
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -15052,6 +15064,7 @@ impl<'a> Lower<'a> {
                     .iter()
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
+            let mut retry: Option<Why> = None;
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -15085,7 +15098,10 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                retry = Some(why);
+                                break;
+                            }
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -15104,24 +15120,33 @@ impl<'a> Lower<'a> {
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {
-                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                need(other);
+                            if retries.is_empty() {
+                                for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
+                                    need(other);
+                                }
+                                return Err(Stop::Retry(vec![(phi.value, LANE_MASK)]));
                             }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
+                            break;
                         }
                         match self.scc_some(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                retry = Some(why);
+                                break;
+                            }
                         }
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        retry = Some("an SCC joined with SGPR values");
+                        break;
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        retry = Some(why);
+                        break;
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        retry = Some("a join of mismatched values");
+                        break;
                     }
                     (val, _) => {
                         zeroed.push((
@@ -15142,7 +15167,16 @@ impl<'a> Lower<'a> {
                 };
                 incoming.push((x, qb));
             }
-            self.s.m.set_phi(v, incoming);
+            if let Some(why) = retry {
+                retries.push((phi.value, why));
+                continue;
+            }
+            if retries.is_empty() {
+                self.s.m.set_phi(v, incoming);
+            }
+        }
+        if !retries.is_empty() {
+            return Err(Stop::Retry(retries));
         }
         for (v, b, i) in std::mem::take(&mut self.free_phis) {
             let phi = &p.blocks[b].phis[i];
