@@ -118,8 +118,7 @@ fn run(archive: &Path, marks: &Path, threads: usize) {
     // are made at the start when a draw asked for one.
     let listed = crate::pipeline::listed_containers();
     let next = AtomicUsize::new(0);
-    // Translated, already in the cache (or a duplicate), failed, quad mask variants.
-    let counts: [AtomicUsize; 4] = Default::default();
+    let counts = Counts::default();
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for i in 0..threads.min(records.len()) {
@@ -136,13 +135,16 @@ fn run(archive: &Path, marks: &Path, threads: usize) {
             }
         }
     });
-    let [translated, cached, failed, quads] = counts.map(AtomicUsize::into_inner);
+    let get = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+    let retry = get(&counts.retry);
     tracing::info!(
         records = records.len(),
-        translated,
-        already_cached = cached,
-        quad_mask_variants = quads,
-        failed,
+        translated = get(&counts.translated),
+        already_cached = get(&counts.cached),
+        unsupported = get(&counts.unsupported),
+        quad_mask_variants = get(&counts.quads),
+        quad_mask_unsupported = get(&counts.quads_unsupported),
+        retry,
         threads,
         s = began.elapsed().as_secs(),
         "shader warm: every shader of the archive is translated"
@@ -150,11 +152,51 @@ fn run(archive: &Path, marks: &Path, threads: usize) {
     for f in lock(&failures).iter().take(20) {
         tracing::debug!("shader warm: {f}");
     }
-    // Failures are the translator's (an unsupported construct): the title's
-    // use of one fails the same way, so a pass with some is still done.
+    if !mark_due(retry) {
+        // A failure of the cache (a write, a full disk), not of the
+        // translator: without a mark, the next run tries those again.
+        tracing::warn!(retry, "shader warm: some translations were not cached, the next run tries them again");
+        return;
+    }
     if let Err(e) = std::fs::create_dir_all(marks).and_then(|()| std::fs::write(&mark, b"")) {
         tracing::warn!(error = %e, "shader warm: the mark of a finished pass is not written");
     }
+}
+
+/// What a pass counted. `unsupported`: the translator's own refusals, which
+/// the title's use of the shader meets the same way. `retry`: failures of
+/// the cache around a translation that works ([`Failure::Retry`]).
+#[derive(Default)]
+struct Counts {
+    translated: AtomicUsize,
+    cached: AtomicUsize,
+    unsupported: AtomicUsize,
+    quads: AtomicUsize,
+    quads_unsupported: AtomicUsize,
+    retry: AtomicUsize,
+}
+
+/// Why a translation through the cache failed. The cache's error is text,
+/// the same for the translator's refusal and its own I/O, so the
+/// translator is asked again without the cache: a refusal again is the
+/// shader's, a translation is the cache's failure.
+#[derive(Debug, PartialEq, Eq)]
+enum Failure {
+    /// The translator refuses the shader: deterministic, not retried.
+    Unsupported,
+    /// The translator makes it, the cache did not keep it: retried by a
+    /// later pass.
+    Retry,
+}
+
+fn classify<T, E>(direct: &Result<T, E>) -> Failure {
+    if direct.is_ok() { Failure::Retry } else { Failure::Unsupported }
+}
+
+/// Whether a finished pass leaves its mark: only when nothing is to be
+/// retried.
+fn mark_due(retry: usize) -> bool {
+    retry == 0
 }
 
 /// Translates one record unless the cache has it (the cache reads a hit
@@ -163,28 +205,37 @@ fn run(archive: &Path, marks: &Path, threads: usize) {
 fn warm(
     r: &sgd5::Record<'_>,
     listed: &HashSet<blake3::Hash>,
-    counts: &[AtomicUsize; 4],
+    counts: &Counts,
     failures: &Mutex<Vec<String>>,
 ) {
     let label = || format!("{} @{:#x}", r.name.unwrap_or("?"), r.offset);
     let Some(container) = r.unpack() else {
-        counts[2].fetch_add(1, Ordering::Relaxed);
+        // The archive's bytes: the same on every run.
+        counts.unsupported.fetch_add(1, Ordering::Relaxed);
         lock(failures).push(format!("{}: corrupt record", label()));
         return;
     };
     let (_, before) = crate::shader_cache::counts();
-    let shader = match crate::shader_cache::host_shader(&container) {
+    let stage = match crate::shader_cache::host_shader(&container) {
         Ok(shader) => {
             // A translation counted meanwhile may be another thread's: only
             // a statistic.
             let (_, after) = crate::shader_cache::counts();
-            counts[usize::from(after <= before)].fetch_add(1, Ordering::Relaxed);
-            shader
+            let n = if after <= before { &counts.cached } else { &counts.translated };
+            n.fetch_add(1, Ordering::Relaxed);
+            shader.stage
         }
         Err(e) => {
-            counts[2].fetch_add(1, Ordering::Relaxed);
+            let direct = larp_shader::emit::translate(&container);
+            match classify(&direct) {
+                Failure::Unsupported => counts.unsupported.fetch_add(1, Ordering::Relaxed),
+                Failure::Retry => counts.retry.fetch_add(1, Ordering::Relaxed),
+            };
             lock(failures).push(format!("{}: {e}", label()));
-            return;
+            match direct {
+                Ok(shader) => shader.stage,
+                Err(_) => return,
+            }
         }
     };
     // Only for a pixel program the list does not name: those it names have
@@ -193,11 +244,20 @@ fn warm(
     // the pass for the few hundred variants draws ask for. The stage is the
     // translation's: the container's DXIL part holds no program header to
     // read it from.
-    if shader.stage == HwStage::Ps
-        && !listed.contains(&blake3::hash(&container))
-        && crate::shader_cache::host_shader_quad_masked(&container).is_ok()
-    {
-        counts[3].fetch_add(1, Ordering::Relaxed);
+    if stage != HwStage::Ps || listed.contains(&blake3::hash(&container)) {
+        return;
+    }
+    match crate::shader_cache::host_shader_quad_masked(&container) {
+        Ok(_) => {
+            counts.quads.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) => {
+            match classify(&larp_shader::emit::translate_quad_masked(&container)) {
+                Failure::Unsupported => counts.quads_unsupported.fetch_add(1, Ordering::Relaxed),
+                Failure::Retry => counts.retry.fetch_add(1, Ordering::Relaxed),
+            };
+            lock(failures).push(format!("{} (quad mask): {e}", label()));
+        }
     }
 }
 
@@ -319,6 +379,18 @@ mod tests {
     #[test]
     fn default_threads_is_one_to_four() {
         assert!((1..=4).contains(&default_threads()));
+    }
+
+    #[test]
+    fn a_failure_the_translator_repeats_is_unsupported_otherwise_retried() {
+        assert_eq!(classify::<(), &str>(&Err("unsupported opcode")), Failure::Unsupported);
+        assert_eq!(classify::<(), &str>(&Ok(())), Failure::Retry);
+    }
+
+    #[test]
+    fn the_mark_waits_for_every_retry() {
+        assert!(mark_due(0));
+        assert!(!mark_due(1));
     }
 
     #[test]
