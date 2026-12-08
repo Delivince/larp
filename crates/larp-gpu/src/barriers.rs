@@ -433,7 +433,11 @@ const COMPUTE_SYNC_MASK: u32 = SYNC_ALL
     | SYNC_COPY
     | SYNC_EXECUTE_INDIRECT
     | SYNC_EMIT_RTAS_POSTBUILD_INFO
-    | SYNC_CLEAR_UAV
+    // SYNC_CLEAR_UAV deliberately absent: on the RTX 5090 driver every
+    // BUFFER (and most GLOBAL) barrier carrying it fails Close() with
+    // E_INVALIDARG (0x80070057) — probed 2026-12-08/09; dropping it is
+    // safe because UAV visibility is already covered by the surrounding
+    // ALL_SHADING/COMPUTE_SHADING bits in every caller.
     | SYNC_BUILD_RTAS
     | SYNC_COPY_RTAS
     | SYNC_SPLIT;
@@ -552,8 +556,10 @@ fn sanitize_global_for_compute(g: Global) -> Global {
         sanitize_access_compute(g.access[0], sync[0]),
         sanitize_access_compute(g.access[1], sync[1]),
     ];
-    // For global/buffer barriers, ACCESS_COMMON requires SYNC_ALL when combined with
-    // mismatched non-ALL sync scopes, and NO_ACCESS is only valid with SYNC_NONE.
+    // For global barriers, ACCESS_COMMON before requires SYNC_ALL:
+    // every other before-sync paired with COMMON fails Close() on
+    // hardware (probed), while COMMON after is fine with any sync.
+    // NO_ACCESS is only valid with SYNC_NONE.
     for i in 0..2 {
         if sync[i] != SYNC_NONE && access[i] == ACCESS_NO_ACCESS {
             access[i] = ACCESS_COMMON;
@@ -565,14 +571,23 @@ fn sanitize_global_for_compute(g: Global) -> Global {
             sync[i] = SYNC_ALL;
         }
     }
-    let candidate = Global { sync, access };
+    if access[0] == ACCESS_COMMON && sync[0] != SYNC_NONE && sync[0] != SYNC_ALL {
+        sync[0] = SYNC_ALL;
+    }
+    let mut candidate = Global { sync, access };
     if !candidate.global_takes() {
         access = [
             if sync[0] == SYNC_NONE { ACCESS_NO_ACCESS } else { ACCESS_COMMON },
             if sync[1] == SYNC_NONE { ACCESS_NO_ACCESS } else { ACCESS_COMMON },
         ];
+        candidate = Global { sync, access };
+        // The COMMON/COMMON pair above takes only with ALL on the
+        // side narrowed above; keep before-sync ALL there too.
+        if candidate.access[0] == ACCESS_COMMON && candidate.sync[0] != SYNC_NONE {
+            candidate.sync[0] = SYNC_ALL;
+        }
     }
-    Global { sync, access }
+    candidate
 }
 
 fn sanitize_texture_for_compute(t: Texture) -> Texture {
@@ -1204,7 +1219,7 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 }
 
 /// A wait of the layer's own: what follows it, and why.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
@@ -1252,56 +1267,131 @@ pub(crate) fn scoped_copy_barriers() -> bool {
     })
 }
 
+/// One named buffer's part in a buffer copy, for [`wait_buffers`]: the
+/// access a targeted `D3D12_BARRIER_TYPE_BUFFER` barrier names for it.
+/// A buffer that is both sides of its copy (one buffer copied within
+/// itself, through a list buffer aside) is [`BufferRole::Both`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BufferRole {
+    Source,
+    Dest,
+    Both,
+}
+
+impl BufferRole {
+    /// The `D3D12_BARRIER_ACCESS` a copy of this role reads (before) or
+    /// writes (after) the buffer with: exactly one access, `COPY_DEST`
+    /// being a write bit that may never share a buffer barrier with
+    /// another access (`Both` therefore names both copy accesses, which
+    /// RTX 5090 accepts with `SYNC_COPY` — probed).
+    fn access(self) -> u32 {
+        match self {
+            BufferRole::Source => ACCESS_COPY_SOURCE,
+            BufferRole::Dest => ACCESS_COPY_DEST,
+            BufferRole::Both => ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
+        }
+    }
+
+    /// `self` widened with `other`: two roles of one buffer are `Both`.
+    fn join(self, other: BufferRole) -> BufferRole {
+        if self == other {
+            self
+        } else {
+            BufferRole::Both
+        }
+    }
+}
+
 impl Wait {
+    /// The sync a scoped buffer-copy wait orders the stages that produce
+    /// or consume buffers by, without `RENDER_TARGET`/`DEPTH_STENCIL`:
+    /// shading, copy, execute-indirect and (when raytracing is active)
+    /// raytracing stages. Deliberately without `SYNC_INDEX_INPUT` and
+    /// `SYNC_CLEAR_UAV`: the former is illegal on `COMPUTE` lists, the
+    /// latter fails `Close()` on the RTX 5090 driver in every barrier —
+    /// both probed on hardware (see [`Wait::buffer_for`]).
+    fn scoped_buffer_sync(raytracing: bool) -> u32 {
+        let mut sync = SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_EXECUTE_INDIRECT;
+        if raytracing {
+            sync |= SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+        }
+        sync
+    }
+
     /// Pure helper for [`Wait::global`], parameterized by `scoped` and
     /// `raytracing` so unit tests can assert every mask bit deterministically.
+    ///
+    /// The scoped buffer-copy forms are the *buffer-barrier* shapes
+    /// ([`Wait::buffer_for`]): before, `COMMON` access behind a broad
+    /// sync; after, the copy's access (`COPY_SOURCE | COPY_DEST`, both
+    /// roles — a global wait does not know a buffer's role) before the
+    /// broad sync. Recorded as a *global* barrier (`wait`), `COMMON`
+    /// before a non-`ALL` sync is refused by D3D12, so [`Wait::global`]
+    /// widens that side to `SYNC_ALL`; the buffer barriers themselves
+    /// (the hot path, [`wait_buffers`]) keep the narrow sync, which
+    /// hardware probing shows `Close()` accepts on `DIRECT` and
+    /// `COMPUTE` lists alike.
     fn global_for(self, scoped: bool, raytracing: bool) -> Global {
-        let buffer_sync = || {
-            let mut sync = SYNC_ALL_SHADING
-                | SYNC_COMPUTE_SHADING
-                | SYNC_COPY
-                | SYNC_INDEX_INPUT
-                | SYNC_EXECUTE_INDIRECT
-                | SYNC_CLEAR_UAV;
-            if raytracing {
-                sync |= SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
-            }
-            sync
-        };
-        let buffer_access = || {
-            let mut access = ACCESS_VERTEX_BUFFER
-                | ACCESS_CONSTANT_BUFFER
-                | ACCESS_INDEX_BUFFER
-                | ACCESS_UNORDERED_ACCESS
-                | ACCESS_SHADER_RESOURCE
-                | ACCESS_INDIRECT_ARGUMENT
-                | ACCESS_COPY_DEST
-                | ACCESS_COPY_SOURCE;
-            if raytracing {
-                access |= ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
-            }
-            access
-        };
+        let scoped_buffer = || Wait::scoped_buffer_sync(raytracing);
         match self {
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
             Wait::BufferCopyBefore if scoped => Global {
-                sync: [buffer_sync(), SYNC_COPY],
-                access: [buffer_access(), ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+                sync: [scoped_buffer(), SYNC_COPY],
+                access: [ACCESS_COMMON, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
             },
             Wait::BufferCopyBefore | Wait::TextureCopyBefore => {
                 Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
             }
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::BufferCopyAfter if scoped => Global {
-                sync: [SYNC_COPY, buffer_sync()],
-                access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, buffer_access()],
+                sync: [SYNC_COPY, scoped_buffer()],
+                access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON],
             },
             Wait::BufferCopyAfter | Wait::TextureCopyAfter => {
                 Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
             }
+            #[cfg(feature = "diagnostics")]
+            Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+        }
+    }
+
+    /// The targeted buffer barrier of `self` for one buffer of `role`:
+    /// the `[sync, access]` pair a `D3D12_BARRIER_TYPE_BUFFER` entry
+    /// carries. Scoped (`LARP_SCOPED_COPY_BARRIER=1`) it orders the
+    /// buffer-producing/consuming stages (never `RENDER_TARGET` or
+    /// `DEPTH_STENCIL`) to the copy's own access of `role` — exactly one
+    /// access a side, the copy access on the side the copy touches and
+    /// `COMMON` on the other — which closes cleanly on `DIRECT` and
+    /// `COMPUTE` lists (probed on RTX 5090, see the hardware tests);
+    /// unscoped it is the legacy full wait: `SYNC_ALL` to the copy, or
+    /// the copy's access to `SYNC_ALL`, over `COMMON`.
+    fn buffer_for(self, role: BufferRole, scoped: bool, raytracing: bool) -> Global {
+        match self {
+            Wait::BufferCopyBefore if scoped => Global {
+                sync: [Wait::scoped_buffer_sync(raytracing), SYNC_COPY],
+                access: [ACCESS_COMMON, role.access()],
+            },
+            Wait::BufferCopyBefore | Wait::TextureCopyBefore => {
+                Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+            }
+            Wait::BufferCopyAfter if scoped => Global {
+                sync: [SYNC_COPY, Wait::scoped_buffer_sync(raytracing)],
+                access: [role.access(), ACCESS_COMMON],
+            },
+            Wait::BufferCopyAfter | Wait::TextureCopyAfter => {
+                // `SRC|DST` before: the copy both read and wrote; with
+                // `SYNC_COPY` before and `SYNC_ALL`/`COMMON` after this
+                // closes on both list types (probed).
+                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+            }
+            Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
+            Wait::ClampAfter => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1323,10 +1413,26 @@ impl Wait {
     ///
     /// A global barrier whose access before is any (COMMON) has any after:
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
-    /// it), so such a wait names what follows by its sync.
+    /// it), so such a wait names what follows by its sync. The same rule
+    /// in the other direction: `COMMON` before with a sync short of
+    /// `ALL` does not close as a global barrier either (probed on RTX
+    /// 5090), so the scoped buffer-copy before-wait, recorded globally
+    /// by [`wait`], widens its before-sync to `ALL` — ordering is kept,
+    /// only the narrow sync is given up (the targeted buffer barriers
+    /// of [`wait_buffers`] keep it).
     fn global(self) -> Global {
         let scoped = scoped_copy_barriers();
-        self.global_for(scoped, scoped && crate::rt::active())
+        let mut g = self.global_for(scoped, scoped && crate::rt::active());
+        // A global barrier with COMMON before takes COMMON after only
+        // (and ALL before besides): the scoped buffer shape fails
+        // Close() globally, so as a global it is the legacy full wait.
+        if g.access[0] == ACCESS_COMMON && g.access[1] != ACCESS_COMMON {
+            g.sync[0] = SYNC_ALL;
+            g.access[1] = ACCESS_COMMON;
+        } else if g.access[0] == ACCESS_COMMON && g.sync[0] != SYNC_ALL && g.sync[0] != SYNC_NONE {
+            g.sync[0] = SYNC_ALL;
+        }
+        g
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1354,26 +1460,39 @@ impl Wait {
     }
 }
 
-/// Records a targeted `D3D12_BARRIER_TYPE_BUFFER` barrier for `wait` scoped
-/// strictly to `buffers` (deduplicated by raw COM pointer) instead of a full
+/// Records a targeted `D3D12_BARRIER_TYPE_BUFFER` barrier for `wait`
+/// scoped strictly to `buffers` (each with its copy `role`, duplicates
+/// of one buffer merged to [`BufferRole::Both`]) instead of a full
 /// global barrier, so unrelated GPU render/RT work is not stalled.
+///
+/// Every entry is one of the probed-legal shapes of
+/// [`Wait::buffer_for`]: exactly one access a side — the `role`'s copy
+/// access on the side the copy touches, `COMMON` on the other — behind
+/// `SYNC_COPY` on the copy side and the scoped (or, unscoped, `ALL`)
+/// sync on the other. The wide `buffer_access()`/`buffer_sync()` masks
+/// the first cut of this function reused from [`Wait::global`] are
+/// illegal in a buffer barrier (a write access may not share one with
+/// another access, and `SYNC_CLEAR_UAV`/`SYNC_INDEX_INPUT` pairings
+/// fail `Close()` besides): the list then did not close
+/// (`0x80070057`) the moment `LARP_SCOPED_COPY_BARRIER=1`.
 pub(crate) fn wait_buffers(
     list: &HostList,
     wait: Wait,
-    buffers: &[&windows::Win32::Graphics::Direct3D12::ID3D12Resource],
+    buffers: &[(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, BufferRole)],
 ) {
     if buffers.is_empty() {
         return;
     }
     list.noted_barrier();
-    let g = if list.is_compute() {
-        sanitize_global_for_compute(wait.global())
-    } else {
-        wait.global()
-    };
+    let scoped = scoped_copy_barriers();
+    let raytracing = scoped && crate::rt::active();
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): {} buffer barriers {}", wait.name(), buffers.len(), g.text());
+        let shown = buffers
+            .first()
+            .map(|&(_, role)| wait.buffer_for(role, scoped, raytracing).text())
+            .unwrap_or_default();
+        let line = || format!("wait (ours, {}): {} buffer barriers {}", wait.name(), buffers.len(), shown);
         list.note_op(line);
         recorded(list, wait.site());
         crate::passes::by(wait.site());
@@ -1390,41 +1509,37 @@ pub(crate) fn wait_buffers(
         std::mem::size_of::<BufferBarrier>()
             == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
     );
-    let mut entries = [const {
-        BufferBarrier {
-            sync: [0; 2],
-            access: [0; 2],
-            resource: std::ptr::null_mut(),
-            offset: 0,
-            size: u64::MAX,
-        }
-    }; 4];
-    let mut count = 0usize;
-    for res in buffers {
+    // One entry per distinct buffer (first-seen order); a buffer named
+    // twice with both roles joins to `Both`, with one role repeated it
+    // stays that role. Entries are built from the merged role.
+    let mut distinct: [(*mut std::ffi::c_void, BufferRole); 4] =
+        [(std::ptr::null_mut(), BufferRole::Both); 4];
+    let mut distinct_count = 0usize;
+    for &(res, role) in buffers {
         let raw = res.as_raw();
-        if entries[..count].iter().any(|e| e.resource == raw) {
+        if let Some(slot) = distinct[..distinct_count].iter_mut().find(|(r, _)| *r == raw) {
+            slot.1 = slot.1.join(role);
             continue;
         }
-        if count < entries.len() {
-            entries[count] = BufferBarrier {
-                sync: g.sync,
-                access: g.access,
-                resource: raw,
-                offset: 0,
-                size: u64::MAX,
-            };
-            count += 1;
+        if distinct_count < distinct.len() {
+            distinct[distinct_count] = (raw, role);
+            distinct_count += 1;
         }
     }
-    if count == 0 {
+    if distinct_count == 0 {
         return;
+    }
+    let mut entries = [const {
+        BufferBarrier { sync: [0; 2], access: [0; 2], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX }
+    }; 4];
+    for (slot, &(raw, role)) in entries[..distinct_count].iter_mut().zip(&distinct[..distinct_count]) {
+        let g = wait.buffer_for(role, scoped, raytracing);
+        *slot = BufferBarrier { sync: g.sync, access: g.access, resource: raw, offset: 0, size: u64::MAX };
     }
     let group = D3D12_BARRIER_GROUP {
         Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: count as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 {
-            pBufferBarriers: entries.as_ptr().cast(),
-        },
+        NumBarriers: distinct_count as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: entries.as_ptr().cast() },
     };
     // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
     // layout (checked at compile time) and `buffers` outlive the call.
@@ -2383,36 +2498,62 @@ mod tests {
             | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
             | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0) as u32;
         let rt_sync = SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
-        let rt_access = ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
 
         for raytracing in [false, true] {
-            let before = Wait::BufferCopyBefore.global_for(true, raytracing);
-            let after = Wait::BufferCopyAfter.global_for(true, raytracing);
+            // The targeted buffer shapes (`Wait::buffer_for`): one access a
+            // side — the role's copy access on the copy side, COMMON on the
+            // other — behind the broad scoped sync on the far side.
+            for role in [BufferRole::Source, BufferRole::Dest, BufferRole::Both] {
+                let before = Wait::BufferCopyBefore.buffer_for(role, true, raytracing);
+                let after = Wait::BufferCopyAfter.buffer_for(role, true, raytracing);
 
-            assert_eq!(before.sync[1], SYNC_COPY);
-            assert_eq!(before.access[1], ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
-            assert_eq!(after.sync[0], SYNC_COPY);
-            // Preserves both RAW (COPY_DEST) and WAR (COPY_SOURCE) after buffer copies.
-            assert_eq!(after.access[0], ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
+                assert_eq!(before.sync[1], SYNC_COPY);
+                assert_eq!(before.access[0], ACCESS_COMMON);
+                assert_eq!(before.access[1], role.access());
+                assert_eq!(after.sync[0], SYNC_COPY);
+                assert_eq!(after.access[0], role.access());
+                assert_eq!(after.access[1], ACCESS_COMMON);
+                // Preserves WAR/RAW per role (Dest: RAW, Source: WAR, Both: both).
+                assert_eq!(before.sync[0], after.sync[1]);
+                assert_eq!(before.sync[0] & forbidden_sync, 0);
+                assert_eq!(before.access[0] & forbidden_access, 0);
+                assert_eq!(before.access[1] & forbidden_access, 0);
+                assert_ne!(before.sync[0] & SYNC_ALL_SHADING, 0);
+                assert_ne!(before.sync[0] & SYNC_COMPUTE_SHADING, 0);
+                assert_ne!(before.sync[0] & SYNC_COPY, 0);
+                assert_ne!(before.sync[0] & SYNC_EXECUTE_INDIRECT, 0);
+                // Never in a scoped buffer barrier: INDEX is illegal on
+                // COMPUTE lists and CLEAR_UAV fails Close() on RTX 5090.
+                assert_eq!(before.sync[0] & SYNC_INDEX_INPUT, 0);
+                assert_eq!(before.sync[0] & SYNC_CLEAR_UAV, 0);
+                // Everything except ALL_SHADING (mapped to COMPUTE_SHADING
+                // by the compute sanitizer) is compute-mask legal.
+                assert_eq!(
+                    before.sync[0] & !(COMPUTE_SYNC_MASK | SYNC_ALL_SHADING),
+                    0
+                );
 
-            assert_eq!(before.sync[0], after.sync[1]);
-            assert_eq!(before.access[0], after.access[1]);
-            assert_eq!(before.sync[0] & forbidden_sync, 0);
-            assert_eq!(before.access[0] & forbidden_access, 0);
-            assert_ne!(before.sync[0] & SYNC_ALL_SHADING, 0);
-            assert_ne!(before.sync[0] & SYNC_COMPUTE_SHADING, 0);
-            assert_ne!(before.sync[0] & SYNC_COPY, 0);
-            assert_ne!(before.sync[0] & SYNC_INDEX_INPUT, 0);
-            assert_ne!(before.sync[0] & SYNC_EXECUTE_INDIRECT, 0);
-            assert_ne!(before.sync[0] & SYNC_CLEAR_UAV, 0);
-
-            if raytracing {
-                assert_eq!(before.sync[0] & rt_sync, rt_sync);
-                assert_eq!(before.access[0] & rt_access, rt_access);
-            } else {
-                assert_eq!(before.sync[0] & rt_sync, 0);
-                assert_eq!(before.access[0] & rt_access, 0);
+                if raytracing {
+                    assert_eq!(before.sync[0] & rt_sync, rt_sync);
+                } else {
+                    assert_eq!(before.sync[0] & rt_sync, 0);
+                }
             }
+
+            // The global shape (`Wait::global`) of the scoped before-wait
+            // is the legacy full wait: a global barrier with COMMON
+            // before takes ALL-sync and COMMON after only. The raw
+            // `global_for` shape is the buffer shape, for the targeted
+            // buffer barriers.
+            let g_before_raw = Wait::BufferCopyBefore.global_for(true, raytracing);
+            assert_eq!(g_before_raw.access, [ACCESS_COMMON, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST]);
+            let g_before = Wait::BufferCopyBefore.global_for(false, raytracing);
+            assert_eq!(g_before.sync, [SYNC_ALL, SYNC_COPY]);
+            assert_eq!(g_before.access, [ACCESS_COMMON, ACCESS_COMMON]);
+            let g_after = Wait::BufferCopyAfter.global_for(true, raytracing);
+            assert_eq!(g_after.sync[0], SYNC_COPY);
+            assert_eq!(g_after.access[0], ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
+            assert_eq!(g_after.access[1], ACCESS_COMMON);
 
             // Default off (LARP_SCOPED_COPY_BARRIER unset or 0) matches legacy full SYNC_ALL.
             let fb_before = Wait::BufferCopyBefore.global_for(false, raytracing);
@@ -2582,5 +2723,312 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+    }
+
+    /// A hardware device on the high-performance adapter (the pattern
+    /// `crate::host::create_host_device` uses), so a hybrid machine's
+    /// iGPU/soft adapter cannot make these tests vacuous or fail them
+    /// spuriously. `None` when no D3D12 device exists at all.
+    #[cfg(test)]
+    fn hardware_device() -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter3, IDXGIFactory6};
+        if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+            let mut idx = 0u32;
+            while let Ok(adapter) = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter3>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) } {
+                idx += 1;
+                let desc = unsafe { adapter.GetDesc1() }.ok();
+                if let Some(d) = &desc {
+                    if d.Flags & (windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                        continue;
+                    }
+                }
+                let mut cand: Option<ID3D12Device> = None;
+                if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut cand) }.is_ok() {
+                    if let Some(dev) = cand {
+                        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+                        let ok = unsafe {
+                            dev.CheckFeatureSupport(
+                                D3D12_FEATURE_D3D12_OPTIONS12,
+                                (&raw mut opts).cast(),
+                                size_of_val(&opts) as u32,
+                            )
+                            .is_ok()
+                                && opts.EnhancedBarriersSupported.as_bool()
+                        };
+                        if ok {
+                            return Some(dev);
+                        }
+                    }
+                }
+            }
+        }
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.is_ok() {
+            return dev;
+        }
+        None
+    }
+
+    /// Records `barriers` (buffer roles, or `None` for one global) into a
+    /// fresh `list_type` list, closes, executes and awaits it; returns
+    /// the `Close()` result. The device-removal check is the caller's.
+    #[cfg(test)]
+    fn hardware_close(
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+        value: &mut u64,
+        list_type: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE,
+        record: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7),
+    ) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(list_type) }.unwrap();
+        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, list_type, &allocator, None) }.unwrap();
+        let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+        record(&list7);
+        let closed = unsafe { list.Close() };
+        if closed.is_ok() {
+            let cmd: ID3D12CommandList = list.cast().unwrap();
+            *value += 1;
+            let v = *value;
+            unsafe {
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                queue.Signal(fence, v).unwrap();
+                while fence.GetCompletedValue() < v {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        closed
+    }
+
+    /// The regression (PR #3569): scoped `wait_buffers` shapes must
+    /// `Close()` on both list types on real hardware — each role, one
+    /// and two buffers, a duplicated buffer (merged), scoped and
+    /// unscoped — and so must the global `wait` shapes and the
+    /// compute-sanitized forms. Before the fix the scoped shapes
+    /// failed `Close()` with `0x80070057` (probed on RTX 5090).
+    #[test]
+    fn buffer_copy_barriers_close_on_hardware_direct_and_compute() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let Some(device) = hardware_device() else { return };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut value = 0u64;
+
+        // Placed buffers in a buffer-only heap.
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * 1024 * 1024,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ..Default::default()
+        };
+        let mut heap_opt: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&heap_desc, &mut heap_opt) }.expect("heap");
+        let heap = heap_opt.expect("heap present");
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        for i in 0..2u64 {
+            let mut b: Option<ID3D12Resource> = None;
+            unsafe { device.CreatePlacedResource(&heap, i * 65536, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut b) }
+                .expect("placed buffer");
+            buffers.push(b.expect("placed buffer present"));
+        }
+        let raw = [buffers[0].as_raw(), buffers[1].as_raw()];
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RawBuffer {
+            sync: [u32; 2],
+            access: [u32; 2],
+            resource: *mut std::ffi::c_void,
+            offset: u64,
+            size: u64,
+        }
+        fn buffer_group(entries: &[RawBuffer]) -> D3D12_BARRIER_GROUP {
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: entries.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: entries.as_ptr().cast() },
+            }
+        }
+        fn raw_of(g: Global, res: *mut std::ffi::c_void) -> RawBuffer {
+            RawBuffer { sync: g.sync, access: g.access, resource: res, offset: 0, size: u64::MAX }
+        }
+
+        for list_type in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() })
+            }
+            .expect("queue");
+            for scoped in [false, true] {
+                for raytracing in [false, true] {
+                    for wait in [Wait::BufferCopyBefore, Wait::BufferCopyAfter] {
+                        for role in [BufferRole::Source, BufferRole::Dest, BufferRole::Both] {
+                            let g = wait.buffer_for(role, scoped, raytracing);
+                            // One buffer.
+                            let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                                let e = [raw_of(g, raw[0])];
+                                unsafe { l7.Barrier(&[buffer_group(&e)]) };
+                            });
+                            assert!(closed.is_ok(), "1 buffer {:?} {:?} scoped={} rt={} must close: {:?}", wait, role, scoped, raytracing, closed.err());
+                            // Two buffers, distinct roles.
+                            let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                                let gs = Wait::BufferCopyBefore.buffer_for(BufferRole::Source, scoped, raytracing);
+                                let gd = Wait::BufferCopyBefore.buffer_for(BufferRole::Dest, scoped, raytracing);
+                                let e = [raw_of(gs, raw[0]), raw_of(gd, raw[1])];
+                                unsafe { l7.Barrier(&[buffer_group(&e)]) };
+                            });
+                            assert!(closed.is_ok(), "2 buffers scoped={} rt={} must close: {:?}", scoped, raytracing, closed.err());
+                            // Same buffer both roles, merged to Both (the dedup wait_buffers does).
+                            let both = BufferRole::Source.join(BufferRole::Dest);
+                            assert_eq!(both, BufferRole::Both);
+                            let gb = wait.buffer_for(both, scoped, raytracing);
+                            let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                                let e = [raw_of(gb, raw[0])];
+                                unsafe { l7.Barrier(&[buffer_group(&e)]) };
+                            });
+                            assert!(closed.is_ok(), "both {:?} scoped={} rt={} must close: {:?}", wait, scoped, raytracing, closed.err());
+                        }
+                    }
+                    // The global `wait` shapes of the same waits.
+                    for wait in [Wait::BufferCopyBefore, Wait::BufferCopyAfter, Wait::TextureCopyBefore, Wait::TextureCopyAfter] {
+                        let mut g = wait.global_for(scoped, raytracing);
+                        // Mirror `Wait::global`: COMMON-before globals
+                        // take ALL-sync and COMMON-after.
+                        if g.access[0] == ACCESS_COMMON && g.access[1] != ACCESS_COMMON {
+                            g.sync[0] = SYNC_ALL;
+                            g.access[1] = ACCESS_COMMON;
+                        } else if g.access[0] == ACCESS_COMMON && g.sync[0] != SYNC_ALL && g.sync[0] != SYNC_NONE {
+                            g.sync[0] = SYNC_ALL;
+                        }
+                        if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                            g = sanitize_global_for_compute(g);
+                        }
+                        let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                            record(l7, &[g], &[]);
+                        });
+                        assert!(closed.is_ok(), "global {:?} scoped={} rt={} must close: {:?}", wait, scoped, raytracing, closed.err());
+                    }
+                    // FULL (sync_on / title fallback) as a global.
+                    let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                        let g = if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE { sanitize_global_for_compute(FULL) } else { FULL };
+                        record(l7, &[g], &[]);
+                    });
+                    assert!(closed.is_ok(), "FULL global must close: {:?}", closed.err());
+                }
+            }
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+        let _ = (&heap, &buffers);
+    }
+
+    /// `record_textures` shapes on hardware: the compute-sanitized
+    /// texture barriers the layer records for its own textures, on a
+    /// high-performance adapter. Skipped (with the buffer test above
+    /// still covering the regression) when no texture can be made.
+    #[test]
+    fn record_textures_shapes_close_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let Some(device) = hardware_device() else { return };
+        let Ok(device10) = device.cast::<ID3D12Device10>() else { return };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+        };
+        let mut tex_opt: Option<ID3D12Resource> = None;
+        let made = unsafe {
+            device10.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                None,
+                None,
+                None,
+                &mut tex_opt,
+            )
+        };
+        let Some(tex) = tex_opt else {
+            // No texture to name (adapter quirks): the buffer shapes
+            // above are the regression; say so and pass.
+            eprintln!("record_textures_shapes_close_on_hardware: texture creation failed ({made:?}); skipped");
+            return;
+        };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut value = 0u64;
+        let traw = tex.as_raw();
+        for list_type in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() })
+            }
+            .expect("queue");
+            let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(list_type) }.unwrap();
+            let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, list_type, &allocator, None) }.unwrap();
+            let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+            let t1 = Texture {
+                sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+                layout: [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+                resource: traw,
+                sub: WHOLE,
+                flags: 0,
+            };
+            let t2 = Texture {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_DIRECT_GENERIC_READ],
+                resource: traw,
+                sub: WHOLE,
+                flags: 0,
+            };
+            if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                record(&list7, &[], &[sanitize_texture_for_compute(t1), sanitize_texture_for_compute(t2)]);
+            } else {
+                record_textures(&list, &[t1, t2]);
+            }
+            let closed = unsafe { list.Close() };
+            assert!(closed.is_ok(), "texture shapes on {:?} must close: {:?}", list_type, closed.err());
+            let cmd: ID3D12CommandList = list.cast().unwrap();
+            value += 1;
+            unsafe {
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                queue.Signal(&fence, value).unwrap();
+                while fence.GetCompletedValue() < value {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+        let _ = tex;
     }
 }
