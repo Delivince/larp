@@ -8945,7 +8945,7 @@ mod hud_scissors_reuse_tests {
 }
 
 #[cfg(test)]
-mod slot_table_tests {
+mod slot_table_used_tests {
     use super::SlotTable;
 
     /// The empty at a list's end leaves a slot not set or built since the
@@ -8955,15 +8955,15 @@ mod slot_table_tests {
         let mut s = SlotTable { used: true, ..Default::default() };
         s.built.made = true;
         s.built.words.push(3);
-        s.reuse();
+        s.release();
         assert!(!s.built.made && s.built.words.is_empty());
         // Untouched since: left as the empty left it.
         s.built.words.push(7);
-        s.reuse();
+        s.release();
         assert_eq!(s.built.words, [7], "an unused slot's list is not touched");
         // Used again: emptied at the next.
         s.used = true;
-        s.reuse();
+        s.release();
         assert!(s.built.words.is_empty());
     }
 }
