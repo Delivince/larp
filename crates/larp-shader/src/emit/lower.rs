@@ -4526,18 +4526,19 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        let fc = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(fc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(fc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(fc, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            fc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
@@ -12648,18 +12649,37 @@ impl<'a> Lower<'a> {
                     let low = self.s.m.cmp(c, pred::IULT, lane, k32);
                     self.s.m.select(c, low, z, t)
                 };
-                // (1 << below) - 1, all ones from 32 on.
-                let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
-                let sh = m31(self, below);
-                let m = self.s.m.bin(c, Bin::Shl, one, sh);
-                let m = self.s.m.bin(c, Bin::Sub, m, one);
-                let full = self.s.m.cmp(c, pred::IUGE, below, k32);
-                let m = self.s.m.select(c, full, ones, m);
-                let x = self.s.m.bin(c, Bin::And, a, m);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
-                self.s.m.bin(c, Bin::Add, n, b)
+                let k32 = k(self, 32);
+                match self.s.m.int_k(a) {
+                    Some((32, 0)) => b,
+                    Some((32, 0xFFFF_FFFF)) => {
+                        // All-ones mask: Countbits(((below >= 32) ? -1 : ((1 << (below & 31)) - 1)))
+                        // is bit-exact equal to UMin(below, 32) for every u32 `below`.
+                        let n = self.s.op(
+                            c,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            self.s.t.i32,
+                            40,
+                            &[below, k32],
+                        );
+                        self.s.m.bin(c, Bin::Add, n, b)
+                    }
+                    _ => {
+                        // (1 << below) - 1, all ones from 32 on.
+                        let (one, ones) = (k(self, 1), k(self, u32::MAX));
+                        let sh = m31(self, below);
+                        let m = self.s.m.bin(c, Bin::Shl, one, sh);
+                        let m = self.s.m.bin(c, Bin::Sub, m, one);
+                        let full = self.s.m.cmp(c, pred::IUGE, below, k32);
+                        let m = self.s.m.select(c, full, ones, m);
+                        let x = self.s.m.bin(c, Bin::And, a, m);
+                        let n = self
+                            .s
+                            .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[x]);
+                        self.s.m.bin(c, Bin::Add, n, b)
+                    }
+                }
             }
             _ => return Err(name),
         })
@@ -16397,11 +16417,19 @@ mod int_image_load_tests {
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
-        // It takes the same lane, so in a wave32 program it is masked too (one
-        // `and` more): no lane of the console's wave is past 31, and it adds
-        // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // In a wave32 program the host lane is masked to 0..31, so `lane < 32` is
+        // statically true and the high-half count folds away completely (adds 0,
+        // without even reading `waveGetLaneIndex`), whereas wave64 keeps it.
+        let hi32 = emit_lane_number_ps(false, false, true);
+        let hi64 = emit_lane_number_ps(true, false, true);
+        assert!(
+            !dxil_names(&hi32).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            "wave32 v_mbcnt_hi(-1) should fold to 0 without reading waveGetLaneIndex"
+        );
+        assert!(
+            dxil_names(&hi64).iter().any(|n| n == "dx.op.waveGetLaneIndex"),
+            "wave64 v_mbcnt_hi(-1) must still read waveGetLaneIndex"
+        );
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
