@@ -1218,6 +1218,98 @@ mod gpu {
             }
         }
 
+        #[test]
+        fn rcp_rounded_fma_matches_baseline_and_f64_on_hardware() {
+            // `v_rcp_f32 v0, v1` followed by `v_ceil_f32 v3, v0` triggers `rcp_quantized`
+            // (so `rcp_rounded` is emitted for `v0`), while `v0` itself is stored to output.
+            let body = [
+                vop1(0x2A, 0, vgpr(1)), // v0 = v_rcp_f32(v1)
+                vop1(0x22, 3, vgpr(0)), // v3 = v_ceil_f32(v0) (triggers rcp_rounded)
+            ];
+            let base_dxil = with_float_bits(0, || build_valu_cs(&body));
+            let fast_dxil = with_float_bits(0b111, || build_valu_cs(&body));
+            assert!(
+                fast_dxil.dxil.len() < base_dxil.dxil.len(),
+                "FMA rcp_rounded DXIL ({}) should be smaller than baseline ({})",
+                fast_dxil.dxil.len(),
+                base_dxil.dxil.len()
+            );
+
+            let mut cases: Vec<[u32; 4]> = Vec::new();
+            // Special & known-bad-ULP widths
+            for &f in &[
+                0.0f32, -0.0, 984.0, 992.0, 1000.0, 1.0, -1.0, 2.0, 0.5, 3.0, 0.1, -7.3,
+                1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up(),
+                f32::MIN_POSITIVE, -f32::MIN_POSITIVE, 1e-40, -1e-40,
+                2.0f32.powi(124) * 1.7, 2.0f32.powi(125), f32::MAX, -f32::MAX,
+                f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0x7FC0_0000),
+            ] {
+                cases.push([f.to_bits(), 0, 0, 0]);
+            }
+            // All 251 normal exponents x both signs x critical mantissas (incl. 0x7FFFFF fix!)
+            let crit_m: [u32; 5] = [0, 1, 0x40_0000, 0x7F_FFFE, 0x7F_FFFF];
+            for sign in [0u32, 0x8000_0000] {
+                for e in 1..=251u32 {
+                    for &m in &crit_m {
+                        cases.push([sign | (e << 23) | m, 0, 0, 0]);
+                    }
+                }
+            }
+            // 16,384 pseudo-random normal floats across exponents 1..=251
+            let mut x = 0x1234_5678u32;
+            for _ in 0..16_384 {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let e = 1 + (x % 251);
+                cases.push([(x & 0x807F_FFFF) | (e << 23), 0, 0, 0]);
+            }
+
+            let base = eval_shader(0, &body, &cases);
+            let fast = eval_shader(0b111, &body, &cases);
+            assert!(!base.is_empty());
+            assert_eq!(base.len(), fast.len());
+            let mut saw_hardware = false;
+            for ((label_b, b_res), (label_f, f_res)) in base.iter().zip(fast.iter()) {
+                assert_eq!(label_b, label_f);
+                // WARP does not fuse DXIL `FMad` (op 46) into single-rounding FMA,
+                // whereas `host_float_bits()` is only active on NVIDIA hardware.
+                if *label_f == "warp" {
+                    continue;
+                }
+                saw_hardware = true;
+                let mut mismatches = 0usize;
+                for (&[ab, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                    let e = (ab >> 23) & 0xFF;
+                    if (1..=251).contains(&e) {
+                        let want = ((1.0 / f64::from(f32::from_bits(ab))) as f32).to_bits();
+                        if g1 != want || g1 != g0 {
+                            if mismatches < 8 {
+                                eprintln!(
+                                    "{label_f} rcp_fma MISMATCH ab={ab:#010x} (e={e} m={:#x}): fast={g1:#010x} base={g0:#010x} f64={want:#010x}",
+                                    ab & 0x7F_FFFF
+                                );
+                            }
+                            mismatches += 1;
+                        }
+                    } else if !bits_match_nan_aware(g1, g0) {
+                        if mismatches < 8 {
+                            eprintln!(
+                                "{label_f} rcp_fma SPECIAL MISMATCH ab={ab:#010x}: fast={g1:#010x} base={g0:#010x}"
+                            );
+                        }
+                        mismatches += 1;
+                    }
+                }
+                assert_eq!(
+                    mismatches, 0,
+                    "{label_f}: {mismatches} bit mismatches out of {} cases",
+                    cases.len()
+                );
+            }
+            assert!(saw_hardware, "expected hardware adapter (RTX 5090) to verify fused FMA rcp");
+        }
+
     }
 
     const VCC_LO: u32 = 106;

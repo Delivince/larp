@@ -503,6 +503,33 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, true)
+    }
+
+    /// Calls `dx.op.<name>` without emitting the 2 GiB buffer-offset clamp.
+    /// Caller must guarantee the coordinate is already bounded to `<= 0x7fff_ffc0`.
+    pub fn op_unclamped(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        self.op_inner(block, name, attr, ret, opcode, args, false)
+    }
+
+    fn op_inner(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+        clamp_buf: bool,
+    ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
         // A buffer offset or element index stays below 2 GiB of bytes.
@@ -518,32 +545,44 @@ impl Shader {
         // is bounded as before.
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
-        let args = match opcode {
-            // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
-            // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
-            // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
-                let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
-                let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    if args.len() <= bounded_stack.len() {
-                        bounded_stack[..args.len()].copy_from_slice(args);
-                        bounded_stack[at] = v;
-                        &bounded_stack[..args.len()]
+        let args = if !clamp_buf {
+            args
+        } else {
+            match opcode {
+                // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
+                // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
+                // the first coordinate.
+                139 | 140 | 68 | 69 | 79 | 78 => {
+                    let at = if opcode == 78 { 2 } else { 1 };
+                    let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                    let i32t = self.t.i32;
+                    if args.len() > at && self.m.type_of(args[at]) == i32t {
+                        let last = self.m.i32(most);
+                        let v = self.op_inner(
+                            block,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            i32t,
+                            40,
+                            &[args[at], last],
+                            false,
+                        );
+                        if args.len() <= bounded_stack.len() {
+                            bounded_stack[..args.len()].copy_from_slice(args);
+                            bounded_stack[at] = v;
+                            &bounded_stack[..args.len()]
+                        } else {
+                            let mut all = args.to_vec();
+                            all[at] = v;
+                            bounded_heap = all;
+                            &bounded_heap[..]
+                        }
                     } else {
-                        let mut all = args.to_vec();
-                        all[at] = v;
-                        bounded_heap = all;
-                        &bounded_heap[..]
+                        args
                     }
-                } else {
-                    args
                 }
+                _ => args,
             }
-            _ => args,
         };
         let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
             f

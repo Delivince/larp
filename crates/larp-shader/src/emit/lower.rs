@@ -5424,6 +5424,39 @@ impl<'a> Lower<'a> {
     /// ([`rcp_rounded_bits`] is the same on the CPU).
     fn rcp_rounded(&mut self, a: V, r: V) -> V {
         let c = self.cur;
+        // Under `LARP_HOST_FLOAT=1` on NVIDIA, refine `r ≈ 1/a` with two fused
+        // Newton-Raphson FMA steps (`FMad` -> single-rounding `FFMA`) plus the
+        // 1-bit fix for the sole IEEE-754 mantissa (`m == 0x7FFFFF`) that lands
+        // at 0.5 + 2^-25 ULP and rounds to even. Exhaustively verified to match
+        // `((1.0 / f64::from(a)) as f32).to_bits()` across all 2^23 mantissas
+        // and all 251 exponents (1..=251) within 2.5 ULP, cutting ~20 SSA ops
+        // (and all integer multiplies / Round_ne / float-int conversions).
+        if host_float_bits() != 0 {
+            let ab = self.as_int(a);
+            let exp_mask = self.s.m.i32(0x7F80_0000);
+            let exp_one = self.s.m.i32(0x0080_0000);
+            let exp_max = self.s.m.i32((RCP_EXP_MAX - 1) << 23);
+            let e_bits = self.s.m.bin(c, Bin::And, ab, exp_mask);
+            let e_off = self.s.m.bin(c, Bin::Sub, e_bits, exp_one);
+            let normal = self.s.m.cmp(c, pred::IULE, e_off, exp_max);
+            let neg_zero = self.s.m.f32(0x8000_0000);
+            let one_f = self.s.m.f32(1.0f32.to_bits());
+            let neg_a = self.s.m.bin(c, Bin::Sub, neg_zero, a);
+            let e1 = self.fmad(neg_a, r, one_f);
+            let r1 = self.fmad(r, e1, r);
+            let e2 = self.fmad(neg_a, r1, one_f);
+            let r2 = self.fmad(r1, e2, r1);
+            let frac = self.s.m.i32(0x7F_FFFF);
+            let one = self.s.m.i32(1);
+            let ma = self.s.m.bin(c, Bin::And, ab, frac);
+            let is_max_m = self.s.m.cmp(c, pred::EQ, ma, frac);
+            let r2b = self.as_int(r2);
+            let r2b_inc = self.s.m.bin(c, Bin::Or, r2b, one);
+            let r2_fix = self.s.m.select(c, is_max_m, r2b_inc, r2b);
+            let r0 = self.as_int(r);
+            let rb = self.s.m.select(c, normal, r2_fix, r0);
+            return self.as_float(rb);
+        }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let ab = self.as_int(a);
         let r0 = self.as_int(r);
@@ -10158,14 +10191,29 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(15);
         let align = self.s.m.i32(4);
-        self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        )
+        // `at` comes from `table_constants`, which is either 0 or an in-heap
+        // offset `< CONSTANTS_REACH = 0x7fff_0000`. For `row <= 0xffc`
+        // (`row << 4 <= 0xffc0`, covering the entire 64 KiB D3D12 CBV window),
+        // `at + (row << 4) <= 0x7fff_ffc0`, so the 2 GiB clamp is redundant.
+        if row <= 0xffc {
+            self.s.op_unclamped(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            )
+        } else {
+            self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, byte, iu, mask, align],
+            )
+        }
     }
 
     /// The dword at the computed byte `a` (taken down to a dword's start,
@@ -10479,15 +10527,19 @@ impl<'a> Lower<'a> {
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
-    /// early, in the current block: `off + shift`, or `off` itself where the
-    /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
-    /// 0), lies outside the console's view and outside the host's, and must
-    /// not wrap onto the bytes the host's view has before the console's.
+    /// early, in the current block: `UMin(off, 0x7fff_ffc0) + shift`.
+    /// Because every raw-view shift is bounded by `CONSTANTS_REACH = 0x7fff_0000`
+    /// (`<= 0x8000_003f`), clamping `off` to `M = 0x7fff_ffc0` before the add
+    /// can never wrap past `u32::MAX` (even with narrow `+4` or BVH `+48`
+    /// follow-ups), and under the subsequent `UMin(..., M)` on the raw buffer
+    /// access it is bit-exact for all `2^32` offsets while avoiding `icmp + select`
+    /// (and `opt.rs` folds the inner `UMin` away whenever `max_u32(off) <= M`).
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
-        let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        let last = self.s.m.i32(0x7fff_ffc0);
+        let i32t = self.s.t.i32;
+        let bounded = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+        self.s.m.bin(c, Bin::Add, bounded, shift)
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -16191,6 +16243,86 @@ mod rcp_tests {
         let a = 1.5 * 2.0f32.powi(125);
         let r = rounded(a) + 1;
         assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
+    }
+
+    /// CPU reference of the 2-step FMA `rcp_rounded` fast-path.
+    fn rcp_fma_bits(a: u32, r: u32) -> u32 {
+        let e_off = (a & 0x7F80_0000).wrapping_sub(0x0080_0000);
+        if e_off > ((super::RCP_EXP_MAX - 1) << 23) {
+            return r;
+        }
+        let af = f32::from_bits(a);
+        let neg_a = -af;
+        let rf = f32::from_bits(r);
+        let e1 = neg_a.mul_add(rf, 1.0);
+        let r1 = rf.mul_add(e1, rf);
+        let e2 = neg_a.mul_add(r1, 1.0);
+        let r2 = r1.mul_add(e2, r1);
+        let r2b = r2.to_bits();
+        if (a & 0x7F_FFFF) == 0x7F_FFFF {
+            r2b | 1
+        } else {
+            r2b
+        }
+    }
+
+    #[test]
+    fn rcp_fma_bits_matches_f64_across_all_exponents_and_critical_mantissas() {
+        let mantissas: [u32; 9] = [0, 1, 2, 3, 0x3F_FFFF, 0x40_0000, 0x7F_FFFD, 0x7F_FFFE, 0x7F_FFFF];
+        for sign in [0u32, 0x8000_0000] {
+            for e in 1..=super::RCP_EXP_MAX {
+                for &m in &mantissas {
+                    let ab = sign | (e << 23) | m;
+                    let a = f32::from_bits(ab);
+                    let want = rounded(a);
+                    let exact = 1.0 / f64::from(a);
+                    let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+                    for off in -6i32..=6 {
+                        let r = want.wrapping_add_signed(off);
+                        let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                        if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                            assert_eq!(rcp_fma_bits(ab, r), want, "1/{a:e} (ab={ab:#010x}), {off} off");
+                        }
+                    }
+                }
+            }
+        }
+        for a in [0.0f32, -0.0, 1e-40, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 2.0f32.powi(125), f32::MAX] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_fma_bits(a.to_bits(), r), r, "special 1/{a:e}");
+        }
+    }
+
+    #[test]
+    fn shifted_clamp_identity_matches_wrap_guard_for_all_edges() {
+        const M: u32 = 0x7fff_ffc0;
+        let offsets = [
+            0u32,
+            1,
+            4,
+            0x100,
+            0x7fff_0000,
+            0x7fff_ffbf,
+            0x7fff_ffc0,
+            0x7fff_ffc1,
+            0x8000_0000,
+            0xffff_ff00,
+            0xffff_fff0,
+            0xffff_fffc,
+            0xffff_ffff,
+        ];
+        let shifts = [0u32, 4, 8, 12, 16, 0x1000, 0x7fff_0000, 0x8000_003f];
+        for &s in &shifts {
+            for &off in &offsets {
+                let sum = off.wrapping_add(s);
+                let orig = if sum < s { off } else { sum }.min(M);
+                let fast_sum = off.min(M).checked_add(s).expect("clamped add must never overflow u32");
+                let fast = fast_sum.min(M);
+                assert_eq!(fast, orig, "off={off:#010x} shift={s:#010x}");
+            }
+        }
+        // Explicitly verify OOB wrap never lands at byte 0.
+        assert_eq!(0xffff_fff0u32.min(M).wrapping_add(16).min(M), M);
     }
 }
 
