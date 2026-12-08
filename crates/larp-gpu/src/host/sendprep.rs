@@ -174,13 +174,28 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     if p.written.is_empty() {
         return true;
     }
+    // Page-aligned per-shadow refresh envelopes across the suffix, so a
+    // disjoint suffix pair of refreshes of one shadow cannot re-upload the
+    // bytes a prefix GPU write produced between them.
+    let mut envelopes: Vec<(usize, usize, usize)> = Vec::new();
     for s in rest {
-        for &(copy, a, b, kind) in &s.reads {
-            let hit = match kind {
-                K_REFRESH => super::touches_other(&p.written, &p.by_copy, copy, a, b),
-                _ => super::touches(&p.written, a, b),
-            };
-            if hit {
+        for &(copy, a, b, _) in &s.reads {
+            if let Some(entry) = envelopes.iter_mut().find(|e| e.0 == copy) {
+                entry.1 = entry.1.min(a);
+                entry.2 = entry.2.max(b);
+            } else {
+                envelopes.push((copy, a, b));
+            }
+        }
+    }
+    for &(copy, ea, eb) in &envelopes {
+        if super::touches_other(&p.written, &p.by_copy, copy, ea, eb) {
+            return false;
+        }
+    }
+    for s in rest {
+        for &(_, a, b, kind) in &s.reads {
+            if kind != K_REFRESH && super::touches(&p.written, a, b) {
                 return false;
             }
         }
@@ -301,5 +316,23 @@ mod tests {
         sums4[0].non_carded_refreshes.push(0xCCC);
         sums4[3].non_carded_refreshes.push(0xCCC);
         assert_eq!(plan_bounds(&sums4), vec![0, 4]);
+    }
+
+    #[test]
+    fn refuses_cut_when_disjoint_suffix_refreshes_envelope_covers_prefix_write() {
+        // Prefix: GPU writes S in [0x40000..0x50000).
+        // Suffix list 1: refresh S at [0x30000..0x31000)
+        // Suffix list 2: refresh S at [0x60000..0x61000)
+        // Individually neither suffix refresh touches the prefix write, but the
+        // batch's per-shadow envelope is [0x30000..0x61000), which contains
+        // [0x40000..0x50000): uploading the envelope would overwrite the fresh
+        // GPU-written bytes with stale host copies. The cut must be refused.
+        let mut sums: Vec<Summary> = (0..3)
+            .map(|_| Summary { weight: 32, ..Default::default() })
+            .collect();
+        sums[0].writes.push((0xAAA, 0x40000, 0x50000));
+        sums[1].reads.push((0xAAA, 0x30000, 0x31000, K_REFRESH));
+        sums[2].reads.push((0xAAA, 0x60000, 0x61000, K_REFRESH));
+        assert_eq!(plan_bounds(&sums), vec![0, 3]);
     }
 }
