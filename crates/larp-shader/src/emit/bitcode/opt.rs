@@ -1597,6 +1597,7 @@ impl Module {
                     (Bin::Mul, Some(1), _) => Some(b),
                     (Bin::Mul | Bin::And, _, Some(0)) => Some(b),
                     (Bin::Mul | Bin::And, Some(0), _) => Some(a),
+                    (Bin::URem, _, Some(1)) => Some(self.k(ty, bits, 0)),
                     (Bin::And, _, Some(m)) if m == all => Some(a),
                     (Bin::And, Some(m), _) if m == all => Some(b),
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
@@ -1611,6 +1612,41 @@ impl Module {
                 // Bit-exact shift and bitmask identities (e.g. `(ptr | 48) >> 16 == ptr >> 16`,
                 // collapsing page-table lookups for adjacent fields in the same 64 KiB page).
                 match op {
+                    Bin::Mul => {
+                        let (x, k) = match (ka, kb) {
+                            (None, Some(k)) => (a, k),
+                            (Some(k), None) => (b, k),
+                            _ => return None,
+                        };
+                        if k > 1 && k.is_power_of_two() {
+                            let sh = self.k(ty, bits, u64::from(k.trailing_zeros()));
+                            self.insts[i as usize].op = Op::Bin(Bin::Shl, x, sh);
+                            *changed = true;
+                        }
+                        None
+                    }
+                    Bin::UDiv => {
+                        if let Some(k) = kb
+                            && k > 1
+                            && k.is_power_of_two()
+                        {
+                            let sh = self.k(ty, bits, u64::from(k.trailing_zeros()));
+                            self.insts[i as usize].op = Op::Bin(Bin::LShr, a, sh);
+                            *changed = true;
+                        }
+                        None
+                    }
+                    Bin::URem => {
+                        if let Some(k) = kb
+                            && k > 1
+                            && k.is_power_of_two()
+                        {
+                            let m = self.k(ty, bits, k - 1);
+                            self.insts[i as usize].op = Op::Bin(Bin::And, a, m);
+                            *changed = true;
+                        }
+                        None
+                    }
                     Bin::LShr => {
                         let s = kb
                             .and_then(|v| u32::try_from(v).ok())
@@ -8407,6 +8443,49 @@ mod bounds_fold_tests {
             .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
             .count();
         assert_eq!(selects, 1, "canonicalised `c1 & c2` and `c2 & c1` must CSE into a single select");
+        m.write();
+    }
+
+    #[test]
+    fn power_of_two_strength_reduction_unlocks_umin_elision() {
+        let (mut m, b, reads, writes, bin32) = mk_kit();
+        let (k0, k1, k4, k8, k40) = (m.i32(0), m.i32(1), m.i32(4), m.i32(8), m.i32(40));
+        let k3 = m.i32(3);
+        let lim = m.i32(0x7fff_ffc0);
+        let x = m.call(b, reads, vec![k0, k1]);
+
+        let q = m.bin(b, Bin::UDiv, x, k8); // -> lshr x, 3 (max 0x1fff_ffff)
+        let r = m.bin(b, Bin::URem, x, k8); // -> and x, 7
+        let prod = m.bin(b, Bin::Mul, q, k4); // -> shl q, 2 (max 0x7fff_fffc > lim; Wait: 0x1fff_ffff << 2 = 0x7fff_fffc > 0x7fff_ffc0)
+        let k16 = m.i32(16);
+        let q16 = m.bin(b, Bin::UDiv, x, k16); // -> lshr x, 4 (max 0x0fff_ffff)
+        let prod_safe = m.bin(b, Bin::Mul, q16, k4); // -> shl q16, 2 (max 0x3fff_fffc <= 0x7fff_ffc0!)
+        let u_safe = m.call(b, bin32, vec![k40, prod_safe, lim]);
+        let u_keep = m.call(b, bin32, vec![k40, prod, lim]);
+        // Non-power-of-two must stay UDiv/URem.
+        let q3 = m.bin(b, Bin::UDiv, x, k3);
+        let r3 = m.bin(b, Bin::URem, x, k3);
+        let r1 = m.bin(b, Bin::URem, x, k1); // -> 0
+
+        m.call(b, writes, vec![r, u_safe]);
+        m.call(b, writes, vec![u_keep, q3]);
+        m.call(b, writes, vec![r3, r1]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | REUSE | DEAD);
+        assert_eq!(count_umin(&m, b), 1, "prod_safe UMin elides, prod (max 0x7fff_fffc) UMin stays");
+        let udivs = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::UDiv, ..)))
+            .count();
+        let urems = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::URem, ..)))
+            .count();
+        assert_eq!(udivs, 1, "only non-power-of-two udiv by 3 should remain");
+        assert_eq!(urems, 1, "only non-power-of-two urem by 3 should remain");
         m.write();
     }
 }
