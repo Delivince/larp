@@ -905,12 +905,14 @@ impl Module {
                     changed |= self.elide_masked_selects();
                     changed |= self.prune();
                     changed |= self.fold_uniform_wave_reads();
-                    if passes & DEAD != 0 {
+                    let reached = if passes & DEAD != 0 {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
-                        self.drop_dead_insts();
-                    }
-                    changed |= self.simplify_cfg();
+                        Some(self.drop_dead_insts())
+                    } else {
+                        None
+                    };
+                    changed |= self.simplify_cfg(reached);
                 }
                 if passes & LICM != 0 {
                     changed |= self.licm(&mut licm_cheap);
@@ -6997,6 +6999,414 @@ impl Module {
         true
     }
 
+    /// Simplifies the CFG in place by folding identical-target conditional
+    /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
+    /// trampolines into phi-free targets, and coalescing single-predecessor
+    /// unconditional chains (`a: Br(b)` into `a`).
+    fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
+        let n = self.blocks.len();
+        if n <= 1 {
+            return false;
+        }
+        let mut reached = reached.unwrap_or_else(|| self.reached());
+        let mut pred_count = vec![0usize; n];
+        for b in 0..n {
+            if !reached[b] {
+                continue;
+            }
+            for &s in successors(self.blocks[b].term).iter() {
+                pred_count[s] += 1;
+            }
+        }
+        let resolve_opt = |repl: &[Option<V>], v: V| -> V {
+            if repl.is_empty() { v } else { resolve(repl, v) }
+        };
+        let mut repl: Vec<Option<V>> = Vec::new();
+        let mut phi_marks = vec![0u32; self.insts.len()];
+        let mut phi_gen = 0u32;
+        let mut any_changed = false;
+        let mut any_phi_replaced = false;
+
+        loop {
+            let mut round = false;
+
+            // 1. Fold `CondBr(_, t, t)` -> `Br(t)` when every phi in `t`
+            // agrees on a single incoming value for `b`.
+            for b in 0..n {
+                if !reached[b] {
+                    continue;
+                }
+                let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                    continue;
+                };
+                if t != f {
+                    continue;
+                }
+                let mut can_fold = true;
+                for &p in &self.blocks[t].phis {
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        can_fold = false;
+                        break;
+                    };
+                    let mut vals = incoming
+                        .iter()
+                        .filter(|&&(_, from)| from == b)
+                        .map(|&(v, _)| resolve_opt(&repl, v));
+                    if let Some(first) = vals.next()
+                        && !vals.all(|v| v == first)
+                    {
+                        can_fold = false;
+                        break;
+                    }
+                }
+                if !can_fold {
+                    continue;
+                }
+                for &p in &self.blocks[t].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                        let mut kept_one = false;
+                        incoming.retain(|&(_, from)| {
+                            if from == b {
+                                if kept_one {
+                                    return false;
+                                }
+                                kept_one = true;
+                            }
+                            true
+                        });
+                    }
+                }
+                self.blocks[b].term = Some(Term::Br(t));
+                pred_count[t] -= 1;
+                round = true;
+                any_changed = true;
+            }
+
+            // 2. Coalesce single-predecessor unconditional fallthrough `a -> b`.
+            for a in 0..n {
+                if !reached[a] {
+                    continue;
+                }
+                while let Some(Term::Br(b)) = self.blocks[a].term {
+                    if b == 0 || b == a || pred_count[b] != 1 {
+                        break;
+                    }
+                    let mut phi_vals: Vec<(u32, V)> = Vec::new();
+                    let mut ok = true;
+                    if !self.blocks[b].phis.is_empty() {
+                        phi_gen += 1;
+                        for &pid in &self.blocks[b].phis {
+                            phi_marks[pid as usize] = phi_gen;
+                        }
+                    }
+                    for &p in &self.blocks[b].phis {
+                        let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                            ok = false;
+                            break;
+                        };
+                        let mut from_a = incoming
+                            .iter()
+                            .filter(|&&(_, from)| from == a)
+                            .map(|&(v, _)| resolve_opt(&repl, v));
+                        let Some(first) = from_a.next() else {
+                            ok = false;
+                            break;
+                        };
+                        if !from_a.all(|v| v == first) {
+                            ok = false;
+                            break;
+                        }
+                        if let V::Inst(id) = first {
+                            if phi_marks[id as usize] == phi_gen {
+                                ok = false;
+                                break;
+                            }
+                            #[cfg(debug_assertions)]
+                            debug_assert!(
+                                !self.blocks[b].body.contains(&id),
+                                "coalesced block {b} phi references instruction {id} in its own body"
+                            );
+                        }
+                        phi_vals.push((p, first));
+                    }
+                    if !ok {
+                        break;
+                    }
+                    if !phi_vals.is_empty() && repl.is_empty() {
+                        repl.resize(self.insts.len(), None);
+                    }
+                    for (p, v) in phi_vals {
+                        repl[p as usize] = Some(v);
+                        any_phi_replaced = true;
+                    }
+                    let b_body = std::mem::take(&mut self.blocks[b].body);
+                    let b_term = self.blocks[b].term.take();
+                    self.blocks[b].phis.clear();
+                    self.blocks[a].body.extend(b_body);
+                    self.blocks[a].term = b_term;
+                    reached[b] = false;
+                    pred_count[b] = 0;
+
+                    let succs = successors(b_term);
+                    for (idx, &s) in succs.iter().enumerate() {
+                        if succs[..idx].contains(&s) {
+                            continue;
+                        }
+                        for &q in &self.blocks[s].phis {
+                            if let Op::Phi(incoming) = &mut self.insts[q as usize].op {
+                                for (_, from) in incoming.iter_mut() {
+                                    if *from == b {
+                                        *from = a;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    round = true;
+                    any_changed = true;
+                }
+            }
+
+            // 3. Thread jumps through empty phi-free trampolines (`e: Br(t)` with
+            //    phi-free `t != 0`): `CondBr` threading preserves critical-edge
+            //    splitters (dedicated exits and preheaders), while `Br` threading
+            //    may point multiple predecessors at a phi-free target (repaired by
+            //    `single_latches()` before `write()`):
+            //    - Fold dead diamonds (`CondBr(_, a, b)` where both arms reach the
+            //      same phi-free target `t`) -> `Br(t)`.
+            //    - Thread `Br(dst)` -> `Br(t)`.
+            //    - Thread a `CondBr` arm only when it holds the unique entry chain
+            //      to a single-predecessor `t`.
+            let mut thread_next = vec![None; n];
+            for e in 1..n {
+                if reached[e]
+                    && self.blocks[e].phis.is_empty()
+                    && self.blocks[e].body.is_empty()
+                    && let Some(Term::Br(t)) = self.blocks[e].term
+                    && t != 0
+                    && t != e
+                    && self.blocks[t].phis.is_empty()
+                {
+                    thread_next[e] = Some(t);
+                }
+            }
+            let mut state = vec![0u8; n];
+            state[0] = 2;
+            let mut dest: Vec<usize> = (0..n).collect();
+            let mut stack: Vec<usize> = Vec::new();
+            for start in 1..n {
+                if state[start] != 0 || thread_next[start].is_none() {
+                    state[start] = 2;
+                    continue;
+                }
+                stack.clear();
+                let mut cur = start;
+                let final_dest = loop {
+                    if state[cur] == 2 {
+                        break dest[cur];
+                    }
+                    if state[cur] == 1 {
+                        let cyc_start =
+                            stack.iter().position(|&b| b == cur).expect("cycle node on stack");
+                        let rep = stack[cyc_start..]
+                            .iter()
+                            .copied()
+                            .min_by_key(|&b| (pred_count[b] <= 1, b))
+                            .expect("non-empty cycle");
+                        if let Some(old_next) = thread_next[rep].take() {
+                            self.blocks[rep].term = Some(Term::Br(rep));
+                            pred_count[old_next] -= 1;
+                            pred_count[rep] += 1;
+                            round = true;
+                            any_changed = true;
+                        }
+                        break rep;
+                    }
+                    if let Some(nxt) = thread_next[cur] {
+                        state[cur] = 1;
+                        stack.push(cur);
+                        cur = nxt;
+                    } else {
+                        state[cur] = 2;
+                        dest[cur] = cur;
+                        break cur;
+                    }
+                };
+                for b in stack.drain(..) {
+                    state[b] = 2;
+                    dest[b] = final_dest;
+                }
+            }
+
+            let can_single_thread = |arm: usize, target: usize, pred_count: &[usize]| -> bool {
+                if arm == target || !reached[target] || pred_count[target] != 1 {
+                    return false;
+                }
+                let mut cur = arm;
+                let mut steps = 0usize;
+                while cur != target {
+                    if pred_count[cur] != 1 || steps >= n {
+                        return false;
+                    }
+                    let Some(nxt) = thread_next[cur] else {
+                        return false;
+                    };
+                    cur = nxt;
+                    steps += 1;
+                }
+                true
+            };
+
+            // Phase 3A: rewrite non-trampoline predecessors first so trampolines keep
+            // stable terminators until Phase 3B reaps dead ones.
+            for p in 0..n {
+                if !reached[p] || thread_next[p].is_some() {
+                    continue;
+                }
+                match self.blocks[p].term {
+                    Some(Term::Br(dst)) => {
+                        let ta = dest[dst];
+                        if ta != dst {
+                            self.blocks[p].term = Some(Term::Br(ta));
+                            pred_count[dst] -= 1;
+                            pred_count[ta] += 1;
+                            round = true;
+                            any_changed = true;
+                        }
+                    }
+                    Some(Term::CondBr(c, a, b)) => {
+                        let (ta, tb) = (dest[a], dest[b]);
+                        if ta == tb && self.blocks[ta].phis.is_empty() {
+                            self.blocks[p].term = Some(Term::Br(ta));
+                            pred_count[a] -= 1;
+                            pred_count[b] -= 1;
+                            pred_count[ta] += 1;
+                            round = true;
+                            any_changed = true;
+                        } else if ta != tb {
+                            let mut na = a;
+                            let mut nb = b;
+                            let mut term_changed = false;
+                            if a != ta && can_single_thread(a, ta, &pred_count) {
+                                na = ta;
+                                pred_count[a] -= 1;
+                                pred_count[ta] += 1;
+                                term_changed = true;
+                            }
+                            if b != tb && can_single_thread(b, tb, &pred_count) {
+                                nb = tb;
+                                pred_count[b] -= 1;
+                                pred_count[tb] += 1;
+                                term_changed = true;
+                            }
+                            if term_changed {
+                                self.blocks[p].term = Some(Term::CondBr(c, na, nb));
+                                round = true;
+                                any_changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let reap_dead_trampolines = |blocks: &mut [super::Block],
+                                         reached: &mut [bool],
+                                         pred_count: &mut [usize],
+                                         thread_next: &[Option<usize>],
+                                         round: &mut bool,
+                                         any_changed: &mut bool| {
+                let mut dead_q = Vec::new();
+                for e in 1..n {
+                    if reached[e] && pred_count[e] == 0 && thread_next[e].is_some() {
+                        dead_q.push(e);
+                    }
+                }
+                let mut qi = 0;
+                while qi < dead_q.len() {
+                    let e = dead_q[qi];
+                    qi += 1;
+                    if !reached[e] {
+                        continue;
+                    }
+                    if let Some(Term::Br(nxt)) = blocks[e].term {
+                        reached[e] = false;
+                        blocks[e].term = None;
+                        pred_count[nxt] -= 1;
+                        if reached[nxt] && pred_count[nxt] == 0 && thread_next[nxt].is_some() {
+                            dead_q.push(nxt);
+                        }
+                        *round = true;
+                        *any_changed = true;
+                    }
+                }
+            };
+
+            // Phase 3B: reap dead trampolines using live terminators.
+            reap_dead_trampolines(
+                &mut self.blocks,
+                &mut reached,
+                &mut pred_count,
+                &thread_next,
+                &mut round,
+                &mut any_changed,
+            );
+
+            // Phase 3C: shorten any surviving trampoline chains (critical-edge splitters).
+            for e in 1..n {
+                if !reached[e] || thread_next[e].is_none() {
+                    continue;
+                }
+                if let Some(Term::Br(dst)) = self.blocks[e].term {
+                    let ta = dest[dst];
+                    if ta != dst {
+                        self.blocks[e].term = Some(Term::Br(ta));
+                        pred_count[dst] -= 1;
+                        pred_count[ta] += 1;
+                        round = true;
+                        any_changed = true;
+                    }
+                }
+            }
+
+            // Phase 3D: reap interior trampolines orphaned by Phase 3C.
+            reap_dead_trampolines(
+                &mut self.blocks,
+                &mut reached,
+                &mut pred_count,
+                &thread_next,
+                &mut round,
+                &mut any_changed,
+            );
+
+            if !round {
+                break;
+            }
+        }
+
+        if any_phi_replaced {
+            for b in 0..n {
+                if !reached[b] {
+                    continue;
+                }
+                if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                    self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for (b, blk) in blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                }
+            }
+        }
+
+        any_changed
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
@@ -7206,235 +7616,10 @@ impl Module {
         true
     }
 
-    /// Simplifies the CFG in place by folding identical-target conditional
-    /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
-    /// trampolines into phi-free targets, and coalescing single-predecessor
-    /// unconditional chains (`a: Br(b)` into `a`).
-    fn simplify_cfg(&mut self) -> bool {
-        let n = self.blocks.len();
-        if n <= 1 {
-            return false;
-        }
-        let mut reached = self.reached();
-        let mut pred_count = vec![0usize; n];
-        for b in 0..n {
-            if !reached[b] {
-                continue;
-            }
-            for &s in successors(self.blocks[b].term).iter() {
-                pred_count[s] += 1;
-            }
-        }
-        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        let mut any_changed = false;
-        let mut any_phi_replaced = false;
-
-        loop {
-            let mut round = false;
-
-            // 1. Fold `CondBr(_, t, t)` -> `Br(t)` when every phi in `t`
-            // agrees on a single incoming value for `b`.
-            for b in 0..n {
-                if !reached[b] {
-                    continue;
-                }
-                let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
-                    continue;
-                };
-                if t != f {
-                    continue;
-                }
-                let mut can_fold = true;
-                for &p in &self.blocks[t].phis {
-                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
-                        can_fold = false;
-                        break;
-                    };
-                    let mut vals = incoming
-                        .iter()
-                        .filter(|&&(_, from)| from == b)
-                        .map(|&(v, _)| resolve(&repl, v));
-                    if let Some(first) = vals.next()
-                        && !vals.all(|v| v == first)
-                    {
-                        can_fold = false;
-                        break;
-                    }
-                }
-                if !can_fold {
-                    continue;
-                }
-                for &p in &self.blocks[t].phis {
-                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
-                        let mut kept_one = false;
-                        incoming.retain(|&(_, from)| {
-                            if from == b {
-                                if kept_one {
-                                    return false;
-                                }
-                                kept_one = true;
-                            }
-                            true
-                        });
-                    }
-                }
-                self.blocks[b].term = Some(Term::Br(t));
-                pred_count[t] -= 1;
-                round = true;
-                any_changed = true;
-            }
-
-            // 2. Coalesce single-predecessor unconditional fallthrough `a -> b`.
-            for a in 0..n {
-                if !reached[a] {
-                    continue;
-                }
-                while let Some(Term::Br(b)) = self.blocks[a].term {
-                    if b == 0 || b == a || pred_count[b] != 1 {
-                        break;
-                    }
-                    let mut phi_vals: Vec<(u32, V)> = Vec::new();
-                    let mut ok = true;
-                    for &p in &self.blocks[b].phis {
-                        let Op::Phi(incoming) = &self.insts[p as usize].op else {
-                            ok = false;
-                            break;
-                        };
-                        let mut from_a = incoming
-                            .iter()
-                            .filter(|&&(_, from)| from == a)
-                            .map(|&(v, _)| resolve(&repl, v));
-                        let Some(first) = from_a.next() else {
-                            ok = false;
-                            break;
-                        };
-                        if !from_a.all(|v| v == first) {
-                            ok = false;
-                            break;
-                        }
-                        if let V::Inst(id) = first
-                            && self.blocks[b].phis.contains(&id)
-                        {
-                            ok = false;
-                            break;
-                        }
-                        phi_vals.push((p, first));
-                    }
-                    if !ok {
-                        break;
-                    }
-                    for (p, v) in phi_vals {
-                        repl[p as usize] = Some(v);
-                        any_phi_replaced = true;
-                    }
-                    let b_body = std::mem::take(&mut self.blocks[b].body);
-                    let b_term = self.blocks[b].term.take();
-                    self.blocks[b].phis.clear();
-                    self.blocks[a].body.extend(b_body);
-                    self.blocks[a].term = b_term;
-                    reached[b] = false;
-                    pred_count[b] = 0;
-
-                    let succs = successors(b_term);
-                    for (idx, &s) in succs.iter().enumerate() {
-                        if succs[..idx].contains(&s) {
-                            continue;
-                        }
-                        for &q in &self.blocks[s].phis {
-                            if let Op::Phi(incoming) = &mut self.insts[q as usize].op {
-                                for (_, from) in incoming.iter_mut() {
-                                    if *from == b {
-                                        *from = a;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    round = true;
-                    any_changed = true;
-                }
-            }
-
-            // 3. Thread jumps through empty phi-free trampolines (`e: Br(t)`)
-            // into phi-free targets `t` (`e != 0`, `t != e`).
-            for e in 1..n {
-                if !reached[e] {
-                    continue;
-                }
-                if !self.blocks[e].phis.is_empty() || !self.blocks[e].body.is_empty() {
-                    continue;
-                }
-                let Some(Term::Br(t)) = self.blocks[e].term else {
-                    continue;
-                };
-                if t == e || !self.blocks[t].phis.is_empty() {
-                    continue;
-                }
-                for p in 0..n {
-                    if !reached[p] || p == e {
-                        continue;
-                    }
-                    match self.blocks[p].term {
-                        Some(Term::Br(dst)) if dst == e => {
-                            self.blocks[p].term = Some(Term::Br(t));
-                            pred_count[e] -= 1;
-                            pred_count[t] += 1;
-                        }
-                        Some(Term::CondBr(c, mut a, mut b)) if a == e || b == e => {
-                            if a == e {
-                                a = t;
-                                pred_count[e] -= 1;
-                                pred_count[t] += 1;
-                            }
-                            if b == e {
-                                b = t;
-                                pred_count[e] -= 1;
-                                pred_count[t] += 1;
-                            }
-                            self.blocks[p].term = Some(Term::CondBr(c, a, b));
-                        }
-                        _ => {}
-                    }
-                }
-                debug_assert_eq!(pred_count[e], 0);
-                reached[e] = false;
-                self.blocks[e].term = None;
-                pred_count[t] -= 1;
-                round = true;
-                any_changed = true;
-            }
-
-            if !round {
-                break;
-            }
-        }
-
-        if any_phi_replaced {
-            for b in 0..n {
-                if !reached[b] {
-                    continue;
-                }
-                if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                    self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
-                }
-            }
-            let (blocks, insts) = (&self.blocks, &mut self.insts);
-            for (b, blk) in blocks.iter().enumerate() {
-                if !reached[b] {
-                    continue;
-                }
-                for &i in blk.phis.iter().chain(&blk.body) {
-                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
-                }
-            }
-        }
-
-        any_changed
-    }
 
     /// Removes dead instructions and phis from reachable blocks and empties
     /// unreachable blocks (leaving function/table cleanup to [`Self::drop_dead`]).
-    fn drop_dead_insts(&mut self) {
+    fn drop_dead_insts(&mut self) -> Vec<bool> {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -7474,6 +7659,7 @@ impl Module {
                 blk.phis.clear();
             }
         }
+        reached
     }
 
     /// [`DEAD`]: keeps the instructions with an effect, the branch
