@@ -32,7 +32,9 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 type Words = [u32; 10];
 
 /// Every static sampler of the title's shaders and of `shaders/replace`.
-/// Append only: an entry's index is its place, which blobs are named by.
+/// Append only, NEVER reorder, change or remove an entry: its index is its
+/// place, which blobs on players' disks are named by (see `RELEASED` in the
+/// tests for what a moved place does).
 /// The first 25 are those met in play (#1008); the last 2 are in pixel
 /// shaders play had not met, found by decoding every program of the
 /// title's shaders.
@@ -242,6 +244,15 @@ mod tests {
 
     /// The list as #1858 made it, places 0 to 24: blobs written since are
     /// named by these places.
+    ///
+    /// NEVER edit this copy, and NEVER reorder, change or remove TITLE's
+    /// first entries to make [`the_released_places_are_kept`] pass: append
+    /// new samplers at the end of TITLE instead. If a released place moves,
+    /// every blob already on players' disks is read with its samplers in the
+    /// wrong places: on native Windows NVIDIA the driver takes the blob
+    /// anyway and the pipeline samples through other samplers, with no
+    /// error (blocky shadows, dark skin: #1554, #1607). Moving a place needs
+    /// a maintainer's decision and a Cache FULL release.
     const RELEASED: [Words; 25] = [
         [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
         [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -278,7 +289,15 @@ mod tests {
     /// another sampler: only appending keeps them right.
     #[test]
     fn the_released_places_are_kept() {
-        assert_eq!(TITLE[..RELEASED.len()], RELEASED);
+        assert_eq!(
+            TITLE[..RELEASED.len()],
+            RELEASED,
+            "a released static sampler place moved. NEVER edit RELEASED or reorder, change or \
+             remove TITLE's first entries: append new samplers at the end of TITLE. A moved place \
+             makes every blob on players' disks sample through the wrong samplers on native \
+             Windows NVIDIA, with no error (blocky shadows, dark skin); it needs a maintainer's \
+             decision and a Cache FULL release"
+        );
     }
 
     #[test]
