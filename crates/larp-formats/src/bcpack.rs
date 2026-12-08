@@ -97,6 +97,20 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    /// Per model, `(start[m][1..9] - 1) ^ 0x8000` for signed 16-bit SIMD
+    /// bucket comparisons across all 16 lanes at once.
+    #[cfg(target_arch = "x86_64")]
+    simd_start_m1_bias: [[u16; 8]; MODELS],
+    /// Indexed by `(model << 4) | bucket`: low 16 bits = effective start
+    /// (`1` for bucket 0, `start[m][b]` for `b > 0`), high 16 bits = effective
+    /// frequency (`freq[m][0] - 1` for bucket 0, `freq[m][b]` for `b > 0`).
+    #[cfg(target_arch = "x86_64")]
+    simd_start_freq: Box<[u32; MODELS * 16]>,
+    /// Indexed by `(model << 4) | bucket`: `0` for bucket 0, `1` sentinel when
+    /// `b > 0 && freq[m][b] == 1` (since `ceil(2^32 / freq) >= 65538` for all
+    /// `freq >= 2`), otherwise `recip[m][b] as u32`.
+    #[cfg(target_arch = "x86_64")]
+    simd_recip: Box<[u32; MODELS * 16]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -155,6 +169,12 @@ impl Tables {
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_start_m1_bias = [[0u16; 8]; MODELS];
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_start_freq = Box::new([0u32; MODELS * 16]);
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_recip = Box::new([0u32; MODELS * 16]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
                 *f = u32::from(r.u16());
@@ -177,6 +197,24 @@ impl Tables {
             for (window, b) in bucket[m].iter_mut().enumerate() {
                 let first = (window as u32) << 8;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                for k in 0..8 {
+                    simd_start_m1_bias[m][k] = ((start[m][k + 1] - 1) as u16) ^ 0x8000;
+                }
+                let base = m << 4;
+                // Bucket 0: effective start = 1, effective freq = freq[0] - 1, recip = 0.
+                simd_start_freq[base] = 1 | ((freq[m][0] - 1) << 16);
+                simd_recip[base] = 0;
+                for b in 1..used {
+                    simd_start_freq[base + b] = start[m][b] | (freq[m][b] << 16);
+                    simd_recip[base + b] = if freq[m][b] == 1 {
+                        1
+                    } else {
+                        recip[m][b] as u32
+                    };
+                }
             }
         }
         let rank1 = r.bytes();
@@ -263,6 +301,12 @@ impl Tables {
             start,
             bucket,
             recip,
+            #[cfg(target_arch = "x86_64")]
+            simd_start_m1_bias,
+            #[cfg(target_arch = "x86_64")]
+            simd_start_freq,
+            #[cfg(target_arch = "x86_64")]
+            simd_recip,
             rank1,
             rank3a,
             rank3c,
@@ -296,6 +340,16 @@ thread_local! {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_impl(bc, src, dst, tables, true)
+}
+
+fn decode_impl(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    simd: bool,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -319,8 +373,12 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         records.clear();
         records.resize(blocks * stride, 0);
         let res = (|| {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            if simd {
+                lanes_decode(tables, widths, per, blocks, src, &mut records)?;
+            } else {
+                let mut next = src.iter().copied();
+                lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            }
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
@@ -520,6 +578,552 @@ fn lanes(
     Ok(())
 }
 
+/// Decodes `src` into `records` using runtime-dispatched AVX2 SIMD when
+/// available, falling back to [`lanes`] on other CPUs.
+fn lanes_decode(
+    t: &Tables,
+    widths: &[u8],
+    per: usize,
+    blocks: usize,
+    src: &[u8],
+    records: &mut [u8],
+) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked immediately above.
+        return unsafe { simd::lanes_avx2(t, widths, per, blocks, src, records) };
+    }
+    let mut next = src.iter().copied();
+    lanes(t, widths, per, blocks, |_| next.next(), records)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd {
+    use std::arch::x86_64::*;
+
+    use super::{Error, LOW, ROUND_BYTES, Tables};
+
+    #[repr(C, align(64))]
+    struct Align64<T>(T);
+
+    /// Base symbol of each bucket: `[0, 1, 2, 4, 8, 16, 32, 64, 128, ...]`.
+    const BASE_SYM_LUT: [u8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0];
+
+    /// For each 8-bit mask `m`, `EXPAND_SHUF[m][i]` gives the contiguous source
+    /// byte index `popcnt(m & ((1 << i) - 1))` when bit `i` is set, else `0x80`.
+    const EXPAND_SHUF: [[u8; 8]; 256] = {
+        let mut table = [[0x80u8; 8]; 256];
+        let mut m = 0usize;
+        while m < 256 {
+            let mut idx = 0u8;
+            let mut i = 0usize;
+            while i < 8 {
+                if (m >> i) & 1 != 0 {
+                    table[m][i] = idx;
+                    idx += 1;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        table
+    };
+
+    /// For each 8-bit mask `m`, `EXPAND_BLEND[m][i]` is `0xFF` when bit `i` is
+    /// set and `0x00` when clear (for `vblendvb` / byte masking).
+    const EXPAND_BLEND: [[u8; 8]; 256] = {
+        let mut table = [[0u8; 8]; 256];
+        let mut m = 0usize;
+        while m < 256 {
+            let mut i = 0usize;
+            while i < 8 {
+                if (m >> i) & 1 != 0 {
+                    table[m][i] = 0xff;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        table
+    };
+
+    #[inline(always)]
+    fn schedule_take(want: u16, src_rem: usize) -> (usize, u16, u16) {
+        let total_wants = want.count_ones() as usize;
+        if total_wants <= ROUND_BYTES && total_wants <= src_rem {
+            return (total_wants, want, 0);
+        }
+        let can_take = total_wants.min(ROUND_BYTES).min(src_rem);
+        let mut take = 0u16;
+        let mut rem = want;
+        for _ in 0..can_take {
+            let lowbit = rem & rem.wrapping_neg();
+            take |= lowbit;
+            rem ^= lowbit;
+        }
+        let overflow = if can_take == ROUND_BYTES && total_wants > ROUND_BYTES {
+            want ^ take
+        } else {
+            0
+        };
+        (can_take, take, overflow)
+    }
+
+    #[inline(always)]
+    fn read_u64_tail(src: &[u8], src_pos: usize) -> u64 {
+        if src_pos + 8 <= src.len() {
+            // SAFETY: checked `src_pos + 8 <= src.len()`.
+            unsafe { src.as_ptr().add(src_pos).cast::<u64>().read_unaligned() }
+        } else {
+            let mut tmp = [0u8; 8];
+            let rem = src.len() - src_pos;
+            tmp[..rem].copy_from_slice(&src[src_pos..]);
+            u64::from_le_bytes(tmp)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn flush_row(
+        records: &mut [u8],
+        n_lanes: usize,
+        per: usize,
+        stride: usize,
+        pos: usize,
+        row0: &mut __m128i,
+        row_syms: __m128i,
+    ) {
+        if per == 1 {
+            // 12 lanes, 1 symbol/block => 12 bytes exact at `pos * 12`.
+            let base = pos * stride;
+            debug_assert!(base + 12 <= records.len());
+            // SAFETY: `pos < blocks`, `stride == 12`, `records.len() == blocks * 12`.
+            unsafe {
+                let dst = records.as_mut_ptr().add(base);
+                _mm_storel_epi64(dst.cast(), row_syms);
+                let hi = _mm_extract_epi32::<2>(row_syms) as u32;
+                dst.add(8).cast::<u32>().write_unaligned(hi);
+            }
+        } else if pos & 1 == 0 {
+            *row0 = row_syms;
+        } else {
+            let base = (pos >> 1) * stride;
+            debug_assert!(base + stride <= records.len());
+            // SAFETY: `pos >> 1 < blocks`, `stride == n_lanes * 2` (24 or 32).
+            unsafe {
+                let lo16 = _mm_unpacklo_epi8(*row0, row_syms);
+                let hi16 = _mm_unpackhi_epi8(*row0, row_syms);
+                let dst = records.as_mut_ptr().add(base);
+                _mm_storeu_si128(dst.cast(), lo16);
+                if n_lanes == 16 {
+                    _mm_storeu_si128(dst.add(16).cast(), hi16);
+                } else {
+                    _mm_storel_epi64(dst.add(16).cast(), hi16);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_mask_blend_u8(m: u16) -> __m128i {
+        _mm_set_epi64x(
+            u64::from_le_bytes(EXPAND_BLEND[(m >> 8) as usize]) as i64,
+            u64::from_le_bytes(EXPAND_BLEND[(m & 0xff) as usize]) as i64,
+        )
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_mask_u32_lo_hi(m: u16) -> (__m256i, __m256i) {
+        let b = unsafe { avx2_mask_blend_u8(m) };
+        let lo = _mm256_cvtepi8_epi32(b);
+        let hi = _mm256_cvtepi8_epi32(_mm_srli_si128::<8>(b));
+        (lo, hi)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_decode_half(
+        x_cur: __m256i,
+        b32: __m256i,
+        model_shl4: __m256i,
+        sf_ptr: *const i32,
+        rc_ptr: *const i32,
+        v_0xffff: __m256i,
+        v_one: __m256i,
+    ) -> (__m256i, __m256i) {
+        let idx = _mm256_or_si256(model_shl4, b32);
+        let (sf, rc) = unsafe {
+            (
+                _mm256_i32gather_epi32::<4>(sf_ptr, idx),
+                _mm256_i32gather_epi32::<4>(rc_ptr, idx),
+            )
+        };
+
+        let slot = _mm256_and_si256(x_cur, v_0xffff);
+        let eff_start = _mm256_and_si256(sf, v_0xffff);
+        let eff_freq = _mm256_srli_epi32(sf, 16);
+        let offset = _mm256_sub_epi32(slot, eff_start);
+
+        let prod_even = _mm256_mul_epu32(offset, rc);
+        let prod_odd = _mm256_mul_epu32(_mm256_srli_epi64(offset, 32), _mm256_srli_epi64(rc, 32));
+        let q_even = _mm256_srli_epi64(prod_even, 32);
+        let q_mul = _mm256_blend_epi32::<0xAA>(q_even, prod_odd);
+        let unit_m = _mm256_cmpeq_epi32(rc, v_one);
+        let q = _mm256_blendv_epi8(q_mul, offset, unit_m);
+
+        // Algebraic identity mod 2^32:
+        // `(x >> 16) * f + (offset - q * f) == ((x >> 16) - q) * f + offset`.
+        let x_dec = _mm256_add_epi32(
+            _mm256_mullo_epi32(_mm256_sub_epi32(_mm256_srli_epi32(x_cur, 16), q), eff_freq),
+            offset,
+        );
+        (x_dec, q)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn lanes_avx2(
+        t: &Tables,
+        widths: &[u8],
+        per: usize,
+        blocks: usize,
+        src: &[u8],
+        records: &mut [u8],
+    ) -> Result<(), Error> {
+        let n_lanes = widths.len();
+        debug_assert!(n_lanes == 12 || n_lanes == 16);
+        debug_assert!(per == 1 || per == 2);
+        let stride = n_lanes * per;
+        let active_mask: u16 = if n_lanes == 16 { 0xffff } else { 0x0fff };
+
+        let mut width_arr = [0u8; 16];
+        width_arr[..n_lanes].copy_from_slice(widths);
+
+        let mut phase = [0u8; 16];
+        let mut lane_s = Align64([[0u16; 16]; 8]);
+
+        let mut stalled: u16 = 0;
+        let mut need: u16 = active_mask;
+        let mut has_latch: u16 = 0;
+        let mut out_valid: u16 = 0;
+        let mut in_phase3: u16 = 0;
+        let mut reset_mask: u16 = 0;
+        let mut long_mask: u16 = 0;
+
+        let mut x_lo = _mm256_setzero_si256();
+        let mut x_hi = _mm256_setzero_si256();
+        let mut left_lo = _mm256_setzero_si256();
+        let mut left_hi = _mm256_setzero_si256();
+        let mut model_lo = _mm256_setzero_si256();
+        let mut model_hi = _mm256_setzero_si256();
+        let mut latch_bytes = _mm_setzero_si128();
+        let mut out_bytes = _mm_setzero_si128();
+        let mut row_syms = _mm_setzero_si128();
+        let mut row0 = _mm_setzero_si128();
+
+        let v_zero = _mm256_setzero_si256();
+        let v_one = _mm256_set1_epi32(1);
+        let v_sign = _mm256_set1_epi32(0x8000_0000u32 as i32);
+        let v_low_bias = _mm256_set1_epi32((LOW ^ 0x8000_0000) as i32);
+        let v_0xffff = _mm256_set1_epi32(0xffff);
+        let v_8000 = _mm256_set1_epi16(0x8000u16 as i16);
+        let base_sym_lut = unsafe { _mm_loadu_si128(BASE_SYM_LUT.as_ptr().cast()) };
+
+        let sf_ptr: *const i32 = t.simd_start_freq.as_ptr().cast();
+        let rc_ptr: *const i32 = t.simd_recip.as_ptr().cast();
+
+        let total_pos = blocks * per;
+        let mut pos = 0usize;
+        let mut done: u16 = 0;
+        let mut idle = 0u32;
+        let mut src_pos = 0usize;
+
+        while pos < total_pos {
+            let step_mask = active_mask & !stalled;
+            let p3_mask = step_mask & in_phase3;
+            let non_p3 = step_mask & !in_phase3;
+
+            // 1. Header / length transitions (rare).
+            if non_p3 != 0 {
+                let mut m = non_p3 & has_latch;
+                if m != 0 {
+                    let mut latch_arr = [0u8; 16];
+                    let mut left_arr = [0u32; 16];
+                    let mut model_arr = [0u32; 16];
+                    unsafe {
+                        _mm_storeu_si128(latch_arr.as_mut_ptr().cast(), latch_bytes);
+                        _mm256_storeu_si256(left_arr.as_mut_ptr().cast(), left_lo);
+                        _mm256_storeu_si256(left_arr.as_mut_ptr().add(8).cast(), left_hi);
+                        _mm256_storeu_si256(model_arr.as_mut_ptr().cast(), model_lo);
+                        _mm256_storeu_si256(model_arr.as_mut_ptr().add(8).cast(), model_hi);
+                    }
+                    while m != 0 {
+                        let j = m.trailing_zeros() as usize;
+                        let bit = 1u16 << j;
+                        m ^= bit;
+                        let b = latch_arr[j];
+                        has_latch &= !bit;
+                        need |= bit;
+                        match phase[j] {
+                            0 => {
+                                let group = width_arr[j] - (b >> 6);
+                                let model = usize::from(group * 16 + (b & 15));
+                                model_arr[j] = (model as u32) << 4;
+                                let s = &t.simd_start_m1_bias[model];
+                                for k in 0..8 {
+                                    lane_s.0[k][j] = s[k];
+                                }
+                                if b & 0x10 != 0 {
+                                    reset_mask |= bit;
+                                } else {
+                                    reset_mask &= !bit;
+                                }
+                                if b & 0x20 != 0 {
+                                    long_mask |= bit;
+                                } else {
+                                    long_mask &= !bit;
+                                }
+                                left_arr[j] = 0;
+                                phase[j] = 1;
+                            }
+                            1 if long_mask & bit != 0 => {
+                                left_arr[j] = u32::from(b);
+                                phase[j] = 2;
+                            }
+                            1 => {
+                                left_arr[j] = u32::from(b) + 1;
+                                phase[j] = 3;
+                                in_phase3 |= bit;
+                            }
+                            _ => {
+                                left_arr[j] = (u32::from(b) << 8 | left_arr[j]) + 257;
+                                phase[j] = 3;
+                                in_phase3 |= bit;
+                            }
+                        }
+                    }
+                    unsafe {
+                        left_lo = _mm256_loadu_si256(left_arr.as_ptr().cast());
+                        left_hi = _mm256_loadu_si256(left_arr.as_ptr().add(8).cast());
+                        model_lo = _mm256_loadu_si256(model_arr.as_ptr().cast());
+                        model_hi = _mm256_loadu_si256(model_arr.as_ptr().add(8).cast());
+                    }
+                }
+            }
+
+            // 2. Hot rANS step across all active phase-3 lanes in parallel (2 x 8-wide AVX2).
+            if p3_mask != 0 {
+                unsafe {
+                    let lt_lo = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_lo, v_sign));
+                    let lt_hi = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_hi, v_sign));
+                    let lt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(lt_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(lt_hi)) as u16) << 8);
+
+                    let consume = p3_mask & lt_low & has_latch;
+                    let (x_cur_lo, x_cur_hi) = if consume != 0 {
+                        let (cm_lo, cm_hi) = avx2_mask_u32_lo_hi(consume);
+                        left_lo = _mm256_add_epi32(left_lo, cm_lo); // cm is -1 where set
+                        left_hi = _mm256_add_epi32(left_hi, cm_hi);
+                        let l_lo = _mm256_cvtepu8_epi32(latch_bytes);
+                        let l_hi = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(latch_bytes));
+                        let sh_lo = _mm256_or_si256(_mm256_slli_epi32(x_lo, 8), l_lo);
+                        let sh_hi = _mm256_or_si256(_mm256_slli_epi32(x_hi, 8), l_hi);
+                        has_latch &= !consume;
+                        (
+                            _mm256_blendv_epi8(x_lo, sh_lo, cm_lo),
+                            _mm256_blendv_epi8(x_hi, sh_hi, cm_hi),
+                        )
+                    } else {
+                        (x_lo, x_hi)
+                    };
+
+                    let lz_lo = _mm256_cmpeq_epi32(left_lo, v_zero);
+                    let lz_hi = _mm256_cmpeq_epi32(left_hi, v_zero);
+                    let left_zero = (_mm256_movemask_ps(_mm256_castsi256_ps(lz_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(lz_hi)) as u16) << 8);
+                    let left_nz = !left_zero;
+
+                    let gt_lo = _mm256_cmpgt_epi32(_mm256_xor_si256(x_cur_lo, v_sign), v_low_bias);
+                    let gt_hi = _mm256_cmpgt_epi32(_mm256_xor_si256(x_cur_hi, v_sign), v_low_bias);
+                    let gt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(gt_lo)) as u16)
+                        | ((_mm256_movemask_ps(_mm256_castsi256_ps(gt_hi)) as u16) << 8);
+
+                    let decode_mask = p3_mask & gt_low;
+                    let carry_mask = p3_mask & !gt_low & left_nz;
+                    let end_frag = p3_mask & !gt_low & left_zero;
+
+                    need = (need & !p3_mask) | (p3_mask & (left_nz | end_frag) & !has_latch);
+
+                    if decode_mask != 0 {
+                        // Pack all 16 slots into one __m256i (16 x u16) for single-pass bucket search.
+                        let sl_lo = _mm256_and_si256(x_cur_lo, v_0xffff);
+                        let sl_hi = _mm256_and_si256(x_cur_hi, v_0xffff);
+                        let slot16 =
+                            _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(sl_lo, sl_hi));
+                        let slot_b = _mm256_xor_si256(slot16, v_8000);
+                        let c0 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[0].as_ptr().cast()),
+                        );
+                        let c1 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[1].as_ptr().cast()),
+                        );
+                        let c2 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[2].as_ptr().cast()),
+                        );
+                        let c3 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[3].as_ptr().cast()),
+                        );
+                        let c4 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[4].as_ptr().cast()),
+                        );
+                        let c5 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[5].as_ptr().cast()),
+                        );
+                        let c6 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[6].as_ptr().cast()),
+                        );
+                        let c7 = _mm256_cmpgt_epi16(
+                            slot_b,
+                            _mm256_load_si256(lane_s.0[7].as_ptr().cast()),
+                        );
+                        let s01 = _mm256_add_epi16(c0, c1);
+                        let s23 = _mm256_add_epi16(c2, c3);
+                        let s45 = _mm256_add_epi16(c4, c5);
+                        let s67 = _mm256_add_epi16(c6, c7);
+                        let neg_b16 = _mm256_add_epi16(
+                            _mm256_add_epi16(s01, s23),
+                            _mm256_add_epi16(s45, s67),
+                        );
+                        let b16 = _mm256_sub_epi16(v_zero, neg_b16);
+
+                        let b32_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(b16));
+                        let b32_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(b16));
+
+                        let (x_dec_lo, q_lo) = avx2_decode_half(
+                            x_cur_lo, b32_lo, model_lo, sf_ptr, rc_ptr, v_0xffff, v_one,
+                        );
+                        let (x_dec_hi, q_hi) = avx2_decode_half(
+                            x_cur_hi, b32_hi, model_hi, sf_ptr, rc_ptr, v_0xffff, v_one,
+                        );
+
+                        // Pack 16 q values (0..128) and 16 b values (0..8) to bytes.
+                        let q16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(q_lo, q_hi));
+                        let q_bytes = _mm_packus_epi16(
+                            _mm256_castsi256_si128(q16),
+                            _mm256_extracti128_si256::<1>(q16),
+                        );
+                        let b_bytes = _mm_packus_epi16(
+                            _mm256_castsi256_si128(b16),
+                            _mm256_extracti128_si256::<1>(b16),
+                        );
+                        let base_sym = _mm_shuffle_epi8(base_sym_lut, b_bytes);
+                        let sym_bytes = _mm_add_epi8(base_sym, q_bytes);
+                        if decode_mask == active_mask {
+                            out_bytes = sym_bytes;
+                            out_valid = active_mask;
+                            x_lo = x_dec_lo;
+                            x_hi = x_dec_hi;
+                        } else {
+                            let dec_b = avx2_mask_blend_u8(decode_mask);
+                            out_bytes = _mm_blendv_epi8(out_bytes, sym_bytes, dec_b);
+                            out_valid |= decode_mask;
+
+                            if carry_mask != 0 {
+                                let (cy_lo, cy_hi) = avx2_mask_u32_lo_hi(carry_mask);
+                                x_lo = _mm256_blendv_epi8(x_lo, x_cur_lo, cy_lo);
+                                x_hi = _mm256_blendv_epi8(x_hi, x_cur_hi, cy_hi);
+                            }
+                            let (dm_lo, dm_hi) = avx2_mask_u32_lo_hi(decode_mask);
+                            x_lo = _mm256_blendv_epi8(x_lo, x_dec_lo, dm_lo);
+                            x_hi = _mm256_blendv_epi8(x_hi, x_dec_hi, dm_hi);
+                        }
+                    } else if carry_mask != 0 {
+                        let (cy_lo, cy_hi) = avx2_mask_u32_lo_hi(carry_mask);
+                        x_lo = _mm256_blendv_epi8(x_lo, x_cur_lo, cy_lo);
+                        x_hi = _mm256_blendv_epi8(x_hi, x_cur_hi, cy_hi);
+                    }
+
+                    if end_frag != 0 {
+                        let zero_x = end_frag & reset_mask;
+                        if zero_x != 0 {
+                            let (zx_lo, zx_hi) = avx2_mask_u32_lo_hi(zero_x);
+                            x_lo = _mm256_andnot_si256(zx_lo, x_lo);
+                            x_hi = _mm256_andnot_si256(zx_hi, x_hi);
+                        }
+                        in_phase3 &= !end_frag;
+                        let mut em = end_frag;
+                        while em != 0 {
+                            let j = em.trailing_zeros() as usize;
+                            phase[j] = 0;
+                            em &= em - 1;
+                        }
+                    }
+                }
+            }
+
+            // 3. Round-robin byte schedule with branchless vpshufb scatter.
+            let waiting = out_valid & done;
+            let want = need & !waiting;
+            let (can_take, take_mask, overflow) = schedule_take(want, src.len() - src_pos);
+
+            if can_take > 0 {
+                let raw = read_u64_tail(src, src_pos);
+                let lo_m = (take_mask & 0xff) as usize;
+                let hi_m = (take_mask >> 8) as usize;
+                let lo_cnt = (lo_m as u32).count_ones();
+                let raw_hi = raw.checked_shr(lo_cnt * 8).unwrap_or(0);
+                unsafe {
+                    let src_vec = _mm_set_epi64x(raw_hi as i64, raw as i64);
+                    let shuf_lo = u64::from_le_bytes(EXPAND_SHUF[lo_m]);
+                    let shuf_hi = u64::from_le_bytes(EXPAND_SHUF[hi_m]) | 0x0808_0808_0808_0808;
+                    let shuf = _mm_set_epi64x(shuf_hi as i64, shuf_lo as i64);
+                    let expanded = _mm_shuffle_epi8(src_vec, shuf);
+                    let blend = avx2_mask_blend_u8(take_mask);
+                    latch_bytes = _mm_blendv_epi8(latch_bytes, expanded, blend);
+                }
+                has_latch |= take_mask;
+                src_pos += can_take;
+            }
+
+            stalled = waiting | overflow;
+
+            // 4. Deliver decoded symbols into current row; flush when all lanes finish `pos`.
+            let deliver = out_valid & !stalled;
+            if deliver != 0 {
+                unsafe {
+                    let deliv_b = avx2_mask_blend_u8(deliver);
+                    row_syms = _mm_blendv_epi8(row_syms, out_bytes, deliv_b);
+                }
+                out_valid &= !deliver;
+                done |= deliver;
+                if done == active_mask {
+                    unsafe {
+                        flush_row(records, n_lanes, per, stride, pos, &mut row0, row_syms);
+                    }
+                    pos += 1;
+                    done = 0;
+                }
+                idle = 0;
+            } else if can_take > 0 {
+                idle = 0;
+            } else {
+                idle += 1;
+                if idle > 3 {
+                    return Err(Error("the stream ends early or is corrupt"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // Blocks.
 
 /// The record's endpoint and index references.
@@ -534,9 +1138,13 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
 }
 
 /// Two 4-bit symbols, the first on the even bits.
+#[inline]
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
-    spread(a) | spread(b) << 1
+    const SPREAD4: [u8; 16] = [
+        0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54,
+        0x55,
+    ];
+    SPREAD4[usize::from(a & 15)] | (SPREAD4[usize::from(b & 15)] << 1)
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
@@ -585,7 +1193,7 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    let mut history = [Plain::default(); HISTORY];
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
@@ -712,10 +1320,28 @@ fn bc5_pack(v: &Plain, out: &mut [u8]) {
 }
 
 /// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
+#[inline]
 fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
-    let half = |v: u8| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k) & 1) << k);
-    let z = |u: u8| i16::from(u >> 1) ^ -i16::from(u & 1);
-    let (even, odd) = (z(half(b)), z(half(b >> 1)));
+    const LUT: [[i16; 2]; 256] = {
+        let mut table = [[0i16; 2]; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut even = 0u8;
+            let mut odd = 0u8;
+            let mut k = 0usize;
+            while k < 4 {
+                even |= (((i >> (2 * k)) & 1) as u8) << k;
+                odd |= (((i >> (2 * k + 1)) & 1) as u8) << k;
+                k += 1;
+            }
+            let ze = ((even >> 1) as i16) ^ -((even & 1) as i16);
+            let zo = ((odd >> 1) as i16) ^ -((odd & 1) as i16);
+            table[i] = [ze, zo];
+            i += 1;
+        }
+        table
+    };
+    let [even, odd] = LUT[usize::from(b)];
     if odd_first { [odd, even] } else { [even, odd] }
 }
 
@@ -813,7 +1439,7 @@ fn bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    let mut history = [(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1113,7 +1739,7 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    let mut history = [(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1213,40 +1839,4 @@ fn bc6<'a>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The BC7 dictionary as the console's decoder reads it: the word after
-    /// the widths is pixel 0's index (the widths again in all entries but the
-    /// first), so set 1 holds only the spilled 32nd word. The old reading
-    /// (`LARP_BCPACK_OLD_BC7=1`) is the same words one pixel earlier.
-    #[test]
-    fn bc7_dictionary_indices_line_up() {
-        let (new, old) = (
-            Tables::parse_with(BUILTIN, false).unwrap(),
-            Tables::parse_with(BUILTIN, true).unwrap(),
-        );
-        for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
-            assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
-            if k > 0 {
-                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
-                assert_eq!(ix.ix[0][0], widths, "entry {k}");
-            }
-            assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
-        }
-    }
-
-    #[test]
-    fn decode_reuses_thread_local_scratch() {
-        let tables = Tables::parse_with(BUILTIN, false).unwrap();
-        let src = [0u8; 4096];
-        let mut dst = vec![0u8; 16 * 16];
-        // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
-        let _ = decode(7, &src, &mut dst, &tables);
-        let cap_first = RECORDS.with(|s| s.borrow().capacity());
-        assert!(cap_first >= 16 * 32);
-        let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
-        let cap_second = RECORDS.with(|s| s.borrow().capacity());
-        assert_eq!(cap_second, cap_first);
-    }
-}
+mod tests;
