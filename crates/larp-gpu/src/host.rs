@@ -6381,6 +6381,18 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Whether any list of the flight ran a bindless path a shader reaches
+    /// by a computed index or address: the heap-buffer pass
+    /// (`crate::draw`'s heap pass over the view heap's buffer views, once per
+    /// frame) or `crate::memory::ready` (the directory of title memory by
+    /// address, `t255`). Such a shader may read or write a host copy the
+    /// sets above never name: heap-picked reads are refreshed only on the
+    /// pass's own list, heap-picked stores are never declared, and the
+    /// directory refreshes or declares only copies named in the last few
+    /// frames. A flight with this set is therefore treated as not told at
+    /// all by the narrowed waits of `card_before` and `graphics_send`
+    /// ([`flights_wait`]), exactly as a `None` touch is.
+    bindless: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -6429,6 +6441,15 @@ impl Touch {
             for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.steps, shadow, from, end);
             }
+            // A list that ran the heap-buffer pass or `memory::ready` asks
+            // `first_use` for keys no texture or buffer use takes (the pass's
+            // ONCE key in `crate::draw`, the directory's READ key and its
+            // per-copy keys in `crate::memory`): at this point of the flight
+            // those asks are all behind it, so their presence in the list's
+            // set marks the flight bindless ([`Touch::bindless`]).
+            if list.bindless_asked() {
+                t.bindless = true;
+            }
         }
         // The layer's own: a texture taken to a copy layout and back.
         for &key in &noted.moves {
@@ -6453,6 +6474,91 @@ impl Touch {
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
     }
+}
+
+/// How a narrowed cross-queue wait ([`flights_wait`]) is counted, by the
+/// flights it had to wait for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitClass {
+    /// A flight whose touch (`Some`, not bindless) names a target the wait
+    /// covers: the wait is a send's (`WHY_SEND`).
+    Named,
+    /// A flight whose touch is not known (`None`) or bindless
+    /// ([`Touch::bindless`]): the wait could not be told apart
+    /// (`WHY_UNTOLD`).
+    Untold,
+}
+
+/// The furthest fence a wait against the flights of one queue must reach,
+/// narrowed per flight: with `targets` (host-copy pointers the wait's send
+/// writes) and `touches` (whether a flight's touch names one of them, for
+/// sends whose targets are not host copies alone — their textures), over
+/// the flights above `waited` (the fence value the waiting queue was told
+/// to wait for so far): a flight must be waited for when its touch is not
+/// known (`None`), when it is bindless ([`Touch::bindless`]), or when its
+/// touch names a target ([`Touch::names`] over `targets`, or `touches`).
+/// A flight with a known, non-bindless touch naming none of the targets is
+/// not waited for: what it may read or write on the card is exactly what
+/// its touch names — the refreshes, declared writes, card copies, compares
+/// and fills of its lists, and the copies its lists hold — so no send of
+/// ours to a disjoint copy can meet it. `None` when no flight above
+/// `waited` must be waited for (no wait at all), else the furthest fence
+/// to wait for and its class ([`WaitClass::Named`] when every flight
+/// waited for was named, else [`WaitClass::Untold`]).
+fn flights_wait(
+    flights: &[(u64, Option<&Touch>)],
+    waited: u64,
+    targets: &[usize],
+    touches: impl Fn(&Touch) -> bool,
+) -> Option<(u64, WaitClass)> {
+    let mut furthest = 0u64;
+    let mut class = WaitClass::Named;
+    for &(fence, touch) in flights {
+        if fence <= waited {
+            continue;
+        }
+        let (wait, named) = match touch {
+            None => (true, false),
+            Some(t) if t.bindless => (true, false),
+            Some(t) => {
+                let named = targets.iter().any(|&k| t.names(k)) || touches(t);
+                (named, named)
+            }
+        };
+        if wait {
+            furthest = furthest.max(fence);
+            if !named {
+                class = WaitClass::Untold;
+            }
+        }
+    }
+    (furthest > 0).then_some((furthest, class))
+}
+
+/// Owned-set form of [`flights_wait`] for callers (`card_before`) that must
+/// extract per-flight copy sets inside [`Host::flights`] before target copies
+/// are known: `None` marks an unknown or bindless flight (`WaitClass::Untold`),
+/// `Some(set)` names every host copy the flight may touch (`WaitClass::Named`
+/// iff any target is in `set`, else no wait).
+fn flights_wait_sets(flights: &[(u64, Option<FastSet<usize>>)], targets: &[usize]) -> Option<(u64, WaitClass)> {
+    let mut furthest = 0u64;
+    let mut class = WaitClass::Named;
+    for (fence, named) in flights {
+        let (wait, is_named) = match named {
+            None => (true, false),
+            Some(set) => {
+                let hit = targets.iter().any(|k| set.contains(k));
+                (hit, hit)
+            }
+        };
+        if wait {
+            furthest = furthest.max(*fence);
+            if !is_named {
+                class = WaitClass::Untold;
+            }
+        }
+    }
+    (furthest > 0).then_some((furthest, class))
 }
 
 /// What a submission and a flight of the other host queue the card may
@@ -6618,6 +6724,15 @@ fn across(
 /// `other`'s.
 fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
     other.iter().any(|&(from, to)| touches(ranges, from, to))
+}
+
+/// Whether the compare's result area (`results` bytes, one dword per
+/// compared piece) is more than a quarter taken by plans in the air
+/// (`taken` dwords): at [`CardWork::differs`]'s four megabytes a megabyte
+/// of headroom before the caller settles the flights so the area can start
+/// from the beginning ([`Host::card_done`]).
+fn results_low(taken: u32, results: u64) -> bool {
+    u64::from(taken) * 4 > results
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
@@ -10190,9 +10305,13 @@ impl Host {
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.own_pair().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
+        // Four megabytes of results: 1,048,576 pieces, 64 GB of declared
+        // ranges in one submission. The area starts over only when no plan
+        // is out ([`Host::card_done`]), so its size is how far plans in the
+        // air may run ahead before the submitting thread settles the
+        // flights for it ([`Host::card_results_low`]): at a quarter taken,
+        // a megabyte of headroom.
+        const RESULTS: u64 = 4 << 20;
         let (differs, data) = self.shared_buffer(Pool::ReadBack, RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         let root = card_compare_root_signature(&self.device)?;
@@ -10336,25 +10455,35 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> = back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
         // The compute flights in the air the sends below go behind
-        // ([`Host::graphics_send`]): the newest, and the host copies they
-        // name (`None`: one of them is not known). Taken before the order of
-        // the queue is held, which the line's lock must not be taken under.
-        let air = self
-            .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
-                let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
-                    match (t, named.as_mut()) {
-                        (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+        // ([`Host::graphics_send`]), narrowed per flight once the targets
+        // (`dirty` and `copies` below) are known ([`flights_wait_sets`]): a
+        // flight waits only when its touch is unknown or bindless
+        // ([`Touch::bindless`]), or names a copy the sends write. Taken
+        // before the order of the queue is held, which the line's lock must
+        // not be taken under.
+        let air: Option<Vec<(u64, Option<FastSet<usize>>)>> = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+            flights
+                .iter()
+                .filter(|f| f.0 > waited)
+                .map(|&(fence, t)| {
+                    let named = match t {
+                        Some(t) if !t.bindless => Some(
+                            t.held
+                                .iter()
+                                .chain(t.reads.keys())
+                                .chain(t.writes.keys())
+                                .chain(t.steps.keys())
+                                .chain(t.card.iter())
+                                .chain(t.fills.iter())
+                                .copied()
+                                .collect(),
                         ),
-                        _ => named = None,
-                    }
-                }
-                Some((latest, named))
-            })
-            .flatten();
+                        _ => None,
+                    };
+                    (fence, named)
+                })
+                .collect()
+        });
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -10394,17 +10523,20 @@ impl Host {
         if !dirty.is_empty() || !copies.is_empty() {
             self.sends_made.store(true, Ordering::Relaxed);
         }
-        if let Some((latest, named)) = &air
+        if let Some(flights) = &air
             && (!dirty.is_empty() || !copies.is_empty())
         {
             let key = |s: &Arc<crate::shadow::Shadow>| Arc::as_ptr(s) as usize;
-            let touches = named.as_ref().is_none_or(|n| {
-                dirty.iter().map(|(s, _)| key(s)).any(|k| n.contains(&k))
-                    || copies.iter().any(|c| n.contains(&key(&c.src)) || n.contains(&key(&c.dst)))
-            });
-            let why = if touches { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
-            if self.order(crate::queues::GRAPHICS, *latest, why) && !touches {
-                crate::queues::untold_send(crate::queues::SEND_COPIES);
+            let mut targets: Vec<usize> = dirty.iter().map(|(s, _)| key(s)).collect();
+            targets.extend(copies.iter().flat_map(|c| [key(&c.src), key(&c.dst)]));
+            if let Some((fence, class)) = flights_wait_sets(flights, &targets) {
+                let (why, untold) = match class {
+                    WaitClass::Named => (crate::queues::WHY_SEND, false),
+                    WaitClass::Untold => (crate::queues::WHY_UNTOLD, true),
+                };
+                if self.order(crate::queues::GRAPHICS, fence, why) && untold {
+                    crate::queues::untold_send(crate::queues::SEND_COPIES);
+                }
             }
         }
         // A copy between host copies may write or read a buffer the copy
@@ -10709,15 +10841,15 @@ impl Host {
         Some(plan)
     }
 
-    /// With [`late`]: whether the compare's result area is half taken by
-    /// plans in the air. It starts from the beginning only when no plan is
-    /// out, so the caller lets the flights land first.
+    /// With [`late`]: whether the compare's result area is more than a
+    /// quarter taken by plans in the air. It starts from the beginning only
+    /// when no plan is out, so the caller lets the flights land first.
     fn card_results_low(&self) -> bool {
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| results_low(work.taken, work.differs.2))
     }
 
     /// The plan's submission has run and its results were read
@@ -11707,14 +11839,27 @@ impl Host {
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
+        // Narrow per-flight only for pure buffer sends (`SEND_READBACK`,
+        // `SEND_MIP_HANDLES`): texture/tile sends transition textures that a
+        // compute shader could sample dynamically via the view heap without
+        // touching `SLOT_STRIDES`/`t255`, so they keep the conservative drain.
+        let buffer_only = matches!(kind, crate::queues::SEND_READBACK | crate::queues::SEND_MIP_HANDLES);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-            let latest = live.last()?.0;
-            Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
+            if buffer_only {
+                flights_wait(flights, waited, &[], &touches)
+            } else {
+                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
+                let latest = live.last()?.0;
+                let named = live.iter().any(|(_, t)| t.is_none_or(&touches));
+                Some((latest, if named { WaitClass::Named } else { WaitClass::Untold }))
+            }
         });
-        if let Some(Some((latest, named))) = decided {
-            let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
-            if self.order(crate::queues::GRAPHICS, latest, why) && !named {
+        if let Some(Some((fence, class))) = decided {
+            let (why, untold) = match class {
+                WaitClass::Named => (crate::queues::WHY_SEND, false),
+                WaitClass::Untold => (crate::queues::WHY_UNTOLD, true),
+            };
+            if self.order(crate::queues::GRAPHICS, fence, why) && untold {
                 crate::queues::untold_send(kind);
             }
         }
@@ -14834,6 +14979,22 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Whether the list asked `first_use` for a key only the bindless paths
+    /// take: the heap-buffer pass's once-per-list key
+    /// (`usize::MAX - 0x5e`, `crate::draw`) or the title-memory directory's
+    /// keys (`usize::MAX - 0x6d` and `3 << 62 | kind << 59 | …`,
+    /// `crate::memory::ready`). Those asks stand in the same set textures'
+    /// keys stand in, at addresses no texture or buffer object takes (a
+    /// resource pointer, above 6 bits of alignment); nothing else asks
+    /// there. Used by [`Touch::of`] for [`Touch::bindless`].
+    pub(crate) fn bindless_asked(&self) -> bool {
+        let guard = self.deferred();
+        let textures = &guard.textures;
+        textures.contains(&(usize::MAX - 0x5e))
+            || textures.contains(&(usize::MAX - 0x6d))
+            || textures.iter().any(|&key| key >> 62 == 0b11)
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -20802,6 +20963,67 @@ mod lazy_touch_and_submit_tests {
         let touch = FlightTouch::Ready(Box::new(Touch { from: 99, ..Touch::default() }));
         let got = touch.get_or_build(|_, _| panic!("Ready touch must not invoke builder"));
         assert_eq!(got.from, 99);
+    }
+
+    /// Which flights a narrowed wait ([`flights_wait`]) goes behind: only
+    /// unknown or bindless touches and touches naming a target, never a
+    /// known touch disjoint from the targets.
+    #[test]
+    fn flights_wait_narrows_to_named_unknown_and_bindless_flights() {
+        let disjoint = Touch { reads: [(7, vec![(0, 8)])].into_iter().collect(), ..Touch::default() };
+        let naming = Touch { writes: [(9, vec![(0, 8)])].into_iter().collect(), ..Touch::default() };
+        let bindless = Touch { bindless: true, ..Touch::default() };
+        let flights: Vec<(u64, Option<&Touch>)> = vec![
+            (3, Some(&disjoint)),
+            (5, Some(&naming)),
+            (7, Some(&bindless)),
+            (9, None),
+            (11, Some(&disjoint)),
+        ];
+        assert_eq!(
+            flights_wait(&flights, 0, &[9], |_| false),
+            Some((9, WaitClass::Untold)),
+            "bindless and unknown flights wait (untold), the named one too, the disjoint ones do not"
+        );
+        assert_eq!(
+            flights_wait(&flights[..3], 0, &[9], |_| false),
+            Some((7, WaitClass::Untold)),
+            "without the unknown flight the bindless one still holds the wait open"
+        );
+        assert_eq!(
+            flights_wait(&flights[..2], 0, &[9], |_| false),
+            Some((5, WaitClass::Named)),
+            "a named flight alone waits as a send"
+        );
+        assert_eq!(
+            flights_wait(&flights[..1], 0, &[9], |_| false),
+            None,
+            "a known, disjoint flight is not waited for at all"
+        );
+        assert_eq!(
+            flights_wait(&flights, 9, &[9], |_| false),
+            None,
+            "flights at or below what the queue was already told to wait for never hold it"
+        );
+        assert_eq!(
+            flights_wait(&flights[..2], 0, &[], |t| t.writes.contains_key(&9)),
+            Some((5, WaitClass::Named)),
+            "the touches predicate names what the targets do not"
+        );
+        assert_eq!(flights_wait(&[], 0, &[9], |_| false), None, "no flights, no wait");
+    }
+
+    /// The compare's result area settles its flights only past a quarter
+    /// taken ([`results_low`]): a megabyte of the four at the boundary.
+    #[test]
+    fn results_low_triggers_only_past_a_quarter_taken() {
+        const RESULTS: u64 = 4 << 20;
+        assert!(!results_low(0, RESULTS));
+        assert!(!results_low(RESULTS as u32 / 16, RESULTS), "exactly a quarter taken is not low");
+        assert!(results_low(RESULTS as u32 / 16 + 1, RESULTS), "one dword past a quarter is low");
+        assert!(results_low(u32::MAX, RESULTS), "a full area is low");
+        assert!(!results_low(0, 0), "an absent area is not low");
+        assert!(results_low(1, 0), "a taken dword of nothing is past any fraction");
     }
 
     #[test]
