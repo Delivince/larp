@@ -2278,13 +2278,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tells the translator that the host GPU is NVIDIA (enables bit-exact NVIDIA
-/// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
-pub fn set_host_nvidia(on: bool) {
-    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
-}
 
 #[cfg(test)]
 thread_local! {

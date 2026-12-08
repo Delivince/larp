@@ -462,6 +462,7 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
