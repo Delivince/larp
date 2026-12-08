@@ -3794,12 +3794,12 @@ mod depth_twin_tests {
         );
         // SAFETY: a live DSV in the initial depth-write state.
         unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, DEPTH, 0, None) };
-        crate::barriers::title_transition(&list, this as usize, u32::MAX, DEPTH_WRITE, UNORDERED);
+        crate::barriers::title_transitions(&list, &[crate::barriers::Transition { resource: this as usize, subresource: u32::MAX, before: DEPTH_WRITE, after: UNORDERED }]);
         let made = host_side(this, false).unwrap().twin.expect("backing published at first transition");
         assert!(made.through.is_none());
         assert_eq!(twin_resource(this).unwrap().as_raw(), made.colour.texture.as_raw());
-        crate::barriers::title_transition(&list, this as usize, u32::MAX, UNORDERED, DEPTH_WRITE);
-        crate::barriers::title_transition(&list, this as usize, u32::MAX, DEPTH_WRITE, COPY_SOURCE);
+        crate::barriers::title_transitions(&list, &[crate::barriers::Transition { resource: this as usize, subresource: u32::MAX, before: UNORDERED, after: DEPTH_WRITE }]);
+        crate::barriers::title_transitions(&list, &[crate::barriers::Transition { resource: this as usize, subresource: u32::MAX, before: DEPTH_WRITE, after: COPY_SOURCE }]);
         let (readback, footprint) = crate::capture::read_back(&host.device, &list.list, depth_texture)
             .expect("readback of depth contents after the round trip");
         list.close();
