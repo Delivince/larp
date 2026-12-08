@@ -5034,20 +5034,15 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
-    /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
-    /// where the program set that (the title does around its 16-bit interpolation), else
-    /// to nearest even ([`Self::f16_bits`]). (`f` is an f32 result of halves here;
-    /// rounding it again to 16 bits gives the rounding of the exact result, 24 bits being
-    /// more than twice 11 and two.)
-    // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
-    // set it differently join, or a write of a register), rounds to nearest even; the
-    // title has neither.
     /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
     /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
     /// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
     /// off (the title's `ceil(w * rcp(w / 2))`); elsewhere it stays one ULP, which is not worth
     /// [`Self::rcp_rounded`]'s cost in every shader.
+    // shortcut: not followed, so left one ULP off where the host is: float compares
+    // (`x * rcp(y) >= k` steps as `ceil` does), two carriers or more before the rounding, a
+    // clamp (`v_med3_f32`) before it, the reciprocal as `v_mac`/`v_fmac`'s accumulator, and a
+    // select with a modifier on either input.
     fn rcp_quantized(&self, inst: &Inst) -> bool {
         let p = self.x.p;
         let r = &self.readers;
@@ -5141,6 +5136,15 @@ impl<'a> Lower<'a> {
         self.as_float(rb)
     }
 
+    /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
+    /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
+    /// where the program set that (the title does around its 16-bit interpolation), else
+    /// to nearest even ([`Self::f16_bits`]). (`f` is an f32 result of halves here;
+    /// rounding it again to 16 bits gives the rounding of the exact result, 24 bits being
+    /// more than twice 11 and two.)
+    // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
+    // set it differently join, or a write of a register), rounds to nearest even; the
+    // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
         let rtz = self.mode16 == Some(3);
         self.f16_bits(f, rtz)
@@ -10800,8 +10804,9 @@ impl<'a> Lower<'a> {
                 // whole step: the title takes `ceil(w * rcp(w / 2))` for a scale of 2, which
                 // one ULP high makes 3 (1/984 at a 1968 wide render). There the quotient is
                 // corrected to the rounded reciprocal ([`Self::rcp_rounded`]); about 1 in 90
-                // of the title's reciprocals. `v_rcp_iflag_f32` is the integer divide's
-                // estimate, which the divide refines itself.
+                // of the title's reciprocals. `v_rcp_iflag_f32` is left as it is: its common use
+                // is the unsigned divide's estimate, which the divide corrects itself (its
+                // `rcp -> mul -> cvt_u32` would match the walk and pay for nothing).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
@@ -15866,12 +15871,22 @@ mod int_image_load_tests {
         let far = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mul, ceil]));
         let iflag = binops(&emit_image_load_cs(&[rcp(0x2B), mul, ceil]));
         // v6 = v6 * v2 + 0.5 (the literal follows the instruction)
-        let madak = vop2(0x21, 6, 2, V + 6);
-        let madak = binops(&emit_image_load_cs(&[rcp(0x2A), madak, 0x3F00_0000, ceil]));
-        assert!(ceiled >= plain + 20, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
+        let mk = vop2(0x21, 6, 2, V + 6);
+        let madak = binops(&emit_image_load_cs(&[rcp(0x2A), mk, 0x3F00_0000, ceil]));
+        let madak_plain = binops(&emit_image_load_cs(&[rcp(0x2A), mk, 0x3F00_0000, mov]));
+        // vcc = v1 > v2; v6 = vcc ? v7 : v6 around the multiply: the shape at the bug site
+        let cmp = 0x7C00_0000 | 0x04 << 17 | 2 << 9 | (V + 1) as u32;
+        let sel = vop2(0x01, 6, 7, V + 6);
+        let selected = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, ceil]));
+        let sel_plain = binops(&emit_image_load_cs(&[cmp, rcp(0x2A), sel, mul, sel, mov]));
+        // The correction's own binary operations: both passes, every step.
+        const CORRECTION: usize = 28;
+        assert_eq!(ceiled - plain, CORRECTION, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
+        assert_eq!(selected - sel_plain, CORRECTION, "rcp, select, mul, select, ceil");
         assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
         assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
-        assert!(madak >= plain + 20, "ceil(x * rcp(y) + k): {madak} vs {plain}");
+        let k = madak - madak_plain;
+        assert_eq!(k, CORRECTION, "ceil(x * rcp(y) + k): {madak} vs {madak_plain}");
     }
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
