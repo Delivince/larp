@@ -5043,6 +5043,57 @@ impl<'a> Lower<'a> {
     // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
+    /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
+    /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
+    /// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
+    /// off (the title's `ceil(w * rcp(w / 2))`); elsewhere it stays one ULP, which is not worth
+    /// [`Self::rcp_rounded`]'s cost in every shader.
+    fn rcp_quantized(&self, inst: &Inst) -> bool {
+        let p = self.x.p;
+        let r = &self.readers;
+        let mut best: HashMap<Value, u32> = HashMap::new();
+        let mut work: Vec<(Value, u32)> =
+            inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| (w.1, 0)).collect();
+        while let Some((val, depth)) = work.pop() {
+            if best.get(&val).is_some_and(|&d| d <= depth) {
+                continue;
+            }
+            best.insert(val, depth);
+            for &phi in r.phis.get(&val).into_iter().flatten() {
+                work.push((phi, depth));
+            }
+            for &(b, i) in r.insts.get(&val).into_iter().flatten() {
+                let u = &p.blocks[b].insts[i];
+                let operands = crate::ir::operand_reads(p, u);
+                let regs: Vec<Reg> = u
+                    .reads
+                    .iter()
+                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                    .map(|rd| rd.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                if RCP_QUANTIZERS.contains(&u.name()) {
+                    return true;
+                }
+                let next = if is_type_neutral_passthrough(u, &regs) {
+                    depth
+                } else if RCP_CARRIERS.contains(&u.name()) && depth < RCP_QUANT_DEPTH {
+                    depth + 1
+                } else {
+                    continue;
+                };
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) {
+                        work.push((w, next));
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
     /// to nearest. With `a = ma * 2^i` and `r = mr * 2^j` (24-bit mantissas, the hidden bit
     /// set), `ma * mr` is near 2^46 or 2^47, both multiples of 2^32, so its low 32 bits
@@ -10744,13 +10795,23 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // The host's f32 divide is not exact (D3D allows 2.5 ULP; NVIDIA's `1/x` is
-                // off by one ULP for some x), so its quotient is corrected to the rounded
-                // reciprocal ([`Self::rcp_rounded`]): the title takes `ceil(w * rcp(w / 2))`
-                // for a scale of 2, which one ULP high makes 3 (1/984 at a 1968 wide render).
+                // off by one ULP for some x). Where a rounding to a whole number reads the
+                // reciprocal soon after ([`Self::rcp_quantized`]) that ULP can be a
+                // whole step: the title takes `ceil(w * rcp(w / 2))` for a scale of 2, which
+                // one ULP high makes 3 (1/984 at a 1968 wide render). There the quotient is
+                // corrected to the rounded reciprocal ([`Self::rcp_rounded`]); about 1 in 90
+                // of the title's reciprocals. `v_rcp_iflag_f32` is the integer divide's
+                // estimate, which the divide refines itself.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
-                let r = self.rcp_rounded(a, r);
+                let r = if inst.name() == "v_rcp_f32"
+                    && self.rcp_quantized(inst)
+                {
+                    self.rcp_rounded(a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -15425,6 +15486,42 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
 /// own, and the second pass mends what the first leaves after crossing one.
 const RCP_STEPS: [u32; 2] = [3, 2];
 
+/// Roundings to a whole number: a reciprocal they read soon after is corrected
+/// ([`Lower::rcp_quantized`]).
+const RCP_QUANTIZERS: &[&str] = &[
+    "v_ceil_f32",
+    "v_floor_f32",
+    "v_trunc_f32",
+    "v_rndne_f32",
+    "v_fract_f32",
+    "v_cvt_u32_f32",
+    "v_cvt_i32_f32",
+    "v_cvt_flr_i32_f32",
+    "v_cvt_rpi_i32_f32",
+];
+
+/// The most [`RCP_CARRIERS`] a reciprocal may pass through to a rounding and be corrected.
+const RCP_QUANT_DEPTH: u32 = 1;
+
+/// Float operations a reciprocal's error carries through on its way to a rounding.
+const RCP_CARRIERS: &[&str] = &[
+    "v_mul_f32",
+    "v_mul_legacy_f32",
+    "v_mac_f32",
+    "v_mac_legacy_f32",
+    "v_fmac_f32",
+    "v_fmac_legacy_f32",
+    "v_mad_f32",
+    "v_mad_legacy_f32",
+    "v_fma_f32",
+    "v_fma_legacy_f32",
+    "v_add_f32",
+    "v_sub_f32",
+    "v_subrev_f32",
+    "v_min_f32",
+    "v_max_f32",
+];
+
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
@@ -15742,6 +15839,31 @@ mod int_image_load_tests {
                 _ => break,
             }
         }
+    }
+
+    /// Binary operations in the emitted function (FUNCTION_BLOCK `INST_BINOP` records): the
+    /// reciprocal correction ([`super::Lower::rcp_rounded`]) adds a few dozen (its compares and
+    /// selects are other records).
+    fn binops(dxil: &[u8]) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 2));
+        n
+    }
+
+    #[test]
+    fn a_reciprocal_is_corrected_only_where_a_rounding_reads_it_soon() {
+        const V: u16 = 256;
+        let rcp = |op| vop1(op, 6, V + 1); // v6 = rcp(v1)
+        let mul = vop2(0x08, 6, 2, V + 6); // v6 = v6 * v2
+        let ceil = vop1(0x22, 0, V + 6); // v0 = ceil(v6)
+        let mov = vop1(0x01, 0, V + 6); // v0 = v6
+        let ceiled = binops(&emit_image_load_cs(&[rcp(0x2A), mul, ceil]));
+        let plain = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mov]));
+        let far = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mul, ceil]));
+        let iflag = binops(&emit_image_load_cs(&[rcp(0x2B), mul, ceil]));
+        assert!(ceiled >= plain + 20, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
+        assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
+        assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
     }
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
