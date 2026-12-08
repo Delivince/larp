@@ -1458,6 +1458,18 @@ impl Module {
         None
     }
 
+    /// Whether `v` is an `i32` (or narrower) int-to-float conversion, which is
+    /// always finite and never `-0.0` or subnormal (every non-zero value has `|v| >= 1.0`).
+    fn is_int_to_fp_no_neg_zero(&self, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::SiToFp | Cast::UiToFp, x) => {
+                self.int_bits(self.type_of(x)).is_some_and(|b| b <= 32)
+            }
+            _ => false,
+        }
+    }
+
     /// Folds a `v_mul_legacy_f32` zero-guard `select(z, +0.0, fmul(a, b))` to
     /// plain `fmul(a, b)` when every possible runtime input yields the exact
     /// same 32-bit IEEE-754 bit pattern under both FTZ=0 and FTZ=1 (including
@@ -1471,13 +1483,52 @@ impl Module {
         let pa = self.float_nonneg_info(a, DEPTH);
         let pb = self.float_nonneg_info(b, DEPTH);
         let safe = if single {
-            pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some()
+            (pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some())
+                || (self.is_int_to_fp_no_neg_zero(a) && self.is_pos_normal_f32_const(b))
         } else {
             (pa.nonneg_zero && pa.bound.is_some() && pb.nonneg_zero && pb.bound.is_some())
-                || (self.is_pos_normal_f32_const(a) && pb.nonneg_zero)
-                || (self.is_pos_normal_f32_const(b) && pa.nonneg_zero)
+                || (self.is_pos_normal_f32_const(a)
+                    && (pb.nonneg_zero || self.is_int_to_fp_no_neg_zero(b)))
+                || (self.is_pos_normal_f32_const(b)
+                    && (pa.nonneg_zero || self.is_int_to_fp_no_neg_zero(a)))
         };
         safe.then_some(f)
+    }
+
+    /// Strips low-16-bit bitwise modifications (`or`/`xor` with `< 65536`,
+    /// `and` with all high 16 bits set) that provably leave `v >> 16` unchanged.
+    pub(crate) fn page_base(&self, mut v: V) -> V {
+        for _ in 0..8 {
+            let V::Inst(i) = v else { break };
+            match self.insts[i as usize].op {
+                Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                    if self.int_k(b).is_some_and(|(bits, k)| bits == 32 && (k >> 16) == 0) {
+                        v = a;
+                    } else if self.int_k(a).is_some_and(|(bits, k)| bits == 32 && (k >> 16) == 0) {
+                        v = b;
+                    } else {
+                        break;
+                    }
+                }
+                Op::Bin(Bin::And, a, b) => {
+                    if self
+                        .int_k(b)
+                        .is_some_and(|(bits, k)| bits == 32 && (k >> 16) == 0xFFFF)
+                    {
+                        v = a;
+                    } else if self
+                        .int_k(a)
+                        .is_some_and(|(bits, k)| bits == 32 && (k >> 16) == 0xFFFF)
+                    {
+                        v = b;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        v
     }
 
     fn int_bits(&self, ty: Ty) -> Option<u32> {
@@ -1701,6 +1752,31 @@ impl Module {
                         }
                         None
                     }
+                    Bin::Xor => {
+                        let (x, m) = match (ka, kb) {
+                            (None, Some(m)) => (a, m),
+                            (Some(m), None) => (b, m),
+                            _ => return None,
+                        };
+                        let V::Inst(j) = x else { return None };
+                        if let Op::Bin(Bin::Xor, u, v) = self.insts[j as usize].op {
+                            let pair = match (self.int_k(u), self.int_k(v)) {
+                                (None, Some((_, k2))) => Some((u, k2)),
+                                (Some((_, k2)), None) => Some((v, k2)),
+                                _ => None,
+                            };
+                            if let Some((z, k2)) = pair {
+                                let c = (m ^ k2) & all;
+                                if c == 0 {
+                                    return Some(z);
+                                }
+                                let comb = self.k(ty, bits, c);
+                                self.insts[i as usize].op = Op::Bin(Bin::Xor, z, comb);
+                                *changed = true;
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             }
@@ -1817,11 +1893,29 @@ impl Module {
                 if t == f {
                     return Some(t);
                 }
-                if self.int_bits(ty) == Some(1)
-                    && self.int_k(t).is_some_and(|k| k.1 == 1)
-                    && self.int_k(f).is_some_and(|k| k.1 == 0)
-                {
-                    return Some(c);
+                if self.int_bits(ty) == Some(1) {
+                    let kt = self.int_k(t).map(|k| k.1);
+                    let kf = self.int_k(f).map(|k| k.1);
+                    match (kt, kf) {
+                        (Some(1), Some(0)) => return Some(c),
+                        (Some(0), Some(1)) => {
+                            let one = self.bool(true);
+                            self.insts[i as usize].op = Op::Bin(Bin::Xor, c, one);
+                            *changed = true;
+                            return None;
+                        }
+                        (Some(1), None) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
+                            *changed = true;
+                            return None;
+                        }
+                        (None, Some(0)) => {
+                            self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
+                            *changed = true;
+                            return None;
+                        }
+                        _ => {}
+                    }
                 }
                 if matches!(self.types[ty.0 as usize], TypeDef::Float)
                     && let Some(prod) = self.fold_legacy_mul_select(c, t, f)
@@ -8216,6 +8310,103 @@ mod bounds_fold_tests {
             .filter(|&&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::Xor, ..)))
             .count();
         assert_eq!(xors, 0, "`ptr ^ ptr` must fold to 0");
+        m.write();
+    }
+
+    #[test]
+    fn page_base_strips_low_16_bit_bitwise_ops_and_preserves_carries_and_high_bits() {
+        let (mut m, b, reads, writes, _bin32) = mk_kit();
+        let (k0, k1, k16, k48, k64k, k_align, k_hi_clear) = (
+            m.i32(0),
+            m.i32(1),
+            m.i32(16),
+            m.i32(48),
+            m.i32(0x1_0000),
+            m.i32(0xFFFF_FFFC),
+            m.i32(0x7FFF_FFFF),
+        );
+        let ptr = m.call(b, reads, vec![k0, k1]);
+        let or48 = m.bin(b, Bin::Or, ptr, k48);
+        let xor16 = m.bin(b, Bin::Xor, or48, k16);
+        let aligned = m.bin(b, Bin::And, xor16, k_align);
+        assert_eq!(m.page_base(or48), ptr);
+        assert_eq!(m.page_base(xor16), ptr);
+        assert_eq!(m.page_base(aligned), ptr);
+
+        // Negative controls: `Add` can carry across 64 KiB; `Or 0x10000` and `And 0x7FFF_FFFF` touch bits >= 16.
+        let add16 = m.bin(b, Bin::Add, ptr, k16);
+        let or64k = m.bin(b, Bin::Or, ptr, k64k);
+        let and_hi = m.bin(b, Bin::And, ptr, k_hi_clear);
+        assert_eq!(m.page_base(add16), add16);
+        assert_eq!(m.page_base(or64k), or64k);
+        assert_eq!(m.page_base(and_hi), and_hi);
+        m.call(b, writes, vec![aligned, add16]);
+        m.terminate(b, Term::Ret);
+        m.write();
+    }
+
+    #[test]
+    fn legacy_mul_folds_sitofp_times_pos_normal_const_and_rejects_neg_const() {
+        let (mut m, b, reads, writes, _bin32) = mk_kit();
+        let (i32t, f32t) = (m.int(32), m.float());
+        let (k0, k1) = (m.i32(0), m.i32(1));
+        let raw = m.call(b, reads, vec![k0, k1]);
+        let sf = m.cast(b, Cast::SiToFp, raw, f32t);
+        let zero_f = m.f32(0.0f32.to_bits());
+        let pos_k = m.f32(0.25f32.to_bits());
+        let neg_k = m.f32((-0.25f32).to_bits());
+
+        // Positive case: `0.25 * sitofp(raw)` with zero guard -> folds to plain `fmul`.
+        let p_mul = m.bin(b, Bin::Mul, pos_k, sf);
+        let p_z = m.cmp(b, pred::OEQ, sf, zero_f);
+        let p_sel = m.select(b, p_z, zero_f, p_mul);
+
+        // Negative control: `-0.25 * sitofp(raw)` -> `-0.25 * +0.0 == -0.0 != +0.0`, MUST keep select!
+        let n_mul = m.bin(b, Bin::Mul, neg_k, sf);
+        let n_z = m.cmp(b, pred::OEQ, sf, zero_f);
+        let n_sel = m.select(b, n_z, zero_f, n_mul);
+
+        let p_i = m.cast(b, Cast::Bitcast, p_sel, i32t);
+        let n_i = m.cast(b, Cast::Bitcast, n_sel, i32t);
+        m.call(b, writes, vec![p_i, n_i]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | REUSE | DEAD);
+        let selects = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects, 1, "pos_const*sitofp must fold, neg_const*sitofp must keep select");
+        m.write();
+    }
+
+    #[test]
+    fn i1_select_canonicalises_to_bool_ops_and_double_not_cancels() {
+        let (mut m, b, reads, writes, _bin32) = mk_kit();
+        let (k0, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
+        let (t, f) = (m.bool(true), m.bool(false));
+        let x = m.call(b, reads, vec![k0, k1]);
+        let y = m.call(b, reads, vec![k0, k2]);
+        let c1 = m.cmp(b, pred::NE, x, k0);
+        let c2 = m.cmp(b, pred::NE, y, k0);
+
+        let not1 = m.select(b, c1, f, t);
+        let not2 = m.select(b, not1, f, t); // == c1
+        let and_ab = m.select(b, not2, c2, f); // c1 & c2
+        let and_ba = m.select(b, c2, c1, f); // c2 & c1 -> CSEs with and_ab!
+        let out1 = m.select(b, and_ab, x, y);
+        let out2 = m.select(b, and_ba, x, y);
+        m.call(b, writes, vec![out1, out2]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | REUSE | DEAD);
+        let selects = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects, 1, "canonicalised `c1 & c2` and `c2 & c1` must CSE into a single select");
         m.write();
     }
 }

@@ -742,6 +742,11 @@ struct Lower<'a> {
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
     user_zero_loading: bool,
+    /// Dominating page-table lookups `(page_base(lo), hi, guard) -> (handle, start)`
+    /// valid at `self.cur` within the current IR block.
+    page_cache: HashMap<(V, V, Option<V>), (V, V)>,
+    /// Saved `page_cache` snapshots across nested `begin_guarded` / `end_guarded`.
+    page_cache_guarded: Vec<HashMap<(V, V, Option<V>), (V, V)>>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -831,6 +836,8 @@ struct Span {
     /// What the loads wrote, with what a wave that did not run them holds instead: the
     /// register's old value for a VGPR (its lanes keep it), zero for a scalar.
     written: Vec<(Value, V)>,
+    /// Snapshot of `Lower::page_cache` before entering the conditional span.
+    saved_pages: HashMap<(V, V, Option<V>), (V, V)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -3191,6 +3198,8 @@ impl<'a> Lower<'a> {
             ray_queries: HashMap::new(),
             user_zero: None,
             user_zero_loading: false,
+            page_cache: HashMap::new(),
+            page_cache_guarded: Vec::new(),
         }
     }
 
@@ -3818,6 +3827,8 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.page_cache.clear();
+            self.page_cache_guarded.clear();
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -4488,6 +4499,18 @@ impl<'a> Lower<'a> {
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let page_lo = self.s.m.page_base(lo);
+        if let Some(&(h, start)) = self
+            .page_cache
+            .get(&(page_lo, hi, None))
+            .or_else(|| guard.and_then(|_| self.page_cache.get(&(page_lo, hi, guard))))
+        {
+            let c = self.cur;
+            let k64k = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 1);
+            let within = self.s.m.bin(c, Bin::And, lo, k64k);
+            let byte = self.s.m.bin(c, Bin::Add, start, within);
+            return (h, byte);
+        }
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -4551,6 +4574,7 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        self.page_cache.insert((page_lo, hi, guard), (h, start));
         let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -4582,12 +4606,14 @@ impl<'a> Lower<'a> {
         let last_start = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 4 * u32::from(count));
         let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
         self.s.m.terminate(c, Term::CondBr(fits, fast, split));
+        let saved_pages = self.page_cache.clone();
 
         self.cur = fast;
         let words = access(self, handle, byte, 0..count);
         let mut paths = vec![(self.cur, words)];
         self.s.m.terminate(self.cur, Term::Br(join));
 
+        self.page_cache = saved_pages.clone();
         self.cur = split;
         // The last dword is on the second page. Keep the high word from
         // the full addition and clear the offset to address its start.
@@ -4618,6 +4644,7 @@ impl<'a> Lower<'a> {
             }
         }
 
+        self.page_cache = saved_pages;
         self.cur = join;
         (0..paths[0].1.len())
             .map(|k| {
@@ -6146,7 +6173,12 @@ impl<'a> Lower<'a> {
         }
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(live, then, join));
-        self.span = Some(Span { head: self.cur, join, written: Vec::new() });
+        self.span = Some(Span {
+            head: self.cur,
+            join,
+            written: Vec::new(),
+            saved_pages: self.page_cache.clone(),
+        });
         self.cur = then;
     }
 
@@ -6154,6 +6186,7 @@ impl<'a> Lower<'a> {
     /// loaded or what a wave that skipped them holds.
     fn close_span(&mut self) {
         let Some(span) = self.span.take() else { return };
+        self.page_cache = span.saved_pages;
         let tail = self.cur;
         self.s.m.terminate(tail, Term::Br(span.join));
         self.cur = span.join;
@@ -6503,6 +6536,7 @@ impl<'a> Lower<'a> {
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
         let g = guard?;
+        self.page_cache_guarded.push(self.page_cache.clone());
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
@@ -6515,6 +6549,9 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        if let Some(saved) = self.page_cache_guarded.pop() {
+            self.page_cache = saved;
+        }
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
