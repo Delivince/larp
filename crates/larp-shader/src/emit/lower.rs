@@ -15512,8 +15512,12 @@ const RCP_CARRIERS: &[&str] = &[
     "v_fmac_f32",
     "v_fmac_legacy_f32",
     "v_mad_f32",
+    "v_madak_f32",
+    "v_madmk_f32",
     "v_mad_legacy_f32",
     "v_fma_f32",
+    "v_fmaak_f32",
+    "v_fmamk_f32",
     "v_fma_legacy_f32",
     "v_add_f32",
     "v_sub_f32",
@@ -15861,9 +15865,13 @@ mod int_image_load_tests {
         let plain = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mov]));
         let far = binops(&emit_image_load_cs(&[rcp(0x2A), mul, mul, ceil]));
         let iflag = binops(&emit_image_load_cs(&[rcp(0x2B), mul, ceil]));
+        // v6 = v6 * v2 + 0.5 (the literal follows the instruction)
+        let madak = vop2(0x21, 6, 2, V + 6);
+        let madak = binops(&emit_image_load_cs(&[rcp(0x2A), madak, 0x3F00_0000, ceil]));
         assert!(ceiled >= plain + 20, "ceil(x * rcp(y)): {ceiled} vs {plain} binops");
         assert!(far <= plain + 2, "two multiplies before the ceil: {far} vs {plain}");
         assert!(iflag <= plain + 2, "v_rcp_iflag_f32: {iflag} vs {plain}");
+        assert!(madak >= plain + 20, "ceil(x * rcp(y) + k): {madak} vs {plain}");
     }
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
