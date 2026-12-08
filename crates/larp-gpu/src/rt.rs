@@ -5951,7 +5951,6 @@ mod live_parts_tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn effective_flags_overrides_tlas_and_dynamic_blas_only_when_enabled() {
         use super::{
             ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
