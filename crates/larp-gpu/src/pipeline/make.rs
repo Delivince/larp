@@ -586,6 +586,15 @@ impl SystemCommit {
     fn headroom(&self) -> u64 {
         self.limit.saturating_sub(self.used)
     }
+}
+
+/// Windows' commit headroom (limit less charge) in bytes, `None` when it
+/// cannot be read (`crate::shader_warm` waits on it).
+pub(crate) fn commit_headroom() -> Option<u64> {
+    SystemCommit::sample().map(|c| c.headroom())
+}
+
+impl SystemCommit {
 
     fn report(&self, threshold: u64, phase: &str) {
         let used_mib = self.used >> 20;
@@ -1419,6 +1428,9 @@ fn note_hold_ended() {
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
+    // The archive's shaders the list does not name, translated beside play
+    // from now on (once; `crate::shader_warm`).
+    crate::shader_warm::start();
 }
 
 /// Called when the detour of the title's render-phase build is placed.
@@ -1967,7 +1979,7 @@ fn worker_count() -> (usize, usize) {
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,

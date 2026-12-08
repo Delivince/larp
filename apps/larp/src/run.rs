@@ -45,6 +45,10 @@ pub fn run(
     ));
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    // Every shader of the title's archive, translated once it has its input.
+    if let Some(dir) = exe.parent() {
+        larp_hle::modules::d3d12x::shader_warm::use_archive(dir.join("shaders.rpf"), cfg.cache_subdir("shader-warm")?);
+    }
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.

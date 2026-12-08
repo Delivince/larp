@@ -27,6 +27,11 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// The record's packed bytes: a measure of its program's size.
+    pub fn packed_len(&self) -> usize {
+        self.packed.len()
+    }
+
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut state = zlib_rs::Inflate::new(false, 15);
