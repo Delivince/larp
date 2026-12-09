@@ -401,6 +401,11 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// The host list and target set `targets_viewed` last emitted, so a
+    /// redundant set of the same targets on the same list emits no second
+    /// `OMSetRenderTargets`. Forgotten in `clear`/`set_again` (a new or
+    /// foreign-touched list has nothing standing).
+    targets_emitted: (u64, Vec<u64>, u64),
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
@@ -505,6 +510,13 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
+    /// What `input_vertex`/`input_index` last emitted (`IASet*` views) and
+    /// on which host list: a re-record whose resolved views are these on
+    /// the same list emits nothing ([`State::input_buffers`]). Forgotten
+    /// wherever the list's input state stops standing (clear, set_again,
+    /// the rectangle expansion, tables_done).
+    sent_vertex: (u64, Vec<(u64, u32, u32)>),
+    sent_index: (u64, Option<(u64, u32)>),
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -545,6 +557,20 @@ unsafe impl Send for KeptUnk {}
 /// found at (as [`Memo`] keeps its answers), and the pipeline's vertex slots
 /// (0 for the index buffer).
 type InputKey = ((u64, u64), u64, u64, u32);
+
+/// Whether the vertex views `views[..count]` are the ones `sent` holds
+/// for host list `list_id`: every view's (address, size, stride) equal.
+/// A count of none holds nothing to emit.
+fn vertex_views_same(sent: &(u64, Vec<(u64, u32, u32)>), list_id: u64, views: &[D3D12_VERTEX_BUFFER_VIEW], count: usize) -> bool {
+    sent.0 == list_id
+        && sent.1.len() == count
+        && sent.1.iter().zip(&views[..count]).all(|(&(a, s, t), v)| a == v.BufferLocation && s == v.SizeInBytes && t == v.StrideInBytes)
+}
+
+/// Whether the index view is the one `sent` holds for host list `list_id`.
+fn index_view_same(sent: &(u64, Option<(u64, u32)>), list_id: u64, address: u64, format: u32) -> bool {
+    sent.0 == list_id && sent.1 == Some((address, format))
+}
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
@@ -875,6 +901,8 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.sent_vertex = (0, Vec::new());
+        self.sent_index = (0, None);
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
@@ -2445,23 +2473,25 @@ impl Sent {
     }
 
     /// Update the same per-list state used by begin and forget, returning
-    /// the word range the caller must write at this bind point.
-    fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
+    /// the word runs the caller must write at this bind point
+    /// ([`constant_runs`]): empty when the list has the block already.
+    fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> Vec<std::ops::Range<usize>> {
         let had = self.at(compute, param);
         let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
-        let range = constant_span(previous, values);
-        if range.is_empty() {
-            return range;
+        let runs = constant_runs(previous, values);
+        if runs.is_empty() {
+            return runs;
         }
         had.kind = Arg::Constants as u8;
-        let changed = &values[range.clone()];
         if had.words.len() == values.len() {
-            had.words[range.clone()].copy_from_slice(changed);
+            for run in &runs {
+                had.words[run.clone()].copy_from_slice(&values[run.clone()]);
+            }
         } else {
             had.words.clear();
             had.words.extend_from_slice(values);
         }
-        range
+        runs
     }
 
     /// Sets the constants `values`, the whole of root parameter `param`,
@@ -2472,28 +2502,80 @@ impl Sent {
     /// the parameter.
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
-        let range = self.update_constants(compute, param, values);
-        if range.is_empty() {
+        let runs = self.update_constants(compute, param, values);
+        if runs.is_empty() {
             add(N::RootConstantsSame, 1);
             return;
         }
-        let changed = &values[range.clone()];
-        add(N::RootConstants, 1);
-        let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
-        // SAFETY: the caller covers the parameter. Words outside the span are
-        // already set on this list for this signature and bind point.
+        let sent: usize = runs.iter().map(|r| r.len()).sum();
+        let span = runs.first().unwrap().start..runs.last().unwrap().end;
+        add(N::RootConstants, runs.len() as u64);
+        add(N::RootConstantDwords, sent as u64);
+        add(N::RootConstantGapDwords, (span.len() - sent) as u64);
+        // SAFETY: the caller covers the parameter. Words outside the runs
+        // are already set on this list for this signature and bind point:
+        // a gap word was compared equal above, and every word before the
+        // first or after the last run was equal or outside the span.
         unsafe {
-            if compute {
-                l.SetComputeRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
-            } else {
-                l.SetGraphicsRoot32BitConstants(param, count, changed.as_ptr().cast(), offset);
+            for run in &runs {
+                let changed = &values[run.clone()];
+                if compute {
+                    list.list.SetComputeRoot32BitConstants(param, changed.len() as u32, changed.as_ptr().cast(), run.start as u32);
+                } else {
+                    list.list.SetGraphicsRoot32BitConstants(param, changed.len() as u32, changed.as_ptr().cast(), run.start as u32);
+                }
             }
         }
     }
 }
 
-// D3D12 preserves untouched root constants. Keep one call even when
-// unchanged words separate the first and last changed word.
+/// An unchanged run inside a changed span at least this long is left
+/// out of the send: splitting it out saves its dwords from the command
+/// buffer (and the driver's copy of them) for one extra
+/// `Set*Root32BitConstants` packet. Shorter gaps ride along in the run
+/// between the changed words around them, as one call.
+const CONSTANT_GAP_MIN: usize = 4;
+
+/// The runs of `new` a bind must write so the host list holds `new`
+/// where it held `old`: the changed words of [`constant_span`], split
+/// at unchanged gaps of at least [`CONSTANT_GAP_MIN`]. No run for equal
+/// blocks; the whole block for none or a length change. Words outside
+/// the runs are already the list's (D3D12 preserves untouched root
+/// constants), so writing exactly the runs leaves the same state as
+/// writing the span whole.
+fn constant_runs(old: Option<&[u32]>, new: &[u32]) -> Vec<std::ops::Range<usize>> {
+    let span = constant_span(old, new);
+    if span.is_empty() {
+        return Vec::new();
+    }
+    let Some(old) = old.filter(|v| v.len() == new.len()) else {
+        return vec![span];
+    };
+    let mut runs = Vec::new();
+    let mut open: Option<std::ops::Range<usize>> = None;
+    for i in span {
+        if old[i] == new[i] {
+            continue;
+        }
+        match &mut open {
+            // A run opens at the first changed word and extends past
+            // the unchanged words it rides to the next changed one,
+            // unless the gap between them is worth a call of its own.
+            None => open = Some(i..i + 1),
+            Some(r) if i - r.end >= CONSTANT_GAP_MIN => {
+                runs.push(std::mem::replace(r, i..i + 1));
+            }
+            Some(r) => r.end = i + 1,
+        }
+    }
+    if let Some(r) = open {
+        runs.push(r);
+    }
+    runs
+}
+
+// D3D12 preserves untouched root constants. [`constant_runs`] sends the
+// changed words of this span, split at wide unchanged gaps.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
     let Some(old) = old.filter(|v| v.len() == new.len()) else {
         return 0..new.len();
@@ -2670,7 +2752,8 @@ mod names_the_same_tests {
 
 #[cfg(test)]
 mod constant_span_tests {
-    use super::{State, constant_span};
+    use super::{State, constant_runs, constant_span, index_view_same, vertex_views_same, CONSTANT_GAP_MIN};
+    use windows::Win32::Graphics::Direct3D12::D3D12_VERTEX_BUFFER_VIEW;
 
     #[test]
     fn root_changes_and_list_reset_invalidate_cached_words() {
@@ -2681,34 +2764,34 @@ mod constant_span_tests {
         // invalidation operations and range selection on both bind points.
         state.bind_root_if_changed(false, 1, || {});
         state.bind_root_if_changed(true, 1, || {});
-        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
-        assert_eq!(state.sent.update_constants(false, 1, &a), 0..4);
-        assert_eq!(state.sent.update_constants(true, 0, &a), 0..4);
+        assert_eq!(state.sent.update_constants(false, 0, &a), vec![0..4]);
+        assert_eq!(state.sent.update_constants(false, 1, &a), vec![0..4]);
+        assert_eq!(state.sent.update_constants(true, 0, &a), vec![0..4]);
         state.bind_root_if_changed(false, 1, || panic!("same signature rebound"));
-        assert_eq!(state.sent.update_constants(false, 0, &b), 1..2);
-        assert_eq!(state.sent.update_constants(false, 0, &b), 0..0);
+        assert_eq!(state.sent.update_constants(false, 0, &b), vec![1..2]);
+        assert!(state.sent.update_constants(false, 0, &b).is_empty());
 
         // An isolated word write invalidates just its parameter.
         state.sent.forget(false, 0);
-        assert_eq!(state.sent.update_constants(false, 0, &b), 0..4);
-        assert_eq!(state.sent.update_constants(false, 1, &a), 0..0);
+        assert_eq!(state.sent.update_constants(false, 0, &b), vec![0..4]);
+        assert!(state.sent.update_constants(false, 1, &a).is_empty());
 
         // A graphics signature change leaves the compute arguments intact.
         state.bind_root_if_changed(false, 2, || {});
-        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
-        assert_eq!(state.sent.update_constants(false, 1, &a), 0..4);
-        assert_eq!(state.sent.update_constants(true, 0, &b), 1..2);
+        assert_eq!(state.sent.update_constants(false, 0, &a), vec![0..4]);
+        assert_eq!(state.sent.update_constants(false, 1, &a), vec![0..4]);
+        assert_eq!(state.sent.update_constants(true, 0, &b), vec![1..2]);
         state.host_compute_lost();
         state.bind_root_if_changed(true, 1, || {});
-        assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
-        assert_eq!(state.sent.update_constants(false, 0, &a), 0..0);
+        assert_eq!(state.sent.update_constants(true, 0, &b), vec![0..4]);
+        assert!(state.sent.update_constants(false, 0, &a).is_empty());
 
         // Reset and reuse the same list, signatures and values.
         state.reset(std::ptr::null());
         state.bind_root_if_changed(false, 2, || {});
         state.bind_root_if_changed(true, 1, || {});
-        assert_eq!(state.sent.update_constants(false, 0, &a), 0..4);
-        assert_eq!(state.sent.update_constants(true, 0, &b), 0..4);
+        assert_eq!(state.sent.update_constants(false, 0, &a), vec![0..4]);
+        assert_eq!(state.sent.update_constants(true, 0, &b), vec![0..4]);
     }
 
     #[test]
@@ -2720,6 +2803,169 @@ mod constant_span_tests {
         assert_eq!(constant_span(Some(&a), &a), 0..0);
         assert_eq!(constant_span(Some(&a), &b), 1..4);
     }
+    #[test]
+    fn constant_runs_split_only_wide_unchanged_gaps() {
+        // Changed words at both ends, a wide unchanged middle: two runs,
+        // the middle (CONSTANT_GAP_MIN words or more) left out.
+        let old = [1u32, 2, 3, 4, 5, 6, 7, 8, 9];
+        let mut new = old;
+        new[0] = 10;
+        new[8] = 90;
+        assert_eq!(constant_runs(Some(&old), &new), vec![0..1, 8..9]);
+        // A narrow unchanged gap rides along in one run.
+        let old = [1u32, 2, 3, 4, 5];
+        let mut new = old;
+        new[0] = 10;
+        new[2] = 30;
+        assert_eq!(constant_runs(Some(&old), &new), vec![0..3]);
+        // Exactly the threshold splits; one short does not.
+        let gap = CONSTANT_GAP_MIN;
+        let old = vec![7u32; gap + 2];
+        let mut new = old.clone();
+        new[0] = 1;
+        new[gap + 1] = 2;
+        assert_eq!(constant_runs(Some(&old), &new), vec![0..1, gap + 1..gap + 2]);
+        let old = vec![7u32; gap + 1];
+        let mut new = old.clone();
+        new[0] = 1;
+        new[gap] = 2;
+        assert_eq!(constant_runs(Some(&old), &new), vec![0..gap + 1]);
+        // Equal blocks send nothing; unknown or resized blocks send whole.
+        assert!(constant_runs(Some(&old), &old.clone()).is_empty());
+        assert_eq!(constant_runs(None, &old), vec![0..old.len()]);
+        assert_eq!(constant_runs(Some(&old[..2]), &old), vec![0..old.len()]);
+        assert!(constant_runs(None, &[]).is_empty());
+        // Three changed clusters make three runs.
+        let old = [0u32; 12];
+        let mut new = old;
+        new[0] = 1;
+        new[5] = 5;
+        new[11] = 11;
+        assert_eq!(constant_runs(Some(&old), &new), vec![0..1, 5..6, 11..12]);
+    }
+
+    #[test]
+    fn constant_runs_reconstruct_every_word() {
+        // Applying only the runs to the old block yields the new block,
+        // for random sparse changes (what `Sent::update_constants` does).
+        let mut seed = 99u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for len in 0..=48usize {
+            for _ in 0..200 {
+                let old: Vec<u32> = (0..len).map(|_| next() % 4).collect();
+                let mut new = old.clone();
+                for w in new.iter_mut() {
+                    if next() % 3 == 0 {
+                        *w = next();
+                    }
+                }
+                let unknown = next() % 7 == 0;
+                let runs = constant_runs((!unknown).then_some(old.as_slice()), &new);
+                if unknown {
+                    assert_eq!(runs, if len == 0 { vec![] } else { vec![0..len] });
+                }
+                let mut applied = old.clone();
+                for r in &runs {
+                    assert!(!r.is_empty() && r.end <= len);
+                    applied[r.clone()].copy_from_slice(&new[r.clone()]);
+                }
+                if unknown {
+                    applied = new.clone();
+                }
+                assert_eq!(applied, new, "len {len}");
+                // Runs never cover an unchanged word of a known block
+                // unless it rides a gap shorter than the threshold
+                // between two changed words.
+                if !unknown {
+                    for r in &runs {
+                        assert_ne!(old[r.start], new[r.start], "run opens on a changed word");
+                        assert_ne!(old[r.end - 1], new[r.end - 1], "run closes on a changed word");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sent_runs_survive_signature_and_list_invalidation() {
+        // The split send leaves the same tracked words as the span send:
+        // a second identical block sends nothing, a wide-gap change
+        // splits again, and forget/signature/list resets resend whole.
+        let mut state = State::default();
+        let a = [1u32, 2, 3, 4, 5, 6, 7, 8, 9];
+        let mut b = a;
+        b[0] = 10;
+        b[8] = 90;
+        state.bind_root_if_changed(false, 1, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &a), vec![0..9]);
+        assert_eq!(state.sent.update_constants(false, 0, &b), vec![0..1, 8..9]);
+        assert!(state.sent.update_constants(false, 0, &b).is_empty());
+        // Back again: the gaps are the same words, still split.
+        assert_eq!(state.sent.update_constants(false, 0, &a), vec![0..1, 8..9]);
+        // Forget (an isolated dword write) resends the block whole.
+        state.sent.forget(false, 0);
+        assert_eq!(state.sent.update_constants(false, 0, &a), vec![0..9]);
+        // A signature change forgets the block; compute keeps its own.
+        assert_eq!(state.sent.update_constants(true, 0, &a), vec![0..9]);
+        state.bind_root_if_changed(false, 2, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &b), vec![0..9]);
+        assert!(state.sent.update_constants(true, 0, &a).is_empty());
+        // List reset (clear) forgets both bind points.
+        state.reset(std::ptr::null());
+        state.bind_root_if_changed(false, 2, || {});
+        state.bind_root_if_changed(true, 1, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &b), vec![0..9]);
+        assert_eq!(state.sent.update_constants(true, 0, &a), vec![0..9]);
+    }
+
+    #[test]
+    fn target_emission_resets_with_list_and_clear() {
+        // `targets_viewed` itself needs a host list to run; what its
+        // dedupe rests on is the emission record: forgotten when the
+        // list stops standing (`set_again`) and when the state clears,
+        // so the next set on a new list always emits.
+        let mut state = State::default();
+        state.target_handles = vec![1, 2];
+        state.depth_handle = 3;
+        state.targets_emitted = (42, state.target_handles.clone(), 3);
+        // `clear` forgets it, and a fresh state with the same handles
+        // has nothing emitted. `set_again` forgets it first thing too
+        // (its resets run even on a compute list, which returns right
+        // after), so a continued or foreign-touched list re-emits.
+        state.clear();
+        assert_eq!(state.targets_emitted, (0, Vec::new(), 0));
+        let fresh = State::default();
+        assert_eq!(fresh.targets_emitted, (0, Vec::new(), 0));
+    }
+
+    #[test]
+    fn ia_views_compare_by_list_and_every_field() {
+        let view = |a: u64, s: u32, t: u32| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: a, SizeInBytes: s, StrideInBytes: t };
+        let views = [view(0x1000, 256, 32), view(0x2000, 512, 16)];
+        let sent = (7u64, vec![(0x1000, 256, 32), (0x2000, 512, 16)]);
+        assert!(vertex_views_same(&sent, 7, &views, 2));
+        // Another list, another count, any field: not the same.
+        assert!(!vertex_views_same(&sent, 8, &views, 2));
+        assert!(!vertex_views_same(&sent, 7, &views, 1));
+        assert!(!vertex_views_same(&sent, 7, &views, 0));
+        let mut other = views;
+        other[1].StrideInBytes = 32;
+        assert!(!vertex_views_same(&sent, 7, &other, 2));
+        other[1].StrideInBytes = 16;
+        other[0].SizeInBytes = 255;
+        assert!(!vertex_views_same(&sent, 7, &other, 2));
+        // Nothing sent yet on list 7.
+        assert!(!vertex_views_same(&(0, Vec::new()), 7, &views, 2));
+        assert!(index_view_same(&(7, Some((0x3000, 71))), 7, 0x3000, 71));
+        assert!(!index_view_same(&(7, Some((0x3000, 71))), 8, 0x3000, 71));
+        assert!(!index_view_same(&(7, Some((0x3000, 71))), 7, 0x3000, 72));
+        assert!(!index_view_same(&(7, Some((0x3000, 71))), 7, 0x4000, 71));
+        assert!(!index_view_same(&(0, None), 7, 0x3000, 71));
+    }
+
     #[test]
     fn changing_constants_reconstruct_every_word() {
         let mut seed = 23u64;
@@ -2856,6 +3102,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            targets_emitted,
             viewports,
             scissors,
             hud_scissors,
@@ -2894,6 +3141,8 @@ impl State {
             direct,
             input_vertex,
             input_index,
+            sent_vertex,
+            sent_index,
             input_copies,
             recycled_clean,
             rt_heap_ok,
@@ -2927,6 +3176,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *targets_emitted = (0, Vec::new(), 0);
         viewports.reuse();
         scissors.reuse();
         hud_scissors.reuse();
@@ -2976,6 +3226,8 @@ impl State {
         direct.at.clear();
         *input_vertex = None;
         *input_index = None;
+        *sent_vertex = (0, Vec::new());
+        *sent_index = (0, None);
         input_copies.reuse();
         *recycled_clean = false;
         *rt_heap_ok = (0, 0);
@@ -3259,6 +3511,7 @@ impl State {
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         self.input_vertex = None;
+        self.sent_vertex = (0, Vec::new());
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 *slot = *v;
@@ -3268,6 +3521,7 @@ impl State {
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         self.input_vertex = None;
+        self.sent_vertex = (0, Vec::new());
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
             *slot = VertexView::default();
         }
@@ -3275,6 +3529,7 @@ impl State {
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         self.input_index = None;
+        self.sent_index = (0, None);
         self.index = view.copied().unwrap_or_default();
     }
 
@@ -3307,6 +3562,19 @@ impl State {
     /// The targets the title set last, set on `list`: host views of the
     /// views its handles named then.
     fn targets_viewed(&mut self, list: &HostList) {
+        // The same targets on the same list stand already: nothing to
+        // emit again. The noted state below is rebuilt from these
+        // handles either way, and `set_again`/
+        // `clear` forget the emission, so a new or foreign-touched list
+        // always re-emits. Compute lists record no OMSet at all (below),
+        // so they neither take nor leave an emission.
+        if !list.is_compute()
+            && self.targets_emitted.0 == list.id()
+            && self.targets_emitted.1 == self.target_handles
+            && self.targets_emitted.2 == self.depth_handle
+        {
+            return;
+        }
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -3363,6 +3631,7 @@ impl State {
                     dsv.as_ref().map(std::ptr::from_ref),
                 )
             };
+            self.targets_emitted = (list.id(), self.target_handles.clone(), self.depth_handle);
         }
         self.scratch.rtvs = rtvs;
     }
@@ -3499,11 +3768,14 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.targets_emitted = (0, Vec::new(), 0);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.sent_vertex = (0, Vec::new());
+        self.sent_index = (0, None);
         if list.is_compute() {
             return;
         }
@@ -3788,10 +4060,22 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
+            // `refresh` above still ran: only the emit is left out when
+            // the resolved views are the list's already (same host list).
+            if count > 0 && vertex_views_same(&self.sent_vertex, list.id(), &views, count) {
+                crate::tablefill::add(crate::tablefill::N::IaVertexSame, 1);
+            } else {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe {
+                    if count > 0 {
+                        l.IASetVertexBuffers(0, Some(&views[..count]));
+                    }
+                }
                 if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                    self.sent_vertex = (
+                        list.id(),
+                        views[..count].iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)).collect(),
+                    );
                 }
             }
             if whole {
@@ -3811,8 +4095,13 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if index_view_same(&self.sent_index, list.id(), view.BufferLocation, v.format) {
+                crate::tablefill::add(crate::tablefill::N::IaIndexSame, 1);
+            } else {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.sent_index = (list.id(), Some((view.BufferLocation, v.format)));
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -7363,6 +7652,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.sent_vertex = (0, Vec::new());
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
