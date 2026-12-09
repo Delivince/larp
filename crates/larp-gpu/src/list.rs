@@ -2254,6 +2254,10 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    // Wave 5B facit: which (flags, control) the title actually sends
+    // here (vt+0x420) -- counted in flushstat while CARD_TIMES is on;
+    // the FULL below still ignores them, whatever they ask for.
+    crate::flushstat::note_sync(flags, control, _address != 0);
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

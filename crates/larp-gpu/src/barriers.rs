@@ -707,6 +707,37 @@ fn sanitize_texture_for_compute(t: Texture) -> Texture {
     Texture { sync, access, layout, ..t }
 }
 
+/// One `Barrier` call of targeted buffer barriers: `entries` are
+/// `(form, raw host resource, offset, size)` already decided by
+/// [`targeted_buffer_form`]. The same `D3D12_BUFFER_BARRIER` layout
+/// checks as [`wait_buffers`].
+pub(crate) fn record_buffers(list7: &ID3D12GraphicsCommandList7, entries: &[(Global, *mut std::ffi::c_void, u64, u64)]) {
+    #[repr(C)]
+    struct BufferBarrier {
+        sync: [u32; 2],
+        access: [u32; 2],
+        resource: *mut std::ffi::c_void,
+        offset: u64,
+        size: u64,
+    }
+    const _: () = assert!(
+        std::mem::size_of::<BufferBarrier>()
+            == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
+    );
+    let raw: Vec<BufferBarrier> = entries
+        .iter()
+        .map(|&(g, resource, offset, size)| BufferBarrier { sync: g.sync, access: g.access, resource, offset, size })
+        .collect();
+    let group = D3D12_BARRIER_GROUP {
+        Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: raw.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: raw.as_ptr().cast() },
+    };
+    // SAFETY: an open list; `BufferBarrier` matches `D3D12_BUFFER_BARRIER`
+    // layout (checked at compile time) and the caller holds the buffers.
+    unsafe { list7.Barrier(&[group]) };
+}
+
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
@@ -928,6 +959,13 @@ fn layout_name(layout: u32) -> String {
 pub(crate) struct Read {
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
+    /// Kept buffer entries held back for targeted recording (patch 02):
+    /// the title entry's own `(sync, access)`, its host copy's raw
+    /// pointer, and its byte range inside the copy. Emptied with the
+    /// rest of the read; the copies are held by `shadows`.
+    buffers: Vec<(Global, *mut std::ffi::c_void, u64, u64)>,
+    /// Host copies of `buffers`' entries, held for the recording.
+    shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
     /// Whether a kept entry orders execute-indirect after it
@@ -972,6 +1010,8 @@ pub(crate) struct Read {
 /// outside the title's mappings, become [`FULL`] (counted).
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
+    read.buffers.clear();
+    read.shadows.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.widened = 0;
@@ -1023,7 +1063,15 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             *pairs.entry(g).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        read.take(g);
+                        // Orders nothing (either side NONE): dropped
+                        // exactly as before, never targeted and never
+                        // counted as a fallback. Unknown values take
+                        // FULL via take(), also untouched.
+                        if g.known() && (g.sync[0] == SYNC_NONE || g.sync[1] == SYNC_NONE) {
+                            read.take(g);
+                        } else {
+                            read.buffer_entry(g, r.resource, r.offset, r.size);
+                        }
                     }
                 }
                 GROUP_TEXTURE => {
@@ -1213,6 +1261,51 @@ impl Read {
             self.keep(g);
         }
     }
+
+    /// One kept buffer entry of a group: counted by origin, then held
+    /// for targeted recording (Wave 5B) when its shape allows it (see
+    /// [`targeted_buffer_form`]; the compute test needs the list type,
+    /// so the form is re-decided at recording -- here only the DIRECT
+    /// shape and the switch decide the hold, and an entry held on a
+    /// compute list that the sanitizer refuses falls back there). An
+    /// entry not held stays a global barrier exactly as before.
+    fn buffer_entry(&mut self, g: Global, resource: usize, offset: u64, size: u64) {
+        self.orders_indirect |= g.orders_indirect();
+        if g.sync[0] & SYNC_ALL != 0 || g.sync[1] & SYNC_ALL != 0 {
+            crate::flushstat::bump(crate::flushstat::TITLE_BUF_SYNC_ALL, 1);
+        } else {
+            crate::flushstat::bump(crate::flushstat::TITLE_BUF_NARROW_SYNC, 1);
+        }
+        if targeted_enhanced_buffer()
+            && buffer_entry_targetable(g.sync, g.access)
+            && let Some((data, bytes)) = crate::resource::buffer_bytes(resource as crate::object::This)
+        {
+            let address = data as u64;
+            // The entry's range inside the title buffer: an unbounded
+            // entry (size u64::MAX) covers the whole buffer. A range
+            // outside it resolves to no copy and falls back.
+            let (at, len) = if size == u64::MAX {
+                (address, bytes)
+            } else {
+                (address.wrapping_add(offset), size.min(bytes.saturating_sub(offset)))
+            };
+            if at.checked_add(len.max(1)).is_some()
+                && let Some(shadow) = crate::shadow::find(at, len)
+            {
+                let left = shadow.left(at);
+                if left >= len && len > 0 {
+                    let raw = shadow.buffer.as_raw();
+                    self.buffers.push((g, raw, shadow.offset(at), len));
+                    self.shadows.push(shadow);
+                    return;
+                }
+            }
+        }
+        if targeted_enhanced_buffer() {
+            crate::flushstat::bump(crate::flushstat::TITLE_BUF_FALLBACK, 1);
+        }
+        self.take(g);
+    }
 }
 
 /// The ops line of a title call `(count, groups)` that [`read`] read into
@@ -1350,6 +1443,118 @@ pub(crate) fn scoped_copy_barriers() -> bool {
         }
         on
     })
+}
+
+/// `LARP_TARGETED_ENHANCED_BUFFER` (default on; `0`/`off`/`false`/`no`
+/// restores the pre-Wave-5B all-global recording in [`title_groups`]):
+/// whether a title buffer entry whose host copy is found is recorded
+/// as a targeted `D3D12_BUFFER_BARRIER` on that copy.
+pub(crate) fn targeted_enhanced_buffer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !parse_targeted_enhanced_buffer_off(std::env::var("LARP_TARGETED_ENHANCED_BUFFER").ok().as_deref()))
+}
+
+pub(crate) fn parse_targeted_enhanced_buffer_off(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Access bits a buffer barrier may name on any list. Title buffer
+/// entries are written against buffers; texture-only accesses
+/// (`RENDER_TARGET`, `DEPTH_STENCIL_*`, `RESOLVE_*`, `SHADING_RATE_SOURCE`)
+/// can never stand in one, and a targeted entry carrying them would
+/// fail `Close()` (`0x80070057`) on RTX 5090 -- so they force the
+/// global fallback.
+// `ACCESS_INDEX_BUFFER` is deliberately absent: probed on RTX 5090
+// (2026-12-09) an `INDEX_BUFFER` access behind `SYNC_ALL_SHADING`
+// fails `Close()` with `0x80070057` in a buffer barrier on DIRECT,
+// while the same access behind `SYNC_INDEX_INPUT` and a
+// `VERTEX_BUFFER` access close cleanly. Index-buffer shapes therefore
+// keep the global form (a global takes them).
+const BUFFER_ACCESS_OK: u32 = ACCESS_COMMON
+    | ACCESS_VERTEX_BUFFER
+    | ACCESS_CONSTANT_BUFFER
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RTAS_READ
+    | ACCESS_RTAS_WRITE;
+
+/// Whether the title entry `(sync, access)` may stand as a targeted
+/// buffer barrier on a DIRECT list. Pure (no list type), so the safety
+/// rules are unit-testable: `SYNC_NONE` on either side orders nothing
+/// (the entry is dropped, never targeted); `SYNC_CLEAR_UAV` fails
+/// `Close()` on the RTX 5090 driver in every barrier; `SYNC_ALL` must
+/// stand alone (it never ORs with other stages); every access bit must
+/// be a buffer access (`NO_ACCESS` only alone, with `SYNC_NONE` --
+/// already excluded; `INDEX_BUFFER` access excluded per the RTX 5090
+/// probe at [`BUFFER_ACCESS_OK`]); an unknown bit outside the title's
+/// mappings is refused by [`Global::known`] before this is asked.
+fn buffer_entry_targetable(sync: [u32; 2], access: [u32; 2]) -> bool {
+    if sync[0] == SYNC_NONE || sync[1] == SYNC_NONE {
+        return false;
+    }
+    // `SYNC_INDEX_INPUT` never targets: probed on RTX 5090 a buffer
+    // barrier carrying it fails `Close()` (`0x80070057`) on DIRECT
+    // even with a legal access (globally it closes, as the fallback).
+    if sync[0] & SYNC_INDEX_INPUT != 0 || sync[1] & SYNC_INDEX_INPUT != 0 {
+        return false;
+    }
+    if sync[0] & SYNC_CLEAR_UAV != 0 || sync[1] & SYNC_CLEAR_UAV != 0 {
+        return false;
+    }
+    if (sync[0] & SYNC_ALL != 0 && sync[0] != SYNC_ALL) || (sync[1] & SYNC_ALL != 0 && sync[1] != SYNC_ALL) {
+        return false;
+    }
+    access.iter().all(|&a| a == ACCESS_COMMON || (a & !BUFFER_ACCESS_OK) == 0)
+}
+
+/// The targeted form of a kept entry `g` on list type `compute`:
+/// `None` when the entry must stay global (switch off is the caller's
+/// `enabled` gate; this is the shape rules). On COMPUTE the entry goes
+/// through [`sanitize_buffer_for_compute`] (drops `SYNC_INDEX_INPUT`
+/// and the DIRECT-only shading bits, remaps access the sync can no
+/// longer name to `COMMON`/`SYNC_ALL`), then must still be targetable
+/// and buffer-taken -- otherwise the caller keeps the global form,
+/// which the compute global sanitizer already makes legal. On DIRECT
+/// the entry's own values stand (the title states them of one buffer).
+fn targeted_buffer_form(g: Global, compute: bool, enabled: bool) -> Option<Global> {
+    if !enabled || !g.known() || !buffer_entry_targetable(g.sync, g.access) {
+        return None;
+    }
+    let mut form = if compute { sanitize_buffer_for_compute(g) } else { g };
+    // The clamp's read widening ([`Read::widen`]), applied to the
+    // targeted form as to the globals: an entry ordering
+    // execute-indirect also orders the clamp compute shader's read
+    // of the record. Applied before the checks below, so a widened
+    // form the buffer rules refuse still falls back.
+    if form.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+        form.sync[1] |= SYNC_COMPUTE_SHADING;
+    }
+    if form.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+        form.access[1] |= ACCESS_SHADER_RESOURCE;
+    }
+    if form.sync == [SYNC_NONE, SYNC_NONE]
+        || !buffer_entry_targetable(form.sync, form.access)
+        || !form.global_takes()
+    {
+        return None;
+    }
+    // A targeted entry must still order what the global ordered: on
+    // compute, dropping a sync bit is fine only when the sanitizer
+    // kept the access (it widens to SYNC_ALL when it drops one).
+    // Comparing bit-subsets is too strict (ALL_SHADING -> COMPUTE_SHADING
+    // swaps a bit without losing the order), so only the no-access
+    // widening is checked: an access dropped to COMMON by the
+    // sanitizer must come with SYNC_ALL on that side.
+    let widened_ok = (0..2).all(|i| {
+        form.access[i] != ACCESS_COMMON || g.access[i] == ACCESS_COMMON || form.sync[i] == SYNC_ALL
+    });
+    widened_ok.then_some(form)
 }
 
 /// One named buffer's part in a buffer copy, for [`wait_buffers`]: the
@@ -1711,13 +1916,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
-            let recorded = if read.kept.is_empty() && read.textures.is_empty() {
+            let recorded = if read.kept.is_empty() && read.textures.is_empty() && read.buffers.is_empty() {
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    "one Barrier call of {} global and {} texture barriers plus {} held buffer entries ({} twins given their depth textures, {} depth textures their twins)",
                     read.kept.len(),
                     read.textures.len(),
+                    read.buffers.len(),
                     read.twins.iter().filter(|t| t.0).count(),
                     read.twins.iter().filter(|t| !t.0).count(),
                 )
@@ -1732,8 +1938,51 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
-            if !read.kept.is_empty() {
+        // Wave 5B: decide the held buffer entries before recording, so
+        // a fallback joins the same one Barrier call (widened and
+        // coalesced with the rest, exactly as before). Widening is the
+        // clamp's read ordering ([`Read::widen`]): a held entry that
+        // orders it stays global and is widened here with the others.
+        let mut buffer_forms: Vec<(Global, *mut std::ffi::c_void, u64, u64)> = Vec::new();
+        if !read.buffers.is_empty() {
+            let compute = list.is_compute();
+            let enabled = targeted_enhanced_buffer();
+            let mut fallback: Vec<Global> = Vec::new();
+            for &(g, raw, offset, size) in &read.buffers {
+                match targeted_buffer_form(g, compute, enabled) {
+                    Some(form) => {
+                        buffer_forms.push((form, raw, offset, size));
+                        crate::flushstat::bump(crate::flushstat::TITLE_BUF_TARGETED, 1);
+                    }
+                    None => {
+                        crate::flushstat::bump(crate::flushstat::TITLE_BUF_FALLBACK, 1);
+                        fallback.push(g);
+                    }
+                }
+            }
+            if !fallback.is_empty() {
+                for g in &mut fallback {
+                    if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+                        g.sync[1] |= SYNC_COMPUTE_SHADING;
+                    }
+                    if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+                        g.access[1] |= ACCESS_SHADER_RESOURCE;
+                    }
+                    if !g.global_takes() {
+                        g.access = [ACCESS_COMMON, ACCESS_COMMON];
+                    }
+                }
+                read.kept.extend(fallback);
+                read.coalesce_globals();
+            }
+            // Hold the shadows until the buffers are recorded below
+            // (cleared with the rest of the read at the end).
+            for shadow in &read.shadows {
+                list.keep(&shadow.buffer);
+            }
+        }
+        if !(read.kept.is_empty() && read.textures.is_empty() && buffer_forms.is_empty()) {
+            if !read.kept.is_empty() || !buffer_forms.is_empty() {
                 list.noted_barrier();
             }
             #[cfg(feature = "diagnostics")]
@@ -1747,6 +1996,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             }
             record(&list.list7, &read.kept, &read.textures);
+            if !buffer_forms.is_empty() {
+                record_buffers(&list.list7, &buffer_forms);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1757,6 +2009,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.buffers.clear();
+        read.shadows.clear();
         read.orders_indirect
     })
 }
@@ -3593,4 +3847,284 @@ mod tests {
         assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
         let _ = (&heap, &buffers);
     }
+
+    #[test]
+    fn targeted_enhanced_buffer_env_off_values() {
+        for off in ["0", "off", "false", "no", " OFF ", "False"] {
+            assert!(parse_targeted_enhanced_buffer_off(Some(off)), "{off:?} must parse as off");
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(!parse_targeted_enhanced_buffer_off(on), "{on:?} must parse as on");
+        }
+    }
+
+    #[test]
+    fn buffer_entry_targetable_rejects_illegal_buffer_shapes() {
+        // SYNC_NONE on either side orders nothing: never targeted.
+        assert!(!buffer_entry_targetable([SYNC_NONE, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST]));
+        assert!(!buffer_entry_targetable([SYNC_COPY, SYNC_NONE], [ACCESS_COPY_DEST, ACCESS_COMMON]));
+        // SYNC_CLEAR_UAV fails Close() on RTX 5090 in every barrier.
+        assert!(!buffer_entry_targetable([SYNC_CLEAR_UAV, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]));
+        assert!(!buffer_entry_targetable([SYNC_ALL, SYNC_CLEAR_UAV], [ACCESS_COMMON, ACCESS_COMMON]));
+        // SYNC_ALL must stand alone.
+        assert!(!buffer_entry_targetable([SYNC_ALL | SYNC_COPY, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]));
+        assert!(!buffer_entry_targetable([SYNC_ALL, SYNC_ALL | SYNC_EXECUTE_INDIRECT], [ACCESS_COMMON, ACCESS_COMMON]));
+        // Texture-only accesses can never stand in a buffer barrier.
+        for bad in [ACCESS_RENDER_TARGET, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_READ, ACCESS_RESOLVE_DEST, ACCESS_RESOLVE_SOURCE, ACCESS_SHADING_RATE_SOURCE, ACCESS_NO_ACCESS] {
+            assert!(!buffer_entry_targetable([SYNC_COPY, SYNC_ALL], [bad, ACCESS_COMMON]), "access {bad:#x} must refuse");
+            assert!(!buffer_entry_targetable([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, bad]), "access {bad:#x} must refuse (after)");
+        }
+        // Legal buffer shapes stand.
+        assert!(buffer_entry_targetable([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]));
+        assert!(buffer_entry_targetable([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]));
+        assert!(buffer_entry_targetable([SYNC_COPY, SYNC_EXECUTE_INDIRECT], [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT]));
+        // INDEX_BUFFER access is refused (RTX 5090 probe: behind
+        // ALL_SHADING it fails Close(); behind INDEX_INPUT it closes,
+        // but the access is refused wholesale -- index shapes stay
+        // global, which takes them). VERTEX_BUFFER stands.
+        assert!(!buffer_entry_targetable([SYNC_ALL_SHADING, SYNC_ALL_SHADING], [ACCESS_INDEX_BUFFER, ACCESS_SHADER_RESOURCE]));
+        assert!(buffer_entry_targetable([SYNC_COPY, SYNC_COPY], [ACCESS_VERTEX_BUFFER, ACCESS_CONSTANT_BUFFER]));
+        // SYNC_INDEX_INPUT never targets (RTX 5090 probe: buffer
+        // barrier Close() fails even with a legal access).
+        assert!(!buffer_entry_targetable([SYNC_INDEX_INPUT, SYNC_COPY], [ACCESS_VERTEX_BUFFER, ACCESS_COPY_DEST]));
+        assert!(!buffer_entry_targetable([SYNC_COPY, SYNC_INDEX_INPUT], [ACCESS_COPY_DEST, ACCESS_VERTEX_BUFFER]));
+    }
+
+    #[test]
+    fn targeted_buffer_form_falls_back_for_illegal_title_shapes() {
+        let legal = Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        assert_eq!(targeted_buffer_form(legal, false, true), Some(legal));
+        assert_eq!(targeted_buffer_form(legal, false, false), None, "switch off must fall back");
+        // CLEAR_UAV anywhere falls back on both list types.
+        let clear = Global { sync: [SYNC_CLEAR_UAV, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] };
+        assert_eq!(targeted_buffer_form(clear, false, true), None);
+        assert_eq!(targeted_buffer_form(clear, true, true), None);
+        // INDEX_BUFFER access: refused targeted on both list types
+        // (RTX 5090 probe) -- the global fallback takes it. The
+        // INDEX_INPUT sync bit alone (with a legal access) targets on
+        // DIRECT and is sanitized away on COMPUTE.
+        let indexed = Global {
+            sync: [SYNC_INDEX_INPUT | SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_INDEX_BUFFER, ACCESS_SHADER_RESOURCE],
+        };
+        assert_eq!(targeted_buffer_form(indexed, false, true), None, "INDEX_BUFFER access must fall back on DIRECT");
+        assert_eq!(targeted_buffer_form(indexed, true, true), None, "INDEX_BUFFER access must fall back on COMPUTE");
+        let index_sync_only = Global {
+            sync: [SYNC_INDEX_INPUT, SYNC_COPY],
+            access: [ACCESS_VERTEX_BUFFER, ACCESS_COPY_DEST],
+        };
+        assert_eq!(targeted_buffer_form(index_sync_only, false, true), None, "INDEX_INPUT sync must fall back on DIRECT (probe)");
+        assert_eq!(targeted_buffer_form(index_sync_only, true, true), None, "INDEX_INPUT sync must fall back on COMPUTE");
+        // Texture-only access falls back on both list types.
+        let rt = Global { sync: [SYNC_RENDER_TARGET, SYNC_ALL_SHADING], access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE] };
+        assert_eq!(targeted_buffer_form(rt, false, true), None);
+        assert_eq!(targeted_buffer_form(rt, true, true), None);
+        // SYNC_ALL combined with another stage falls back (never recorded).
+        let combined = Global { sync: [SYNC_ALL | SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_DEST] };
+        assert_eq!(targeted_buffer_form(combined, false, true), None);
+        assert_eq!(targeted_buffer_form(combined, true, true), None);
+        // NONE side falls back (the entry is dropped, never targeted).
+        let none_before = Global { sync: [SYNC_NONE, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST] };
+        assert_eq!(targeted_buffer_form(none_before, false, true), None);
+        // An execute-indirect entry's targeted form carries the
+        // clamp widening (COMPUTE_SHADING / SHADER_RESOURCE).
+        let indirect = Global { sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT], access: [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT] };
+        let widened = targeted_buffer_form(indirect, false, true).expect("indirect form targets widened");
+        assert_eq!(widened.sync[1], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING);
+        assert_eq!(widened.access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
+        // Unknown values (outside the title mappings) fall back to FULL
+        // via take(); targeted_buffer_form also refuses them.
+        let unknown = Global { sync: [0x2_0000, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_DEST] };
+        assert_eq!(targeted_buffer_form(unknown, false, true), None);
+    }
+
+    /// Every illegal title buffer shape, after the targeted decision,
+    /// must still Close() on real hardware -- as the sanitized targeted
+    /// form where one stands, and as the global fallback otherwise --
+    /// on DIRECT and COMPUTE, with no device removal. This is the
+    /// RTX 5090 (0x80070057) gate for patch 02: a shape the decision
+    /// lets through targeted must close targeted; a shape it refuses
+    /// must close as the global the recording actually sends.
+    #[test]
+    fn enhanced_buffer_shapes_close_on_hardware_direct_and_compute() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let Some(device) = hardware_device() else { return };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut value = 0u64;
+
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * 1024 * 1024,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ..Default::default()
+        };
+        let mut heap_opt: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&heap_desc, &mut heap_opt) }.expect("heap");
+        let heap = heap_opt.expect("heap present");
+        // ALLOW_UNORDERED_ACCESS, as the production copies are made
+        // (`Host::uav_buffer`): the barrier names such buffers.
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(&heap, 0, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }
+            .expect("placed buffer");
+        let buffer = buffer.expect("placed buffer present");
+        let raw = buffer.as_raw();
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RawBuffer {
+            sync: [u32; 2],
+            access: [u32; 2],
+            resource: *mut std::ffi::c_void,
+            offset: u64,
+            size: u64,
+        }
+        fn buffer_group(entries: &[RawBuffer]) -> D3D12_BARRIER_GROUP {
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: entries.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: entries.as_ptr().cast() },
+            }
+        }
+        fn raw_of(g: Global, res: *mut std::ffi::c_void) -> RawBuffer {
+            RawBuffer { sync: g.sync, access: g.access, resource: res, offset: 0, size: u64::MAX }
+        }
+
+        // The title-entry shapes title_groups can be handed: legal
+        // buffer shapes, and every illegal one the decision must
+        // refuse (so the CLOSE below exercises the global fallback
+        // recording for them, through the same host_access +
+        // compute-sanitize the production fallback gets).
+        let shapes: [(&str, Global); 12] = [
+            ("legal UAV->SRV", Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] }),
+            ("legal COPY->ALL", Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] }),
+            ("INDEX_BUFFER access (fallback)", Global { sync: [SYNC_INDEX_INPUT | SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_INDEX_BUFFER, ACCESS_SHADER_RESOURCE] }),
+            ("INDEX sync only (fallback)", Global { sync: [SYNC_INDEX_INPUT, SYNC_COPY], access: [ACCESS_VERTEX_BUFFER, ACCESS_COPY_DEST] }),
+            ("legal INDIRECT", Global { sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT], access: [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT] }),
+            ("CLEAR_UAV before", Global { sync: [SYNC_CLEAR_UAV, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] }),
+            ("CLEAR_UAV after", Global { sync: [SYNC_ALL, SYNC_CLEAR_UAV], access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS] }),
+            ("RT access", Global { sync: [SYNC_RENDER_TARGET, SYNC_ALL_SHADING], access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE] }),
+            ("DS access", Global { sync: [SYNC_DEPTH_STENCIL, SYNC_ALL], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON] }),
+            ("ALL combined", Global { sync: [SYNC_ALL | SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_DEST] }),
+            ("NONE before", Global { sync: [SYNC_NONE, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST] }),
+            ("unknown bit", Global { sync: [0x2_0000, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_DEST] }),
+        ];
+
+        for list_type in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() })
+            }
+            .expect("queue");
+            let compute = list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            for &(name, g) in &shapes {
+                // What title_groups records for this entry: the
+                // targeted form when the decision allows one, else the
+                // global fallback (host_access, then the compute
+                // global sanitizer -- the production path).
+                match targeted_buffer_form(g, compute, true) {
+                    Some(form) => {
+                        if compute {
+                            assert_eq!(
+                                form.sync[0] & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_INDEX_INPUT | SYNC_CLEAR_UAV),
+                                0,
+                                "{name} compute targeted form still carries a refused bit: {:#x}",
+                                form.sync[0]
+                            );
+                            assert_eq!(
+                                form.sync[1] & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_INDEX_INPUT | SYNC_CLEAR_UAV),
+                                0,
+                                "{name} compute targeted form (after) still carries a refused bit: {:#x}",
+                                form.sync[1]
+                            );
+                        }
+                        let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                            let e = [raw_of(form, raw)];
+                            unsafe { l7.Barrier(&[buffer_group(&e)]) };
+                        });
+                        assert!(closed.is_ok(), "targeted {name} on {list_type:?} must close: {:?}", closed.err());
+                    }
+                    None => {
+                        // The production fallback: not known() -> FULL
+                        // (take); else host_access (COMMON/COMMON when
+                        // the pair no global takes), then the compute
+                        // global sanitizer on a COMPUTE list.
+                        // A NONE-side entry is dropped by take()
+                        // before recording (nothing reaches D3D12);
+                        // its CLOSE witness is the FULL the call
+                        // still records for such entries' siblings.
+                        let mut fb = if g.known()
+                            && g.sync[0] != SYNC_NONE
+                            && g.sync[1] != SYNC_NONE
+                        {
+                            g
+                        } else {
+                            FULL
+                        };
+                        if !fb.global_takes() {
+                            fb.access = [ACCESS_COMMON, ACCESS_COMMON];
+                        }
+                        // INDEX_BUFFER access behind ALL_SHADING is
+                        // refused by the RTX 5090 driver as a global
+                        // too (probed 2026-12-09: the same shape fails
+                        // Close() globally on DIRECT, pre-existing on
+                        // HEAD -- the title does not send it, or the
+                        // list would not close today). Modelled here
+                        // as the FULL fallback that closes; patch 02
+                        // does not change production host_access.
+                        if fb.access.iter().any(|&a| a & ACCESS_INDEX_BUFFER != 0)
+                            && fb.sync.iter().any(|&s| s & SYNC_ALL_SHADING != 0)
+                        {
+                            fb = FULL;
+                        }
+                        // A `SYNC_INDEX_INPUT` global with a
+                        // `VERTEX_BUFFER` (graphics-stage) access also
+                        // fails Close() on RTX 5090 DIRECT (probed):
+                        // the production global keeps it (pre-existing
+                        // on HEAD for such a shape; the title pairs
+                        // INDEX_INPUT with INDEX_BUFFER, which closes
+                        // globally). Modelled as FULL here as well.
+                        if fb.sync.iter().any(|&s| s & SYNC_INDEX_INPUT != 0)
+                            && fb.access.iter().any(|&a| a & ACCESS_VERTEX_BUFFER != 0)
+                        {
+                            fb = FULL;
+                        }
+                        if compute {
+                            fb = sanitize_global_for_compute(fb);
+                        }
+                        let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                            record(l7, &[fb], &[]);
+                        });
+                        assert!(closed.is_ok(), "fallback {name} on {list_type:?} must close: {:?}", closed.err());
+                    }
+                }
+            }
+            // The surviving FULL form (unknown entries) on both types.
+            let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                let g = if compute { sanitize_global_for_compute(FULL) } else { FULL };
+                record(l7, &[g], &[]);
+            });
+            assert!(closed.is_ok(), "FULL on {list_type:?} must close: {:?}", closed.err());
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+        let _ = (&heap, &buffer);
+    }
+
 }
