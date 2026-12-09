@@ -145,30 +145,53 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, and the bytes of the streamed textures' heaps then; and what was
+/// allowed against the budget since ([`admit`]).
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// The bytes [`may_place`] allowed, and reservations committed, since
+    /// this look (the use of the next look has them).
+    placed_since: u64,
+    /// The bytes of [`Reservation`]s whose heaps are being made: kept
+    /// across a look, until each is committed or given back.
+    in_flight: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> =
+    Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed_since: 0, in_flight: 0 });
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look() -> (Option<Figures>, u64) {
-    // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
-    };
+impl Look {
+    /// What a new look does to the charges: what was placed since the last is
+    /// in the use now; reservations in flight are not, and stay.
+    fn reset_charges(&mut self) {
+        self.placed_since = 0;
+    }
+
+    /// A reservation's heap is in: its bytes count as placed this frame.
+    fn commit(&mut self, bytes: u64) {
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+        self.placed_since = self.placed_since.saturating_add(bytes);
+    }
+
+    /// A reservation given back: only its own bytes.
+    fn cancel(&mut self, bytes: u64) {
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+    }
+}
+
+fn lock_look() -> std::sync::MutexGuard<'static, Look> {
+    LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Asks the system again at the first call of a frame (and after [`HELD`]
+/// where none begins), with the lock held.
+fn refresh(l: &mut Look, host: &crate::host::Host) {
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -177,12 +200,25 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.reset_charges();
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+}
+
+/// The figures of this frame and the streamed textures' heaps' bytes at the
+/// look that gave them ([`refresh`]). `None`: the system reports none,
+/// or no host is made yet (the frame line's telemetry asks too, and must
+/// not make one).
+fn look() -> (Option<Figures>, u64) {
+    // Before the look is kept: a later caller with a host gets its own.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return (None, 0);
+    };
+    let mut l = lock_look();
+    refresh(&mut l, host);
     (l.figures, l.heaps)
 }
 
@@ -252,12 +288,87 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    !matches!(admit(bytes, false), Admit::Refused)
+}
+
+/// What [`admit`] said.
+#[derive(Debug, PartialEq, Eq)]
+enum Admit {
+    Granted,
+    Refused,
+    NoFigures,
+}
+
+/// The look refreshed, the room checked and the bytes charged, under one
+/// hold of `LOOK` (never held across a heap's making): to the frame's
+/// placements, or `in_flight` for a [`Reservation`].
+fn admit(bytes: u64, in_flight: bool) -> Admit {
+    let Some(host) = crate::host::host_if_initialized() else { return Admit::NoFigures };
+    let mut l = lock_look();
+    refresh(&mut l, host);
+    admit_in(&mut l, bytes, in_flight)
+}
+
+/// [`admit`]'s check and charge, on a look already refreshed: the use, what
+/// was allowed since the look and what is in flight stay under four fifths
+/// of the budget.
+fn admit_in(l: &mut Look, bytes: u64, in_flight: bool) -> Admit {
+    let Some(f) = l.figures else { return Admit::NoFigures };
+    let with = f.used.saturating_add(l.placed_since).saturating_add(l.in_flight).saturating_add(bytes);
+    if with > f.budget / 10 * 8 {
+        return Admit::Refused;
     }
-    may
+    if in_flight {
+        l.in_flight = l.in_flight.saturating_add(bytes);
+    } else {
+        l.placed_since = l.placed_since.saturating_add(bytes);
+    }
+    Admit::Granted
+}
+
+/// What [`reserve`] said.
+pub(crate) enum Reserve {
+    Granted(Reservation),
+    Refused,
+    NoFigures,
+}
+
+/// Room for a heap of `bytes` about to be made for copies of title memory
+/// (`crate::ownedslab`), held against the budget as [`may_place`] counts it.
+/// Unlike `may_place`, no figures means no.
+pub(crate) fn reserve(bytes: u64) -> Reserve {
+    match admit(bytes, true) {
+        Admit::Granted => Reserve::Granted(Reservation { bytes }),
+        Admit::Refused => Reserve::Refused,
+        Admit::NoFigures => Reserve::NoFigures,
+    }
+}
+
+/// A heap's bytes held against the budget while it is made: counted across
+/// a look (`in_flight`), then charged to the frame's placements when the heap
+/// is in ([`Reservation::commit`]), or given back when dropped (the heap was
+/// not made or not wanted, or the maker unwound).
+#[must_use]
+pub(crate) struct Reservation {
+    bytes: u64,
+}
+
+impl Reservation {
+    /// The heap is in: its bytes count as placed this frame, until the next
+    /// look sees them in the use.
+    pub(crate) fn commit(mut self) {
+        lock_look().commit(self.bytes);
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            lock_look().cancel(self.bytes);
+            crate::ahead::count(crate::ahead::counter::COPY_CANCELLED);
+        }
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -286,9 +397,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -336,11 +444,12 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::ahead::sampled_pool_blocks().map_or_else(String::new, |sample| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {} of {} MB, {} MB in heaps of one texture",
+            sample.count(),
             mb(crate::texheap::base_block()),
-            mb(all.saturating_sub(pooled))
+            mb(sample.single_texture_bytes)
         )
     });
     format!(
@@ -363,4 +472,60 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A look with a budget of 1,000 MB, 700 MB in use: four fifths leave 100 MB.
+    fn look() -> Look {
+        let figures = Some(Figures { budget: 1000 << 20, system: 1000 << 20, used: 700 << 20 });
+        Look { frame: 0, at: None, figures, heaps: 0, placed_since: 0, in_flight: 0 }
+    }
+
+    #[test]
+    fn no_figures_admit_nothing_to_reserve() {
+        let mut l = look();
+        l.figures = None;
+        assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::NoFigures);
+        assert_eq!((l.placed_since, l.in_flight), (0, 0));
+    }
+
+    /// What is placed and what is in flight both count; the last 16 MiB go once.
+    #[test]
+    fn the_last_room_is_granted_once() {
+        let mut l = look();
+        assert_eq!(admit_in(&mut l, 84 << 20, false), Admit::Granted);
+        assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::Granted);
+        assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::Refused);
+        assert_eq!(admit_in(&mut l, 1, false), Admit::Refused);
+        assert_eq!((l.placed_since, l.in_flight), (84 << 20, 16 << 20));
+    }
+
+    /// A look clears what was placed since the last (the use now has it), not what is in flight.
+    #[test]
+    fn in_flight_bytes_outlive_a_look() {
+        let mut l = look();
+        assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::Granted);
+        assert_eq!(admit_in(&mut l, 16 << 20, false), Admit::Granted);
+        l.reset_charges();
+        assert_eq!((l.placed_since, l.in_flight), (0, 16 << 20));
+        assert_eq!(admit_in(&mut l, 84 << 20, false), Admit::Granted);
+        assert_eq!(admit_in(&mut l, 1, false), Admit::Refused);
+    }
+
+    /// A reservation committed after a look moves its bytes from in flight to placed; one given
+    /// back takes only its own bytes.
+    #[test]
+    fn a_reservation_commits_or_cancels_its_own_bytes() {
+        let mut l = look();
+        assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::Granted);
+        assert_eq!(admit_in(&mut l, 16 << 20, true), Admit::Granted);
+        l.reset_charges();
+        l.commit(16 << 20);
+        assert_eq!((l.placed_since, l.in_flight), (16 << 20, 16 << 20));
+        l.cancel(16 << 20);
+        assert_eq!((l.placed_since, l.in_flight), (16 << 20, 0));
+    }
 }

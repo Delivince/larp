@@ -319,6 +319,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else {
+        crate::ahead::count(crate::ahead::counter::CARD_COPY);
     }
     buffer
 }
@@ -2056,7 +2058,7 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let (heap, offset, placed) = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
@@ -2064,8 +2066,17 @@ impl Shadow {
             Some(buffer)
         });
         let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            Some(buffer) => {
+                if slab.is_some() {
+                    crate::ahead::count(crate::ahead::counter::OWNED_PLACED);
+                }
+                buffer
+            }
+            None => {
+                let buffer = host()?.owned_title_buffer(size, None)?;
+                crate::ahead::count(crate::ahead::counter::OWNED_COMMITTED);
+                buffer
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2266,10 +2277,45 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
+    ///
+    /// With `LARP_COPIES_PLACED` (and the thread that makes their heaps
+    /// ahead) it is placed with other copies (`crate::ownedslab`), in a range
+    /// never placed before, so zeroed as a committed buffer is, and with the
+    /// same description and state (`Host::uav_buffer_from`); else, or where
+    /// there is no room, it is committed, as before.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+        use crate::ahead::counter::{BO_COMMITTED, BO_FALLBACK, BO_LARGE, BO_PLACED};
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let mut slab = None;
+        let placed = if crate::perf_flags::copies_placed() && crate::ahead::running() {
+            crate::ownedslab::place(size, crate::ownedslab::CopyKind::Uploaded).and_then(|(heap, offset, place)| {
+                let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::poolheap::hold(b, &heap))?;
+                slab = Some(place);
+                Some(buffer)
+            })
+        } else {
+            None
+        };
+        let buffer = match placed {
+            Some(buffer) => {
+                crate::ahead::count(BO_PLACED);
+                buffer
+            }
+            None => {
+                let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                crate::ahead::count(BO_COMMITTED);
+                if size > 1 << 20 {
+                    crate::ahead::count(BO_LARGE);
+                } else if crate::perf_flags::copies_placed() {
+                    // A copy that could have been placed: no room ahead, no thread, or a placement
+                    // the host refused.
+                    crate::ahead::count(BO_FALLBACK);
+                }
+                buffer
+            }
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2277,6 +2323,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)

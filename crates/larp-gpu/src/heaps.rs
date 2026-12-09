@@ -166,42 +166,10 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
-/// offset. Taken from the fullest heap with a free piece that long (module
-/// comment, "Heaps go back"), first fit within it; a heap is made when none
-/// has room.
-///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
-/// host gives back ([`put_back`]) or another take that finds room. The made
-/// heap is then installed under the lock, in a free number looked for again
-/// (one may have been released meanwhile), with its first piece cut from it.
-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
-#[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if let Some(hit) = try_take_locked(pool, len) {
-            return Some(hit);
-        }
-        if pool.refused {
-            return None;
-        }
-    }
-    let _making = MAKE_LOCK[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if let Some(hit) = try_take_locked(pool, len) {
-            return Some(hit);
-        }
-        if pool.refused {
-            return None;
-        }
-    }
+/// A heap of `kind` made: the driver call, counted and noted; `None` where the host refuses. With
+/// `latch`, the kind is committed from then on ([`refuse`]); a heap made ahead does not latch: its
+/// failure stops nothing but itself.
+fn create(device: &ID3D12Device, kind: Kind, latch: bool) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -222,12 +190,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
+        refuse(&mut pools()[kind as usize], kind, latch);
         return None;
     };
     crate::made::at("heap of placed buffers", HEAP);
@@ -238,6 +201,74 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
+    Some(heap)
+}
+
+/// A heap of `kind` the host refused to make: with `latch`, the kind is committed from then on
+/// (said once); without, said once and nothing else.
+fn refuse(pool: &mut Pool, kind: Kind, latch: bool) {
+    if latch {
+        if !pool.refused {
+            pool.refused = true;
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+    } else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(kind = kind as usize, "a heap made ahead could not be made: the next is made when needed (said once)")
+        });
+    }
+}
+
+/// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
+/// offset. Taken from the fullest heap with a free piece that long (module
+/// comment, "Heaps go back"), first fit within it; a heap is made when none
+/// has room, if `may_make` (else `None`).
+///
+/// `POOLS` protects the table only: the heap is made with no lock held, so
+/// that a creation (a driver call of 128 MiB) never holds up the buffers the
+/// host gives back ([`put_back`]) or another take that finds room. The made
+/// heap is then installed under the lock, in a free number looked for again
+/// (one may have been released meanwhile), with its first piece cut from it.
+/// A heap is in `POOLS` only once installed, so nothing cuts from it or
+/// releases it before. Two takes short of room at once make a heap each; one
+/// that empties goes by the rule for empty heaps, as any other.
+#[track_caller]
+fn take(device: &ID3D12Device, kind: Kind, len: u64, may_make: bool) -> Option<(ID3D12Heap, usize, u64)> {
+    {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if let Some(hit) = try_take_locked(pool, len) {
+            let found = (hit.0, hit.1, hit.2);
+            reserve_ahead(kind, pool);
+            return Some(found);
+        }
+        if pool.refused {
+            return None;
+        }
+    }
+    if !may_make {
+        return None;
+    }
+    let _making = MAKE_LOCK[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if let Some(hit) = try_take_locked(pool, len) {
+            let found = (hit.0, hit.1, hit.2);
+            reserve_ahead(kind, pool);
+            return Some(found);
+        }
+        if pool.refused {
+            return None;
+        }
+    }
+    // Held by `MAKE_LOCK` (above), so concurrent misses re-check before making (the #3571
+    // serialization, kept); `create` never holds `POOLS` across the driver call.
+    let heap = create(device, kind, true)?;
+    if kind == Kind::Upload {
+        crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_INLINE);
+    }
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
@@ -255,7 +286,258 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             pool.heaps.len() - 1
         }
     };
+    reserve_ahead(kind, pool);
     Some((heap, number, 0))
+}
+
+/// Puts a made, empty heap of upload memory in the pool, in the first free number.
+fn put_in(pool: &mut Pool, made: Heap) {
+    match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => pool.heaps[i] = Some(made),
+        None => pool.heaps.push(Some(made)),
+    }
+}
+
+/// At most this many heaps of upload memory (2 GiB of the PC's memory) are made ahead.
+const AHEAD_MOST: usize = 16;
+
+/// Whether a heap of `pool` has a free piece of `MOST` bytes (an upload arena's).
+fn has_room(pool: &Pool) -> bool {
+    pool.heaps.iter().flatten().any(|h| h.free.values().any(|&n| n >= MOST))
+}
+
+/// `LARP_UPLOAD_AHEAD`: where no heap of upload memory has a piece of `MOST` bytes free, the
+/// thread of memory made ahead is asked for one ([`make_upload_ahead`]), so that the next buffer
+/// finds it (`take` would make it, 16 to 74 ms, in the title's or a storage thread). The caller
+/// holds `POOLS`; asking takes no lock.
+fn reserve_ahead(kind: Kind, pool: &Pool) {
+    if kind != Kind::Upload || !crate::perf_flags::upload_ahead() || pool.refused || has_room(pool) {
+        return;
+    }
+    if pool.heaps.iter().flatten().count() < AHEAD_MOST {
+        crate::ahead::want(crate::ahead::Job::UploadHeap);
+    }
+}
+
+/// The upload heap job ([`reserve_ahead`]): what it finds, under the lock.
+enum UploadNeed {
+    /// A heap has an arena's room already (one was given back meanwhile).
+    Room,
+    /// At [`AHEAD_MOST`], or the kind refused: none is made ahead.
+    None,
+    /// One is to be made.
+    Make,
+}
+
+/// `crate::ahead`'s job: a heap of upload memory made ahead and installed empty, if still needed.
+/// Room wakes a waiting arena. A RAM refusal lets it go so the next cut can ask again.
+/// A failed driver allocation backs off without latching the kind.
+pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
+    use crate::ahead::Step;
+    let need = {
+        let pools = pools();
+        let pool = &pools[Kind::Upload as usize];
+        if has_room(pool) {
+            UploadNeed::Room
+        } else if pool.refused || pool.heaps.iter().flatten().count() >= AHEAD_MOST {
+            UploadNeed::None
+        } else {
+            UploadNeed::Make
+        }
+    };
+    match need {
+        UploadNeed::Room => {
+            crate::texevents::upload_room();
+            return Step::Done;
+        }
+        UploadNeed::None => {
+            crate::texevents::upload_room_dropped();
+            return Step::Done;
+        }
+        UploadNeed::Make => {}
+    }
+    let heap = match make_speculative_upload(crate::ahead::refresh_ram, || {
+        crate::host::host().and_then(|host| create(&host.device, Kind::Upload, false))
+    }) {
+        Ok(heap) => heap,
+        Err(step) => {
+            crate::texevents::upload_room_dropped();
+            return step;
+        }
+    };
+    let surplus = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::Upload as usize];
+        let room = has_room(pool);
+        if room || pool.refused || pool.heaps.iter().flatten().count() >= AHEAD_MOST {
+            // A take can return room or reach the cap while the driver is allocating.
+            Some((heap, room))
+        } else {
+            put_in(pool, Heap { heap, free: BTreeMap::from([(0, HEAP)]), free_bytes: HEAP, empty_since: None });
+            None
+        }
+    };
+    match surplus {
+        // After the lock: `create` counted it, so its release is counted as any other.
+        Some((heap, room)) => {
+            release(heap, Kind::Upload as usize);
+            crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
+            if room {
+                crate::texevents::upload_room();
+            } else {
+                crate::texevents::upload_room_dropped();
+            }
+        }
+        None => {
+            crate::ahead::count(crate::ahead::counter::UPLOAD_HEAP_AHEAD);
+            crate::texevents::upload_room();
+        }
+    }
+    Step::Done
+}
+
+/// The worker checks the cost of this heap immediately before creating it.
+fn make_speculative_upload<H>(
+    fresh_ram: impl FnOnce(u64) -> bool,
+    create: impl FnOnce() -> Option<H>,
+) -> Result<H, crate::ahead::Step> {
+    use crate::ahead::Step;
+    if !fresh_ram(HEAP) {
+        return Err(Step::Done);
+    }
+    create().ok_or(Step::Failed)
+}
+
+/// Upload heaps kept, empty, with `LARP_UPLOAD_AHEAD`: the uploads that wait for a submission
+/// (`texevents`' `BOUND`, 256 MiB) fill two; the arenas in use, waiting and retiring, and the
+/// upload buffers of their own one more; the other users of upload memory and slack three. That is
+/// 768 MiB of the PC's memory at most.
+const UPLOAD_KEEP: usize = 6;
+
+/// Whether an emptied heap of `kind` stays, with `heaps` heaps of the kind (it included), with
+/// `ahead` (`LARP_UPLOAD_AHEAD` and its thread) and the host's RAM above its floor.
+fn keeps_empty(kind: usize, ahead: bool, heaps: usize, ram_ok: bool) -> bool {
+    kind == Kind::Upload as usize && ahead && ram_ok && heaps <= UPLOAD_KEEP
+}
+
+/// A heap of ours let go (out of `POOLS`, every piece free): dropped here, then counted.
+fn release(heap: ID3D12Heap, kind: usize) {
+    drop(heap);
+    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+    crate::hostmem::heap_of_pieces_gone(place, HEAP);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    if kind == Kind::Upload as usize {
+        crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED);
+    }
+}
+
+/// Upload heaps handed to the thread of memory made ahead for their release, and those it is
+/// releasing now. A leaf lock.
+struct Handed {
+    queue: Vec<ID3D12Heap>,
+    releasing: usize,
+}
+
+static HANDED: Mutex<Handed> = Mutex::new(Handed { queue: Vec::new(), releasing: 0 });
+
+/// At most this many upload heaps wait for their release or are being released (512 MiB).
+const HANDED_MOST: usize = 4;
+
+fn handed() -> std::sync::MutexGuard<'static, Handed> {
+    HANDED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether one more heap may be handed over.
+fn has_slot(h: &Handed) -> bool {
+    h.queue.len() + h.releasing < HANDED_MOST
+}
+
+/// An emptied upload heap, out of `POOLS` (the caller let the lock go): to the thread of memory
+/// made ahead if it runs and has a slot, released here otherwise (as before).
+fn hand_or_release(heap: ID3D12Heap) {
+    let left = if crate::perf_flags::upload_ahead() && crate::ahead::running() {
+        let mut h = handed();
+        if has_slot(&h) {
+            h.queue.push(heap);
+            None
+        } else {
+            Some(heap)
+        }
+    } else {
+        Some(heap)
+    };
+    match left {
+        None => {
+            crate::ahead::want(crate::ahead::Job::Release);
+        }
+        Some(heap) => release(heap, Kind::Upload as usize),
+    }
+}
+
+/// Gives a heap's slot back when its release is over (an unwind included).
+struct Slot;
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        handed().releasing -= 1;
+    }
+}
+
+/// `crate::ahead`'s job: one upload heap handed over is released; more to do while others wait.
+pub(crate) fn release_one() -> crate::ahead::Step {
+    let heap = {
+        let mut h = handed();
+        let Some(heap) = h.queue.pop() else { return crate::ahead::Step::Done };
+        h.releasing += 1;
+        heap
+    };
+    let _slot = Slot;
+    release(heap, Kind::Upload as usize);
+    crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
+    if handed().queue.is_empty() { crate::ahead::Step::Done } else { crate::ahead::Step::More }
+}
+
+/// The bytes of upload heaps waiting for their release or being released.
+pub(crate) fn handed_bytes() -> u64 {
+    let h = handed();
+    (h.queue.len() + h.releasing) as u64 * HEAP
+}
+
+/// Worker only. Recheck pressure until the pool has at most its usual spare.
+pub(crate) fn trim_upload() -> crate::ahead::Step {
+    let ram_ok = crate::ahead::refresh_ram(0);
+    let (next, released) = {
+        let mut pools = pools();
+        trim_empty(&mut pools[Kind::Upload as usize].heaps, ram_ok, Heap::empty)
+    };
+    for h in released {
+        release(h.heap, Kind::Upload as usize);
+        crate::ahead::count(crate::ahead::counter::UPLOAD_TRIMMED);
+        crate::ahead::count(crate::ahead::counter::UPLOAD_RELEASED_AHEAD);
+    }
+    next
+}
+
+fn trim_empty<H>(
+    heaps: &mut [Option<H>],
+    ram_ok: bool,
+    empty: impl Fn(&H) -> bool,
+) -> (crate::ahead::Step, Vec<H>) {
+    use crate::ahead::Step;
+    let mut excess = heaps
+        .iter_mut()
+        .filter(|h| h.as_ref().is_some_and(&empty))
+        .skip(1);
+    if ram_ok {
+        let next = if excess.next().is_some() {
+            Step::RecheckPressure
+        } else {
+            Step::Done
+        };
+        (next, Vec::new())
+    } else {
+        (Step::Done, excess.filter_map(Option::take).collect())
+    }
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -351,6 +633,24 @@ fn put_back_locked<H>(
             out.push(h);
         }
         out
+    } else if !is_card && became_empty && crate::perf_flags::upload_ahead() && crate::ahead::running() {
+        // `LARP_UPLOAD_AHEAD`: an upload heap stays while the kind has few (the count, on this
+        // rare branch only; the RAM state as last sampled, no system call under the lock). The
+        // worker rechecks pressure (`Job::TrimUpload`) so a fall below the floor still trims.
+        let heaps = pool.heaps.iter().flatten().count();
+        if keeps_empty(Kind::Upload as usize, true, heaps, crate::ahead::ram_ok()) {
+            crate::ahead::count(crate::ahead::counter::UPLOAD_KEPT);
+            // Coalesces with any pending recheck, preserving its deadline.
+            crate::ahead::want(crate::ahead::Job::TrimUpload);
+            Vec::new()
+        } else {
+            let empty_count = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
+            if empty_count > 1 {
+                take_expired_extra_empty(pool, now(), PC_EMPTY_HOLD)
+            } else {
+                Vec::new()
+            }
+        }
     } else {
         let empty_count = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(Heap::empty)).count();
         if empty_count > 1 {
@@ -398,12 +698,15 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let mut pools = pools();
         put_back_locked(&mut pools[kind], is_card, heap, at, len, std::time::Instant::now)
     };
-    // Dropped outside the lock: the host's release of the heap(s).
+    // Released outside the lock (the host's release of the heap waits in the driver): an upload
+    // heap by the thread of memory made ahead where it runs; the rest as before (counted, then
+    // dropped, exactly as `release` does).
     for h in released {
-        let place = if is_card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        if kind == Kind::Upload as usize {
+            hand_or_release(h.heap);
+        } else {
+            release(h.heap, kind);
+        }
     }
 }
 
@@ -482,11 +785,51 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    match place(device, kind, pool, size, state, flags, true) {
+        Existing::Placed(buffer) => Some(buffer),
+        Existing::NoRoom | Existing::Failed => None,
+    }
+}
+
+/// What [`buffer_existing`] found.
+pub(crate) enum Existing<T> {
+    /// Placed in a heap there was.
+    Placed(T),
+    /// No heap had the piece (or it is too large for one); none is made.
+    NoRoom,
+    /// The host refused the placement (its piece is given back).
+    Failed,
+}
+
+/// [`buffer`], in the heaps there are only: no heap is made for it, and the caller commits
+/// nothing (memory made ahead, `crate::texevents`).
+#[track_caller]
+pub(crate) fn buffer_existing(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Existing<ID3D12Resource> {
+    place(device, kind, pool, size, state, flags, false)
+}
+
+#[track_caller]
+fn place(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    may_make: bool,
+) -> Existing<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
-        return None;
+        return Existing::NoRoom;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let Some((heap, number, at)) = take(device, kind, len, may_make) else { return Existing::NoRoom };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -512,7 +855,7 @@ pub(crate) fn buffer(
                 "a buffer could not be placed in a heap of ours: committed instead (said once)"
             );
         });
-        return None;
+        return Existing::Failed;
     };
     let piece = Box::into_raw(Box::new(Piece {
         methods: &METHODS,
@@ -538,7 +881,7 @@ pub(crate) fn buffer(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
-    Some(buffer)
+    Existing::Placed(buffer)
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
@@ -589,7 +932,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = take(device, kind, len, true)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
@@ -683,5 +1026,79 @@ mod tests {
         let card_dropped = put_back_locked(&mut card_pool, true, 1, 0, piece, || base);
         assert_eq!(card_dropped.len(), 1);
         assert_eq!(card_dropped[0].heap, 11);
+    }
+
+    /// Upload heaps only, with the switch and its thread, above the RAM floor, up to the cap.
+    #[test]
+    fn empty_upload_heaps_are_kept_up_to_the_cap() {
+        let up = Kind::Upload as usize;
+        assert!(keeps_empty(up, true, UPLOAD_KEEP, true));
+        assert!(!keeps_empty(up, true, UPLOAD_KEEP + 1, true));
+        assert!(!keeps_empty(up, false, 1, true));
+        assert!(!keeps_empty(up, true, 1, false));
+        for kind in [Kind::Card, Kind::ReadBack, Kind::Shared] {
+            assert!(!keeps_empty(kind as usize, true, 1, true));
+        }
+    }
+
+    /// A heap made ahead that fails does not stop placed buffers of its kind; a take's does.
+    #[test]
+    fn only_a_latching_refusal_commits_the_kind() {
+        let mut pool = Pool::default();
+        refuse(&mut pool, Kind::Upload, false);
+        assert!(!pool.refused);
+        refuse(&mut pool, Kind::Upload, true);
+        assert!(pool.refused);
+    }
+
+    /// The slots count the heaps being released as well as those waiting.
+    #[test]
+    fn handed_heaps_are_bounded_with_those_being_released() {
+        let mut h = Handed { queue: Vec::new(), releasing: HANDED_MOST - 1 };
+        assert!(has_slot(&h));
+        h.releasing = HANDED_MOST;
+        assert!(!has_slot(&h));
+    }
+
+    #[test]
+    fn speculative_upload_samples_again_before_each_driver_allocation() {
+        use crate::ahead::Step;
+        let mut samples = [true, false, true].into_iter();
+        let mut allocations = 0;
+        let mut run = || {
+            make_speculative_upload(
+                |cost| {
+                    assert_eq!(cost, HEAP);
+                    samples.next().unwrap()
+                },
+                || {
+                    allocations += 1;
+                    (allocations == 1).then_some(())
+                },
+            )
+        };
+        assert_eq!(run(), Ok(()));
+        assert_eq!(run(), Err(Step::Done)); // Pressure after an earlier positive sample.
+        assert_eq!(run(), Err(Step::Failed)); // Room returned, but the driver refused.
+        assert_eq!(allocations, 2);
+    }
+
+    #[test]
+    fn pressure_trims_retained_heaps_without_a_present() {
+        use crate::ahead::Step;
+        // An active heap, a hole, and three empty heaps. Only the worker runs
+        // between the two RAM samples; there is no allocation, release or present.
+        let mut heaps = [Some(1u8), None, Some(0), Some(0), Some(0)];
+        let empty = |used: &u8| *used == 0;
+        assert_eq!(
+            trim_empty(&mut heaps, true, empty),
+            (Step::RecheckPressure, vec![])
+        );
+        assert_eq!(
+            trim_empty(&mut heaps, false, empty),
+            (Step::Done, vec![0, 0])
+        );
+        assert_eq!(heaps, [Some(1), None, Some(0), None, None]);
+        assert_eq!(trim_empty(&mut heaps, true, empty), (Step::Done, vec![]));
     }
 }

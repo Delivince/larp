@@ -1411,6 +1411,25 @@ pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
 
+/// From one fresh sample, can we keep empty heaps, and can we allocate another `bytes`?
+/// A speculative upload heap must leave the configured physical RAM floor intact.
+/// A missing reading defers speculation unless the user disabled the floor.
+pub(crate) fn upload_ram_status(bytes: u64) -> (bool, bool) {
+    let available = available_physical_ram();
+    let floor = host_ram_floor_mb();
+    (
+        upload_ram_fits(available, floor, 0),
+        upload_ram_fits(available, floor, bytes),
+    )
+}
+
+fn upload_ram_fits(available: Option<u64>, floor_mb: u64, bytes: u64) -> bool {
+    floor_mb == 0
+        || available
+            .and_then(|free| free.checked_sub(bytes))
+            .is_some_and(|remaining| remaining >> 20 >= floor_mb)
+}
+
 #[cfg(test)]
 mod host_ram_floor_tests {
     use super::*;
@@ -1429,6 +1448,17 @@ mod host_ram_floor_tests {
         assert!(!host_ram_ok_for(Some(147 << 20), 768));
         assert!(host_ram_ok_for(Some(768 << 20), 768));
         assert!(!host_ram_ok_for(Some((768 << 20) - (1 << 20)), 768));
+    }
+
+    #[test]
+    fn speculative_upload_leaves_the_floor_after_the_entire_heap() {
+        let heap = 128 << 20;
+        let threshold = (768 << 20) + heap;
+        assert!(upload_ram_fits(Some(threshold), 768, heap));
+        assert!(!upload_ram_fits(Some(threshold - 1), 768, heap));
+        assert!(!upload_ram_fits(Some(heap - 1), 768, heap));
+        assert!(!upload_ram_fits(None, 768, heap));
+        assert!(upload_ram_fits(None, 0, heap));
     }
 
     #[test]
@@ -2733,19 +2763,25 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-
-    HOST.get_or_init(|| match create() {
-        Ok(host) => {
-            require_shader_caps(&host.device);
-            require_ray_queries(&host.device);
-            Some(host)
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => {
+                require_shader_caps(&host.device);
+                require_ray_queries(&host.device);
+                Some(host)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    // The thread of memory made ahead starts once the host is published, so
+    // its first jobs find it (and the card's budget) there.
+    if host.is_some() {
+        crate::ahead::start_once();
+    }
+    host
 }
 
 /// Whether the device supports `SV_Barycentrics`
@@ -16629,6 +16665,36 @@ impl Host {
         }
     }
 
+    /// [`Host::upload_buffer`] in the upload heaps there are only
+    /// (`crate::heaps::buffer_existing`): no heap is made for it and nothing
+    /// is committed; a mapping the host refuses is `Failed`. For memory made
+    /// ahead (`crate::texevents`).
+    #[track_caller]
+    pub(crate) fn upload_buffer_existing(&self, pool: Pool, size: u64) -> crate::heaps::Existing<(ID3D12Resource, *mut u8)> {
+        use crate::heaps::Existing;
+        let buffer = match crate::heaps::buffer_existing(
+            &self.device,
+            crate::heaps::Kind::Upload,
+            pool,
+            size,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_RESOURCE_FLAG_NONE,
+        ) {
+            Existing::Placed(buffer) => buffer,
+            Existing::NoRoom => return Existing::NoRoom,
+            Existing::Failed => return Existing::Failed,
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live upload buffer, mapped whole.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() {
+            return Existing::Failed;
+        }
+        MADE[0].fetch_add(1, Ordering::Relaxed);
+        MADE[1].fetch_add(size, Ordering::Relaxed);
+        note_buffer("upload", &buffer, size);
+        Existing::Placed((buffer, data.cast()))
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -17316,6 +17382,9 @@ impl Meter {
                 at(&steps, 1.0),
             );
         }
+        // With it, what memory was made ahead, inline and committed (atomics
+        // only; the figures were sampled off this thread).
+        crate::ahead::line();
         times.clear();
         self.intervals = times;
     }
@@ -20848,7 +20917,11 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap");
+                // Said once: buffer objects' copies (`LARP_COPIES_PLACED`) reach this per copy.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(error = %e, from, size, "host buffers: no unordered-access buffer placed in its heap (said once)")
+                });
                 None
             }
         }

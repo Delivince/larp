@@ -1,13 +1,23 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! The upload and placed-copy experiments require explicit opt-in. The other
+//! switches default on. Each reports its state once at info level.
 
+use std::ffi::OsStr;
 use std::sync::OnceLock;
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    read_flag(cell, var, label, flag_on)
+}
+
+fn read_flag(
+    cell: &OnceLock<bool>,
+    var: &str,
+    label: &str,
+    parse: fn(Option<&OsStr>) -> bool,
+) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on(std::env::var_os(var).as_deref());
+        let on = parse(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -16,11 +26,19 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 /// Whether a flag's value leaves its optimization on: unset, or anything but
 /// `0` / `off`. The value is trimmed first: `set LARP_OPT_COPY_BATCH=0 ` in a
 /// `.cmd` keeps the space, and the switch must still turn the path off.
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+fn flag_on(value: Option<&OsStr>) -> bool {
     value
         .and_then(|v| v.to_str())
         .map(str::trim)
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
+fn opted_in(value: Option<&OsStr>) -> bool {
+    value.and_then(OsStr::to_str).is_some_and(|value| {
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|word| value.trim().eq_ignore_ascii_case(word))
+    })
 }
 
 /// `LARP_OVERLAY_OFF_PRESENT` (on unless `0`/`off`): the performance panel
@@ -84,10 +102,57 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// One storage thread makes an upload arena while the other callers wait.
+#[inline]
+pub(crate) fn upload_singleflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_flag(
+        &ON,
+        "LARP_UPLOAD_SINGLEFLIGHT",
+        "one upload arena made at a time",
+        opted_in,
+    )
+}
+
+/// Make upload arenas and heaps ahead on the worker and keep empty heaps above the RAM floor.
+#[inline]
+pub(crate) fn upload_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_flag(
+        &ON,
+        "LARP_UPLOAD_AHEAD",
+        "upload memory made ahead and kept",
+        opted_in,
+    )
+}
+
+/// Place buffer-object copies at fresh offsets in the owned-copy slabs.
+#[inline]
+pub(crate) fn copies_placed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_flag(
+        &ON,
+        "LARP_COPIES_PLACED",
+        "copies placed in heaps made ahead",
+        opted_in,
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, opted_in};
     use std::ffi::OsStr;
+
+    #[test]
+    fn upload_and_copy_experiments_require_explicit_opt_in() {
+        assert!(!opted_in(None));
+        for value in ["", "0", "off", " false ", "no", "typo"] {
+            assert!(!opted_in(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["1", " ON ", "true", "Yes"] {
+            assert!(opted_in(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
