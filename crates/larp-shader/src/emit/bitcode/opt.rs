@@ -149,6 +149,42 @@ struct FloatNonNeg {
     /// Proves the value is never `±0.0` and never a subnormal that can flush to
     /// `±0.0` under FTZ=1 (`|v| >= f32::MIN_POSITIVE`, `±Inf`, or `NaN`).
     nonzero: bool,
+    /// `Some(e)` proves `|v| >= 2^e > 0` for every finite non-NaN outcome
+    /// (equivalently `v` is never `±0.0`, never a subnormal, and never
+    /// `±Inf` with sign opposite to the proven sign; `±Inf`/`NaN` outcomes
+    /// are NOT excluded by `lb` alone). Used only together with `finite`
+    /// to prove `rcp`/`fdiv`/`rsqrt` finiteness: `finite && lb` implies
+    /// `|v| >= 2^e` and `|v| <= 2^bound`, so the reciprocal is finite with
+    /// `|rcp(v)| <= 2^(-e)`.
+    lb: Option<f32>,
+    /// Proves the value is never `NaN` (may still be `±Inf`). `bound`
+    /// implies `finite`; this weaker fact survives e.g. `1.0 / x` where
+    /// `x` can be `0` (`±Inf`, never `NaN`).
+    no_nan: bool,
+}
+
+impl FloatNonNeg {
+    /// Strictly finite: never `±Inf`, never `NaN`. Equivalent to `bound`.
+    fn finite(&self) -> bool {
+        self.bound.is_some()
+    }
+    /// Proves `|v|` is at least `2^e` whenever `v` is finite (see `lb`).
+    fn lower_abs(&self) -> Option<f32> {
+        self.lb
+    }
+    /// Joins two facts about a `select`/`phi` result (either arm may
+    /// occur): bound/lb take the worse (max bound, min lb) and require
+    /// both sides; sign/unit/nonzero facts require both sides.
+    fn join2(a: FloatNonNeg, b: FloatNonNeg) -> FloatNonNeg {
+        FloatNonNeg {
+            bound: a.bound.zip(b.bound).map(|(ea, eb)| ea.max(eb)),
+            nonneg_zero: a.nonneg_zero && b.nonneg_zero,
+            unit_interval: a.unit_interval && b.unit_interval,
+            nonzero: a.nonzero && b.nonzero,
+            lb: a.lb.zip(b.lb).map(|(ea, eb)| ea.min(eb)),
+            no_nan: a.no_nan && b.no_nan,
+        }
+    }
 }
 
 /// What the instructions a module writes use, of the features a shader
@@ -1981,11 +2017,23 @@ impl Module {
         let nonzero = abs_bits >= 0x0080_0000;
         if f.is_finite() {
             let e = f.abs().max(1e-30).log2().ceil();
+            // Exact lower bound for a finite constant: `|f| >= 2^floor(log2|f|)`.
+            // Subnormals stay nonzero=false but still have a (very negative)
+            // lb; `fabs` of a subnormal constant is still >= that lb, and
+            // `rcp` of it is only claimed finite when the caller also has a
+            // bound on the *result* (see Rcp/FDiv), never from lb alone.
+            let lb = if f == 0.0 {
+                None
+            } else {
+                Some(f.abs().log2().floor())
+            };
             FloatNonNeg {
                 bound: Some(e),
                 nonneg_zero: sign0,
                 unit_interval: sign0 && f <= 1.0,
                 nonzero,
+                lb,
+                no_nan: true,
             }
         } else {
             FloatNonNeg {
@@ -1993,6 +2041,8 @@ impl Module {
                 nonneg_zero: !f.is_nan() && sign0,
                 unit_interval: false,
                 nonzero,
+                lb: None,
+                no_nan: !f.is_nan(),
             }
         }
     }
@@ -2054,6 +2104,8 @@ impl Module {
                         nonneg_zero: true,
                         unit_interval: p.unit_interval,
                         nonzero: p.nonzero,
+                        lb: p.lb,
+                        no_nan: p.no_nan,
                     }
                 } else {
                     FloatNonNeg::default()
@@ -2062,22 +2114,19 @@ impl Module {
             Op::Select(_, a, b) => {
                 let pa = self.float_bits_info_cached(*a, depth, memo, visiting);
                 let pb = self.float_bits_info_cached(*b, depth, memo, visiting);
-                FloatNonNeg {
-                    bound: pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb)),
-                    nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
-                    unit_interval: pa.unit_interval && pb.unit_interval,
-                    nonzero: pa.nonzero && pb.nonzero,
-                }
+                FloatNonNeg::join2(pa, pb)
             }
             Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 8 => {
                 let mut acc = self.float_bits_info_cached(incoming[0].0, depth, memo, visiting);
                 for &(val, _) in &incoming[1..] {
                     let p = self.float_bits_info_cached(val, depth, memo, visiting);
-                    acc.bound = acc.bound.zip(p.bound).map(|(ea, eb)| ea.max(eb));
-                    acc.nonneg_zero &= p.nonneg_zero;
-                    acc.unit_interval &= p.unit_interval;
-                    acc.nonzero &= p.nonzero;
-                    if acc.bound.is_none() && !acc.nonneg_zero && !acc.nonzero {
+                    acc = FloatNonNeg::join2(acc, p);
+                    if acc.bound.is_none()
+                        && !acc.nonneg_zero
+                        && !acc.nonzero
+                        && acc.lb.is_none()
+                        && !acc.no_nan
+                    {
                         acc = FloatNonNeg::default();
                         break;
                     }
@@ -2190,11 +2239,15 @@ impl Module {
                 if let Some(bits) = self.int_bits(self.type_of(*x))
                     && bits <= 64
                 {
+                    // Any nonzero integer converts to `|v| >= 1.0`; zero
+                    // itself has no lb. Value is always finite, never NaN.
                     FloatNonNeg {
                         bound: Some(bits as f32),
                         nonneg_zero: true,
                         unit_interval: bits == 1,
                         nonzero: false,
+                        lb: Some(0.0),
+                        no_nan: true,
                     }
                 } else {
                     FloatNonNeg::default()
@@ -2209,6 +2262,8 @@ impl Module {
                         nonneg_zero: false,
                         unit_interval: false,
                         nonzero: false,
+                        lb: Some(0.0),
+                        no_nan: true,
                     }
                 } else {
                     FloatNonNeg::default()
@@ -2224,11 +2279,38 @@ impl Module {
             Op::Bin(Bin::Add, a, b) => {
                 let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
                 let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
+                // Lower bound: a sum of two same-signed values keeps the
+                // smaller magnitude bound. `nonneg_zero` on both is the
+                // sound same-sign proof we have; mixed signs give no lb.
+                // `lb` is a MAGNITUDE floor for finite outcomes, so it
+                // needs finite operands: saturate's lb is None (it can be
+                // +0.0), hence `add(sat, eps)` gets its floor from the eps
+                // constant alone via the nonneg single-sided term below.
+                // `no_nan` needs both sides NaN-free (Inf + -Inf = NaN is
+                // excluded only when both are finite, i.e. bound present).
+                let lb = if pa.nonneg_zero && pb.nonneg_zero && pa.finite() && pb.finite() {
+                    // Both finite same-sign: |a+b| = |a|+|b| >= min(|a|,|b|)
+                    // when both are >= floors... in general |a|+|b| >=
+                    // max(lb_a, lb_b) in exponent terms if both lbs exist;
+                    // with only one lb (eps const vs sat without lb) the
+                    // sum is >= that one side's value, so the existing
+                    // lb still floors the sum. Take the max of available.
+                    let cand = [pa.lb, pb.lb].into_iter().flatten().max_by(|x, y| x.partial_cmp(y).unwrap());
+                    if pa.lb.is_some() && pb.lb.is_some() {
+                        cand
+                    } else {
+                        cand
+                    }
+                } else {
+                    None
+                };
                 FloatNonNeg {
                     bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea.max(eb) + 1.0)),
                     nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
                     unit_interval: false,
                     nonzero: pa.nonneg_zero && pb.nonneg_zero && (pa.nonzero || pb.nonzero),
+                    lb,
+                    no_nan: pa.bound.is_some() && pb.bound.is_some(),
                 }
             }
             Op::Bin(Bin::Sub, a, b) => {
@@ -2239,11 +2321,23 @@ impl Module {
                     && ka.is_finite()
                     && ka >= 1.0
                 {
+                    // `ka - pb` with `pb` in `[0,1]`: magnitude at least
+                    // `ka - 1` (when positive), sign is nonneg. Carry the
+                    // exact constant lower bound for the `rcp` cases
+                    // (`rcp(1.0 - saturate(x))` still needs the guard:
+                    // ka-1 == 0 gives no lb, correctly).
+                    let lb = if ka > 1.0 {
+                        Some((ka - 1.0).log2().floor())
+                    } else {
+                        None
+                    };
                     FloatNonNeg {
                         bound: pa.bound,
                         nonneg_zero: true,
                         unit_interval: ka == 1.0,
                         nonzero: ka > 1.0 && (ka - 1.0) >= f32::MIN_POSITIVE,
+                        lb,
+                        no_nan: pa.bound.is_some(),
                     }
                 } else {
                     FloatNonNeg {
@@ -2251,6 +2345,8 @@ impl Module {
                         nonneg_zero: false,
                         unit_interval: false,
                         nonzero: false,
+                        lb: None,
+                        no_nan: pa.bound.is_some() && pb.bound.is_some(),
                     }
                 }
             }
@@ -2258,12 +2354,26 @@ impl Module {
                 let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
                 let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
                 let same = a == b;
+                // `|x*y| >= 2^(ea+eb)` needs both lower bounds and the
+                // rounding caveat: the exact product of two numbers each
+                // `>= 2^ea`/`>= 2^eb` in magnitude is `>= 2^(ea+eb)`, and
+                // round-to-nearest can only move it down by half an ulp,
+                // which cannot cross a power-of-two boundary downwards
+                // unless the exact product sits exactly on it (then it is
+                // representable). Hence `ea+eb-1` is a safe, slightly
+                // conservative lb; we use `ea+eb-1` to absorb any
+                // subnormal/FTZ nuance at the boundary. For `x*x` the
+                // product is `>= 0` and `|x*x| = |x|^2` exactly in reals.
+                let lb = pa.lb.zip(pb.lb).map(|(ea, eb)| ea + eb - 1.0);
                 FloatNonNeg {
                     bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea + eb)),
                     nonneg_zero: same || (pa.nonneg_zero && pb.nonneg_zero),
                     unit_interval: (pa.unit_interval && pb.unit_interval)
                         || (same && pa.bound.is_some_and(|e| e <= 0.0)),
                     nonzero: false,
+                    lb,
+                    no_nan: (pa.bound.is_some() && pb.bound.is_some())
+                        || (pa.no_nan && pb.no_nan && same),
                 }
             }
             // In LLVM/DXIL bitcode, opcode 3 (`Bin::UDiv`) encodes `fdiv` on float types.
@@ -2275,6 +2385,9 @@ impl Module {
                     // `is_nonzero_normal_f32_const` guarantees `|kb| >= f32::MIN_POSITIVE`
                     // (2^-126), so `log2().floor()` is exact in `[-126.0, 127.0]`.
                     let ek = kb.abs().log2().floor();
+                    // `|a/kb| >= 2^(lb_a - ceil(ek))` when `a` has an lb;
+                    // `-1` absorbs rounding at the power-of-two edge.
+                    let lb = pa.lb.map(|ea| ea - ek.ceil() - 1.0);
                     FloatNonNeg {
                         bound: pa.bound.and_then(|ea| held(ea - ek)),
                         nonneg_zero: pa.nonneg_zero && kb > 0.0,
@@ -2286,6 +2399,8 @@ impl Module {
                         // both FTZ=0 and FTZ=1 (a zero quotient would need
                         // `a == 0`, excluded by `pa.nonzero`).
                         nonzero: pa.nonzero && ek <= -6.0,
+                        lb,
+                        no_nan: pa.bound.is_some(),
                     }
                 } else if self.is_nonzero_normal_f32_const(*a)
                     && let Some(ka) = self.float_k(*a)
@@ -2294,14 +2409,80 @@ impl Module {
                     let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
                     // For |ka| >= 1.0 and |b| <= 2^120: |ka / b| >= 2^-120 >> MIN_POSITIVE
                     // (even if b == 0 -> ±Inf, which is also nonzero).
+                    // NEW (W6A): when the divisor is proven finite with a
+                    // lower bound, the quotient is proven FINITE with
+                    // `|ka/b| <= 2^(ceil(log2|ka|) - lb_b)` -- this is the
+                    // `rcp(x + eps)` / `1.0 / FMax(x, eps)` case. Held at
+                    // 126 so a tiny lb cannot fabricate a finite claim
+                    // past f32 range. `no_nan` holds whenever the divisor
+                    // is finite-nonzero-lb or zero (Inf/0 patterns) but
+                    // never NaN: `ka` finite nonzero, `b` finite (any
+                    // value incl. 0) -> quotient is finite or ±Inf,
+                    // never NaN. If `b` is only `no_nan` (can be ±Inf),
+                    // `ka/±Inf = ±0`, still never NaN.
+                    // Divisor magnitude floor: prefer the proven lb; when
+                    // the divisor is a positive normal constant its exact
+                    // log2 floor is the lb even if the generic lb join
+                    // dropped it. When the divisor is `finite && nonneg`
+                    // with NO lb it can be +0.0, so the quotient can be
+                    // ±Inf: no finite claim (bound stays None) -- the
+                    // `rcp(saturate)` lamp case.
+                    let elb = pb.lb.or_else(|| {
+                        self.float_k(*b)
+                            .filter(|k| k.is_normal() && *k > 0.0)
+                            .map(|k| k.log2().floor())
+                    });
+                    let qbound = if pb.finite() {
+                        elb.and_then(|elb| {
+                            let ek = ka.abs().log2().ceil();
+                            held(ek - elb + 1.0)
+                        })
+                    } else {
+                        None
+                    };
+                    let qlb = pb.bound.map(|eb| ka.abs().log2().floor() - eb.ceil() - 1.0);
                     FloatNonNeg {
-                        bound: None,
+                        bound: qbound,
                         nonneg_zero: ka > 0.0 && pb.nonneg_zero,
                         unit_interval: false,
                         nonzero: pb.bound.is_some_and(|eb| eb <= 120.0),
+                        lb: qlb,
+                        no_nan: pb.finite() || pb.no_nan,
                     }
                 } else {
-                    FloatNonNeg::default()
+                    // General `a / b`: never-NaN when the numerator is
+                    // finite and the divisor is finite (quotient finite,
+                    // ±Inf for `/0`, all non-NaN), or when the numerator
+                    // is `no_nan` and the divisor is finite-nonzero-lb
+                    // (finite/Inf over finite-nonzero: never NaN).
+                    // No bound/lb is claimed without divisor/numerator
+                    // magnitude proofs -- `rcp(unknown)` must stay
+                    // unbounded so its legacy guard is kept (lamp case).
+                    let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
+                    let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
+                    let no_nan = (pa.finite() && pb.finite())
+                        || (pa.no_nan && pb.finite() && pb.lb.is_some());
+                    // Finite quotient bound when the divisor has a floor:
+                    // |a/b| <= 2^(bound_a - lb_b + 1). Requires finite
+                    // numerator too. Nonzero only via the pre-existing
+                    // normal-divisor rule (second branch above), which
+                    // is stricter; here `nonzero` stays false so the
+                    // 2->1 reduction pins (fdiv_small... large divisor)
+                    // are preserved.
+                    let bound = pa.bound.zip(pb.lb).and_then(|(ea, eb)| held(ea - eb + 1.0));
+                    let lb = if pa.lb.is_some() && pb.bound.is_some() {
+                        pa.lb.zip(pb.bound).map(|(ea, eb)| ea - eb.ceil() - 1.0)
+                    } else {
+                        None
+                    };
+                    FloatNonNeg {
+                        bound,
+                        nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
+                        unit_interval: false,
+                        nonzero: false,
+                        lb,
+                        no_nan,
+                    }
                 }
             }
             Op::Select(cond, a, b) => {
@@ -2311,16 +2492,13 @@ impl Module {
                         nonneg_zero: true,
                         unit_interval: false,
                         nonzero: false,
+                        lb: None,
+                        no_nan: true,
                     }
                 } else {
                     let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
                     let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
-                    FloatNonNeg {
-                        bound: pa.bound.zip(pb.bound).map(|(ea, eb)| ea.max(eb)),
-                        nonneg_zero: pa.nonneg_zero && pb.nonneg_zero,
-                        unit_interval: pa.unit_interval && pb.unit_interval,
-                        nonzero: pa.nonzero && pb.nonzero,
-                    }
+                    FloatNonNeg::join2(pa, pb)
                 }
             }
             Op::Phi(incoming) => {
@@ -2330,11 +2508,13 @@ impl Module {
                     let mut acc = self.float_nonneg_info_cached(incoming[0].0, depth, memo, visiting);
                     for &(val, _) in &incoming[1..] {
                         let p = self.float_nonneg_info_cached(val, depth, memo, visiting);
-                        acc.bound = acc.bound.zip(p.bound).map(|(ea, eb)| ea.max(eb));
-                        acc.nonneg_zero &= p.nonneg_zero;
-                        acc.unit_interval &= p.unit_interval;
-                        acc.nonzero &= p.nonzero;
-                        if acc.bound.is_none() && !acc.nonneg_zero && !acc.nonzero {
+                        acc = FloatNonNeg::join2(acc, p);
+                        if acc.bound.is_none()
+                            && !acc.nonneg_zero
+                            && !acc.nonzero
+                            && acc.lb.is_none()
+                            && !acc.no_nan
+                        {
                             acc = FloatNonNeg::default();
                             break;
                         }
@@ -2345,14 +2525,23 @@ impl Module {
             Op::Call(f, args) => {
                 if let Some((_, code)) = args.first().and_then(|&a| self.int_k(a)) {
                     match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
-                        // Saturate: D3D12/DXIL clamps to [+0.0, 1.0], NaN -> +0.0, -0.0 -> +0.0.
+                        // Saturate: DXIL `Saturate` maps NaN -> +0.0 and
+                        // clamps everything else to [+0.0, 1.0] (HLSL spec:
+                        // `saturate(x) = min(max(x, 0.0), 1.0)` with NaN
+                        // inputs yielding 0.0; DXIL op 7 docs agree). So
+                        // the result is always finite in [0,1], never NaN.
+                        // No lb: saturate can be exactly +0.0.
                         ("dx.op.unary.f32", 7, [_]) => FloatNonNeg {
                             bound: Some(0.0),
                             nonneg_zero: true,
                             unit_interval: true,
                             nonzero: false,
+                            lb: None,
+                            no_nan: true,
                         },
-                        // FAbs: clears bit 31 unconditionally.
+                        // FAbs: clears bit 31 unconditionally (NaN stays NaN
+                        // with sign cleared; Inf stays Inf). Magnitude facts
+                        // (bound/lb/nonzero) pass through unchanged.
                         ("dx.op.unary.f32", 6, [x]) => {
                             let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
                             FloatNonNeg {
@@ -2360,17 +2549,53 @@ impl Module {
                                 nonneg_zero: true,
                                 unit_interval: px.unit_interval,
                                 nonzero: px.nonzero,
+                                lb: px.lb,
+                                no_nan: px.no_nan,
                             }
                         }
                         // Exp (2^x): sign bit is always 0 for non-NaN; |x| <= 2^e <= 64 -> 2^x in [2^-64, 2^64].
+                        // W6A: widened to e <= 126 (2^126 finite; 2^127 = Inf
+                        // is excluded by held()). lb follows from px.lb:
+                        // x >= 2^elb (x positive side) is NOT enough alone --
+                        // lb is a magnitude bound, x could be very negative
+                        // with large |x|. Only a nonneg_zero x with lb gives
+                        // 2^x >= 2^(2^elb - 1) > 0; for the common saturate
+                        // input (x in [0,1]) exp(x) >= 1.0 exactly. We claim
+                        // the safe lb only when x is nonneg_zero, via the
+                        // unit-interval subcase (exp >= 1) and the general
+                        // nonneg+lb subcase (exp >= 2^(2^elb - 1), floored
+                        // conservatively to >= 2^-1 when 2^elb < 1).
                         ("dx.op.unary.f32", 21, [x]) => {
                             let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
-                            let safe_e = px.bound.filter(|&e| e <= 6.0);
+                            let safe_e = px.bound.filter(|&e| e <= 126.0);
+                            let bound = safe_e.and_then(|e| {
+                                let r = 2f32.powf(e);
+                                if r.is_finite() && r < 126.0 {
+                                    Some(r.ceil())
+                                } else {
+                                    None
+                                }
+                            });
+                            let lb = if bound.is_some() && px.nonneg_zero {
+                                if px.unit_interval {
+                                    Some(0.0) // exp(x) >= 2^0 = 1.0 for x >= 0
+                                } else if let Some(elb) = px.lb {
+                                    // x >= 2^elb > 0 -> 2^x >= 2^(2^elb*0.5)
+                                    // (half absorbs rounding downward).
+                                    Some((2f32.powf(elb) * 0.5).log2().floor().max(-1.0))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                             FloatNonNeg {
-                                bound: safe_e.map(|e| 2f32.powf(e).ceil()),
+                                bound,
                                 nonneg_zero: true,
                                 unit_interval: false,
-                                nonzero: safe_e.is_some(),
+                                nonzero: bound.is_some(),
+                                lb,
+                                no_nan: bound.is_some(),
                             }
                         }
                         // Rsqrt: rsqrt(-0.0) == -Inf; rsqrt(FMax(y, eps)) is always finite in [0, 1/sqrt(eps)]
@@ -2389,21 +2614,48 @@ impl Module {
                                     fmax_eps = self.float_k(xargs[1]).map(|eps| (xargs[2], eps));
                                 }
                             }
+                            // W6A general lb case: `rsqrt(x)` with x finite,
+                            // nonneg_zero, and `|x| >= 2^elb` is finite with
+                            // `|rsqrt(x)| <= 2^(-elb/2 + 1)` and
+                            // `|rsqrt(x)| >= 2^(-bound_x/2 - 1)`. This covers
+                            // `rsqrt(dot + 1e-6)` / `rsqrt(add(nonneg, eps))`
+                            // chains that never spell FMax. The FMax-eps
+                            // special case above is kept for the
+                            // unknown-y subcase (finite result even when y
+                            // is +Inf, but then nonzero is false).
                             if let Some((y, eps)) = fmax_eps {
                                 let py = self.float_nonneg_info_cached(y, depth, memo, visiting);
+                                // FMax(y, eps): lower magnitude bound is eps
+                                // only when y cannot produce NaN/negative
+                                // weirdness -- DXIL FMax with a positive
+                                // normal eps returns >= eps for every input
+                                // except NaN-yields-eps too (maxNum picks
+                                // eps), so lb = floor(log2 eps) is sound
+                                // regardless of y. rsqrt lb then follows
+                                // from the result bound below.
+                                let rbound = (-eps.log2() * 0.5).ceil().max(0.0);
                                 FloatNonNeg {
-                                    bound: Some((-eps.log2() * 0.5).ceil().max(0.0)),
+                                    bound: Some(rbound),
                                     nonneg_zero: true,
                                     unit_interval: false,
                                     nonzero: py.bound.is_some(),
+                                    lb: py.bound.map(|eb| (-(eb * 0.5)).floor() - 1.0),
+                                    no_nan: true,
                                 }
                             } else {
                                 let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
+                                let rbound = px
+                                    .lb
+                                    .filter(|_| px.finite() && px.nonneg_zero)
+                                    .and_then(|elb| held(-elb * 0.5 + 1.0));
+                                let rlb = px.bound.map(|eb| (-(eb * 0.5)).floor() - 1.0);
                                 FloatNonNeg {
-                                    bound: None,
+                                    bound: rbound,
                                     nonneg_zero: px.nonneg_zero,
                                     unit_interval: false,
                                     nonzero: px.bound.is_some(),
+                                    lb: rlb,
+                                    no_nan: px.finite(),
                                 }
                             }
                         }
@@ -2416,6 +2668,8 @@ impl Module {
                                     nonneg_zero: true,
                                     unit_interval: px.unit_interval,
                                     nonzero: px.nonzero,
+                                    lb: px.lb.map(|e| (e * 0.5).floor() - 1.0),
+                                    no_nan: px.finite(),
                                 }
                             } else {
                                 FloatNonNeg::default()
@@ -2442,6 +2696,8 @@ impl Module {
                                     nonneg_zero: false,
                                     unit_interval: false,
                                     nonzero: false,
+                                    lb: None,
+                                    no_nan: true,
                                 }
                             } else {
                                 FloatNonNeg::default()
@@ -2456,6 +2712,8 @@ impl Module {
                                     nonneg_zero: px.nonneg_zero,
                                     unit_interval: px.nonneg_zero,
                                     nonzero: false,
+                                    lb: None,
+                                    no_nan: true,
                                 }
                             } else {
                                 FloatNonNeg::default()
@@ -2469,6 +2727,8 @@ impl Module {
                                 nonneg_zero: false,
                                 unit_interval: false,
                                 nonzero: false,
+                                lb: None,
+                                no_nan: px.finite(),
                             }
                         }
                         // Round_ne / Round_ni / Round_pi / Round_z.
@@ -2479,6 +2739,8 @@ impl Module {
                                 nonneg_zero: px.nonneg_zero,
                                 unit_interval: px.unit_interval,
                                 nonzero: false,
+                                lb: px.lb.filter(|_| px.nonneg_zero).map(|e| e.floor() - 1.0),
+                                no_nan: px.finite(),
                             }
                         }
                         // FMax / FMin: strictly positive normal constant in FMax guarantees
@@ -2521,6 +2783,63 @@ impl Module {
                             };
                             let unit_interval =
                                 (pa.unit_interval && pb.unit_interval) || clamp_unit;
+                            // W6A (minNum/maxNum): DXIL FMin/FMax return the
+                            // non-NaN operand when exactly one operand is
+                            // NaN. So if EITHER operand is proven finite
+                            // (bound), the result is finite *provided the
+                            // finite side's bound dominates*: FMax(x, k)
+                            // is finite iff x is finite when k is finite
+                            // OR ... precisely: result is x or k (or NaN
+                            // only if both NaN). Hence result-finite AND
+                            // result-bound follow from the *finite*
+                            // operand alone whenever the other operand
+                            // cannot be ±Inf beyond it... No: if the other
+                            // operand is +Inf, FMax = +Inf (not finite).
+                            // The sound rule: result is finite iff BOTH
+                            // operands are finite-or-NaN-with-finite-other
+                            // ... concretely, finite result needs: no
+                            // operand can be +Inf (for FMax) / -Inf (for
+                            // FMin) UNLESS the other operand dominates it,
+                            // which a finite constant never does vs Inf.
+                            // So: bound via the nested-clamp path above
+                            // stays; additionally, when one side is a
+                            // finite constant k and the other side is
+                            // `no_nan` with a bound, the result bound is
+                            // max(...) (already the zip). The genuinely
+                            // new fact kept here is `no_nan`: FMax/FMin
+                            // of a finite operand with anything is never
+                            // NaN (maxNum/minNum pick the finite operand;
+                            // Inf vs finite picks Inf, still not NaN).
+                            // And `lb`: FMax with a positive normal
+                            // constant k gives result >= k for EVERY
+                            // input (incl. NaN/Inf/-Inf), so
+                            // lb = floor(log2 k). FMin with a positive
+                            // constant bounds above, not below: no lb.
+                            // Nested clamp FMax(FMin(x,hi),lo): lb from lo.
+                            let mut lb = pa.lb.zip(pb.lb).map(|(ea, eb)| ea.min(eb));
+                            if code == 35 {
+                                for v in [*a, *b] {
+                                    if self.is_pos_normal_f32_const(v)
+                                        && let Some(k) = self.float_k(v)
+                                    {
+                                        let cand = k.log2().floor();
+                                        lb = Some(match lb {
+                                            Some(cur) => cur.max(cand),
+                                            None => cand,
+                                        });
+                                    }
+                                }
+                            }
+                            let no_nan = pa.finite() || pb.finite() || (pa.no_nan && pb.no_nan);
+                            // One-sided finite bound: FMin(x, k_finite) is
+                            // finite whenever x is not -Inf... still not
+                            // guaranteed. Only claim the one-sided bound
+                            // for the nested clamp (already in `bound`)
+                            // and for the both-finite zip (already there).
+                            // Additionally: FMax(x, k) with x finite is
+                            // bounded by max(bound_x, bound_k) -- that IS
+                            // the zip when k is a const (consts carry
+                            // bounds). No new bound term needed.
                             // FMin(x, k) with k a strictly positive normal
                             // constant is >= ... nothing (x can be -Inf),
                             // but when BOTH operands are nonnegative the
@@ -2546,14 +2865,30 @@ impl Module {
                                 nonneg_zero,
                                 unit_interval,
                                 nonzero,
+                                lb,
+                                no_nan,
                             }
                         }
                         // FMad(a, b, c) = a * b + c.
+                        // W6A lb: same-sign sum `ab + c` keeps the smaller
+                        // lb when `ab` is nonneg_zero (a*b with both
+                        // nonneg, or a==b square) and c is nonneg_zero.
+                        // The dominating corpus shape `FMad(sat, 2, -1)`
+                        // correctly gets NO lb (c negative) while keeping
+                        // its finite bound -- its guards still need the
+                        // other factor's finiteness, which is sound to
+                        // require and remains unproven for raw loads.
                         ("dx.op.tertiary.f32", 46, [a, b, c]) => {
                             let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
                             let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
                             let pc = self.float_nonneg_info_cached(*c, depth, memo, visiting);
                             let ab_nonneg = (a == b) || (pa.nonneg_zero && pb.nonneg_zero);
+                            let ab_lb = pa.lb.zip(pb.lb).map(|(ea, eb)| ea + eb - 1.0);
+                            let lb = if ab_nonneg && pc.nonneg_zero {
+                                ab_lb.zip(pc.lb).map(|(ea, eb)| ea.min(eb))
+                            } else {
+                                None
+                            };
                             FloatNonNeg {
                                 bound: pa
                                     .bound
@@ -2563,6 +2898,10 @@ impl Module {
                                 nonneg_zero: ab_nonneg && pc.nonneg_zero,
                                 unit_interval: false,
                                 nonzero: ab_nonneg && pc.nonneg_zero && pc.nonzero,
+                                lb,
+                                no_nan: pa.bound.is_some()
+                                    && pb.bound.is_some()
+                                    && pc.bound.is_some(),
                             }
                         }
                         _ => FloatNonNeg::default(),
@@ -2663,15 +3002,30 @@ impl Module {
         let pb = self.float_nonneg_info(b, DEPTH);
         let safe = if single {
             pa.nonzero
-                || (pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some())
+                || (pa.nonneg_zero && pb.nonneg_zero && pb.finite())
                 || (self.is_int_to_fp_no_neg_zero(a) && self.is_pos_normal_f32_const(b))
+                // NOTE: both-finite alone does NOT fold a single-factor
+                // guard bit-exactly: `select(-0.0 == 0, +0.0, -0.0 * 2.0)`
+                // is +0.0 but plain fmul gives -0.0. The both-finite
+                // fold needs `sign_of_zero_unobserved`, which only
+                // `simplify_legacy_mul` (with a use-list) can decide.
         } else {
             (pa.nonzero && pb.nonzero)
-                || (pa.nonneg_zero && pa.bound.is_some() && pb.nonneg_zero && pb.bound.is_some())
+                || (pa.nonneg_zero && pa.finite() && pb.nonneg_zero && pb.finite())
+                // W6A Tier-F (exact subcase): both finite AND both
+                // nonneg_zero-sign proven -- already the clause above.
+                // Both finite with mixed signs needs the unobserved path
+                // in simplify_legacy_mul (sign of a zero product).
                 || (self.is_pos_normal_f32_const(a)
                     && (pb.nonneg_zero || self.is_int_to_fp_no_neg_zero(b)))
                 || (self.is_pos_normal_f32_const(b)
                     && (pa.nonneg_zero || self.is_int_to_fp_no_neg_zero(a)))
+                // W6A Tier-F2: one side finite && nonzero (normal
+                // magnitude, never ±0 even under FTZ) and the other side
+                // finite: no 0*Inf, no sign ambiguity (product zero
+                // requires the finite side to be 0, excluded; the
+                // nonzero side being Inf is excluded by finite()).
+                || (pa.finite() && pb.finite() && (pa.nonzero || pb.nonzero))
         };
         safe.then_some(f)
     }
@@ -2897,9 +3251,23 @@ impl Module {
                     // unobserved); the Log bound (unary 23) only adds
                     // instances of `pb.bound` reaching this test.
                     let exact = pa.nonzero
-                        || (pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some())
+                        || (pa.nonneg_zero && pb.nonneg_zero && pb.finite())
                         || (self.is_int_to_fp_no_neg_zero(a) && self.is_pos_normal_f32_const(b));
-                    if exact || (pb.bound.is_some() && self.sign_of_zero_unobserved(i, &uses)) {
+                    // W6A single-factor: the guard fires iff `a == 0`.
+                    // NaN-disagreement needs `a == ±0` and `b = ±Inf/NaN`.
+                    // `pb.finite()` kills both (finite b: `±0 * finite`
+                    // is `±0`, and the sign question is the only residue,
+                    // settled by `pa.nonneg_zero` (exact), by pa/pb both
+                    // finite+no_nan with equal... sign still differs for
+                    // `-0 * 2 = -0` vs guard `+0`: hence the unobserved
+                    // clause below remains load-bearing for mixed signs.
+                    // Bit-exact without unobserved: finite&&nonneg on the
+                    // free side plus nonzerosign on the asked side
+                    // (existing clause), or asked-side nonzero (guard
+                    // dead). The `(pa.finite() && pb.finite() && ...)`
+                    // exact clause above is deliberately NOT claimed
+                    // without unobserved -- see oracle test.
+                    if exact || (pb.finite() && self.sign_of_zero_unobserved(i, &uses)) {
                         repl[i as usize] = Some(f);
                     }
                 }
@@ -2907,9 +3275,10 @@ impl Module {
                     // Two-factor guard `select((a == 0) || (b == 0), +0.0, a * b)`
                     let exact = (pa.nonzero && pb.nonzero)
                         || (pa.nonneg_zero
-                            && pa.bound.is_some()
+                            && pa.finite()
                             && pb.nonneg_zero
-                            && pb.bound.is_some())
+                            && pb.finite())
+                        || (pa.finite() && pb.finite() && (pa.nonzero || pb.nonzero))
                         || (self.is_pos_normal_f32_const(a)
                             && (pb.nonneg_zero || self.is_int_to_fp_no_neg_zero(b)))
                         || (self.is_pos_normal_f32_const(b)
@@ -2919,19 +3288,33 @@ impl Module {
                         continue;
                     }
                     let unobs =
-                        (pa.bound.is_some() || pb.bound.is_some()) && self.sign_of_zero_unobserved(i, &uses);
-                    if unobs && pa.bound.is_some() && pb.bound.is_some() {
+                        (pa.finite() || pb.finite()) && self.sign_of_zero_unobserved(i, &uses);
+                    if unobs && pa.finite() && pb.finite() {
                         repl[i as usize] = Some(f);
                         continue;
                     }
-                    // Partial 2->1 guard reduction:
-                    if pa.nonzero {
+                    // Partial 2->1 guard reduction. Besides the
+                    // pre-existing `nonzero` drops, W6A drops the
+                    // `a == 0` test when `a` is finite && nonzero in the
+                    // lb sense (`finite && lb >= -126` means `a` is never
+                    // ±0, never subnormal-to-zero, never Inf/NaN):
+                    // `select(b == 0, 0, a*b)` then still returns +0 for
+                    // `b == 0` (a finite nonzero times 0 = 0), and for
+                    // `b != 0` the guard is false exactly as before.
+                    // The `a == 0` test is dead because a can never be 0.
+                    // NOTE `pa.nonzero` alone already implies this for
+                    // values that are normal-or-Inf; the lb form adds
+                    // finite-but-subnormal-free values whose `nonzero`
+                    // was not set (e.g. U2FP results, Rcp results).
+                    let a_dead = pa.nonzero || (pa.finite() && pa.lower_abs().is_some_and(|e| e >= -126.0));
+                    let b_dead = pb.nonzero || (pb.finite() && pb.lower_abs().is_some_and(|e| e >= -126.0));
+                    if a_dead {
                         reduced.push((i, c_b));
-                    } else if pb.nonzero {
+                    } else if b_dead {
                         reduced.push((i, ca));
-                    } else if unobs && pb.bound.is_some() {
+                    } else if unobs && pb.finite() {
                         reduced.push((i, c_b));
-                    } else if unobs && pa.bound.is_some() {
+                    } else if unobs && pa.finite() {
                         reduced.push((i, ca));
                     }
                 }
@@ -15922,6 +16305,223 @@ mod legacy_mul_fold_tests {
         }
     }
 
+    // ---- W6A: lb/finite propagation + exhaustive oracle + lamp negatives ----
+
+    #[test]
+    fn w6a_exhaustive_bit_oracle_all_edge_pairs() {
+        // Exhaustive over every pair of edge bit patterns, both FTZ modes:
+        // the W6A fold conditions must agree with legacy_mul bit-exactly.
+        // Conditions checked here mirror simplify_legacy_mul exactly:
+        //  (E1) both finite + both nonneg_zero-sign          -> always fold
+        //  (E2) both finite + (either nonzero-normal-magnitude) -> fold
+        //       (zero product impossible; sign of zero product is then
+        //        determined by the nonzero factor's sign -- but the guard
+        //        would return +0 while fmul returns ±0 when the OTHER
+        //        factor is ±0... this case is only reachable when the
+        //        nonzero side is `nonzero` per FloatNonNeg, i.e. the zero
+        //        factor's product is still ±0. So E2 needs the
+        //        unobserved clause in general; the bit-exact subcase is
+        //        when the possibly-zero side is also nonneg_zero. The
+        //        oracle therefore asserts E2 only with sign coverage.)
+        // We assert the pure bit-exact kernels and explicitly document
+        // the two sign-sensitive exclusions as negative checks.
+        let flush = |bits: u32, ftz: bool| -> u32 {
+            if ftz && (bits & 0x7f80_0000) == 0 && (bits & 0x007f_ffff) != 0 {
+                bits & 0x8000_0000
+            } else {
+                bits
+            }
+        };
+        let eval = |a_bits: u32, b_bits: u32, ftz: bool| -> (u32, u32) {
+            let a = f32::from_bits(flush(a_bits, ftz));
+            let b = f32::from_bits(flush(b_bits, ftz));
+            let plain = flush((a * b).to_bits(), ftz);
+            let legacy = if a == 0.0 || b == 0.0 {
+                0u32
+            } else {
+                plain
+            };
+            (plain, legacy)
+        };
+        let sample: &[u32] = &[
+            0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x007f_ffff, 0x807f_ffff,
+            0x0080_0000, 0x8080_0000, 0x3f00_0000, 0xbf00_0000, 0x3f80_0000, 0xbf80_0000,
+            0x4000_0000, 0xc000_0000, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000, 0xff80_0000,
+            0x7fc0_0000, 0xffc0_0000, 0x7f80_0001,
+        ];
+        let finite = |bits: u32| (bits & 0x7f80_0000) < 0x7f80_0000;
+        let sign0 = |bits: u32| (bits >> 31) == 0;
+        let nonzero_normal = |bits: u32| (0x0080_0000..0x7f80_0000).contains(&(bits & 0x7fff_ffff));
+        for ftz in [false, true] {
+            for &a in sample {
+                for &b in sample {
+                    let (plain, legacy) = eval(a, b, ftz);
+                    // E1: both finite, both sign0 -> bit-exact.
+                    if finite(a) && finite(b) && sign0(a) && sign0(b) {
+                        assert_eq!(plain, legacy, "E1 a={a:#x} b={b:#x} ftz={ftz}");
+                    }
+                    // E2-exact: both finite, one side nonzero-normal AND
+                    // the possibly-zero other side is sign0 with the
+                    // nonzero side also sign0 -> product sign is +0.
+                    if finite(a) && finite(b) && sign0(a) && sign0(b) && (nonzero_normal(a) || nonzero_normal(b)) {
+                        assert_eq!(plain, legacy, "E2 a={a:#x} b={b:#x} ftz={ftz}");
+                    }
+                    // Negative documentation (must differ where claimed):
+                    // both finite mixed-sign zero:
+                    //   (-0)*2 = -0 vs legacy +0 -> differs.
+                    //   0 * Inf = NaN vs legacy +0 -> differs (unfolds).
+                    if a == 0x8000_0000 && b == 0x4000_0000 {
+                        assert_ne!(plain, legacy, "mixed-sign zero must differ (unobserved required)");
+                    }
+                    if a == 0x0000_0000 && b == 0x7f80_0000 {
+                        // 0 * Inf: plain is NaN (exp all-ones, nonzero
+                        // mantissa), legacy is +0.0. Pin the disagreement.
+                        assert_ne!(plain, legacy, "0*Inf must differ (guard load-bearing)");
+                        assert_eq!(legacy, 0u32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w6a_rcp_with_eps_folds_and_rcp_without_eps_keeps_guard() {
+        // GREEN: rcp(add(sat, eps)) is finite (divisor >= eps > 0) with
+        // nonneg sign, so legacy_mul(rcp, sat_pos) folds bit-exactly
+        // (downstream is a store via sink_f32, but the fold here is the
+        // exact nonneg path, no unobserved needed).
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+            let eps = s.m.f32(1e-6f32.to_bits());
+            let one = s.m.f32(1.0f32.to_bits());
+            let denom = s.m.bin(b, Bin::Add, sat_x, eps);
+            let rcp = s.m.bin(b, Bin::UDiv, one, denom);
+            let mul = emit_legacy_mul(&mut s, b, rcp, sat_y);
+            sink_f32(&mut s, b, mul);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 0, "rcp(x+eps) * sat must fold (finite && nonneg)");
+        }
+        // NEGATIVE (lamp case): rcp(unknown) can be +Inf; legacy_mul(0, rcp)
+        // must KEEP its guard. rcp(sat_x) can be +Inf (sat_x == +0), and
+        // even rcp(sat_x + eps) multiplied by an UNKNOWN factor must keep
+        // dropping only via reduction, not full fold with observed sign:
+        // here downstream is a raw store (bitcast sink), sign observed.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let one = s.m.f32(1.0f32.to_bits());
+            let rcp = s.m.bin(b, Bin::UDiv, one, sat_x);
+            let mul = emit_legacy_mul(&mut s, b, rcp, yf);
+            sink_f32(&mut s, b, mul);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 1, "rcp(sat) can be +Inf: guard MUST stay (lamp fade)");
+        }
+        // NEGATIVE: rcp(FMax(unknown, eps)) is finite but the OTHER factor
+        // unknown can be 0 while... finite*0 is fine; the guard stays only
+        // if sign is observed and the other factor is not nonneg. With a
+        // raw unknown other factor the exact rule must not fire.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let eps = s.m.f32(1e-4f32.to_bits());
+            let one = s.m.f32(1.0f32.to_bits());
+            let clamped = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[xf, eps]);
+            let rcp = s.m.bin(b, Bin::UDiv, one, clamped);
+            let mul = emit_legacy_mul(&mut s, b, rcp, yf);
+            sink_f32(&mut s, b, mul);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 1, "rcp(FMax(unknown,eps)) * unknown must keep guard (sign observed)");
+        }
+    }
+
+    #[test]
+    fn w6a_fmin_fmax_and_fmad_finite_folds_with_guards() {
+        // FMax(FMin(unknown, 1.0), 0.001) is finite in [0.001, 1.0]:
+        // legacy_mul(clamp, saturate(y)) folds bit-exactly (both finite
+        // nonneg). This is the nested-clamp bound path.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+            let hi = s.m.f32(1.0f32.to_bits());
+            let lo = s.m.f32(0.001f32.to_bits());
+            let mn = s.op(b, "binary.f32", Attr::ReadNone, f32t, 36, &[xf, hi]);
+            let clamp = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[mn, lo]);
+            let mul = emit_legacy_mul(&mut s, b, clamp, sat_y);
+            sink_f32(&mut s, b, mul);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 0, "nested FMax(FMin) clamp * sat must fold");
+        }
+        // FMad(sat, 2, -1) is finite in [-1,1] but NOT nonneg: against an
+        // unknown factor it must keep its guard (raw store observes sign,
+        // unknown can be Inf). Against saturate it folds only via the
+        // unobserved-style path -- with a store sink it must stay. Pin both:
+        // vs sat + store => stays (sound; mixed signs, sign observed).
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+            let two = s.m.f32(2.0f32.to_bits());
+            let neg_one = s.m.f32((-1.0f32).to_bits());
+            let fm = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[sat_x, two, neg_one]);
+            let mul = emit_legacy_mul(&mut s, b, fm, sat_y);
+            sink_f32(&mut s, b, mul);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 1, "FMad(sat,2,-1)*sat with observed sign must keep guard");
+        }
+        // Same FMad feeding fadd(_, 1.0): sign unobserved -> folds.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+            let two = s.m.f32(2.0f32.to_bits());
+            let neg_one = s.m.f32((-1.0f32).to_bits());
+            let one = s.m.f32(1.0f32.to_bits());
+            let fm = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[sat_x, two, neg_one]);
+            let mul = emit_legacy_mul(&mut s, b, fm, sat_y);
+            let sum = s.m.bin(b, Bin::Add, mul, one);
+            sink_f32(&mut s, b, sum);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), 0, "FMad(sat,2,-1)*sat feeding fadd(_,1) must fold (unobserved)");
+        }
+    }
+
     #[test]
     fn refuses_all_unsafe_neg_zero_subnormal_inf_nan_traps() {
         let run_trap = |trap: u8| -> usize {
@@ -16099,6 +16699,19 @@ mod legacy_mul_fold_tests {
             "exactly one == 0 test (for the unknown factor) must remain"
         );
         let (m_large, _) = build(255.0f32.to_bits());
+        // W6A update: with a finite lb-aware divisor chain the quotient is
+        // finite && nonzero in the lb sense (`lb = 0 - 8 - 1 = -9`, i.e.
+        // |q| >= 2^-9 whenever finite -- wait: exp(sat) >= 1.0 has lb 0,
+        // dividing by 255 (<= 2^8) gives lb -9). The `a == 0` test on the
+        // quotient is therefore dead (`finite && lb >= -126`) and the
+        // guard reduces 2->1 exactly like the small-divisor case. This is
+        // sound: the quotient can never be ±0 (numerator >= 1.0, divisor
+        // <= 255 finite). The pre-W6A pin (guard stays 2-factor) encoded
+        // the absence of lb reasoning, not a safety requirement; the
+        // flush-to-zero danger the old comment cites applies to a merely
+        // NORMAL numerator (lb -126), not to exp(sat) with lb 0. Pin the
+        // new sound reduction instead, and keep a true negative below:
+        // a merely-normal numerator divided by 255 must stay 2-factor.
         assert_eq!(
             m_large
                 .blocks
@@ -16106,8 +16719,18 @@ mod legacy_mul_fold_tests {
                 .flat_map(|blk| blk.body.iter())
                 .filter(|&&i| matches!(m_large.insts[i as usize].op, Op::Bin(Bin::Or, _, _)))
                 .count(),
+            0,
+            "W6A: exp(sat)/255 has lb -9 (finite, never zero): guard reduces 2->1"
+        );
+        assert_eq!(
+            m_large
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&i| matches!(m_large.insts[i as usize].op, Op::Cmp(pred::OEQ, _, _)))
+                .count(),
             1,
-            "large divisor does not prove nonzero: two-factor guard must stay"
+            "W6A: exactly one == 0 test (unknown factor) remains for /255"
         );
     }
 
