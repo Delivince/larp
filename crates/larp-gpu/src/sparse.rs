@@ -265,6 +265,17 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether any buffer of `class` has already been made whole in place of a
+/// reserved one (i.e. the host could not reserve that class). Callers that
+/// size a *following* allocation differently for whole-committed buffers
+/// (pieces' `LARP_GEOMETRY_SLAB_MB`, Wave 14A) gate on this so a sparse
+/// reservation is never shrunk speculatively: the first slab of a class
+/// is always asked at the full size, and only once the host has refused
+/// does the shrink apply.
+pub(crate) fn made_whole(class: Class) -> bool {
+    WHOLE[class as usize].load(Ordering::Relaxed) > 0
+}
+
 /// Round a non-empty byte width up to whole chunks without overflowing.
 fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
     if chunk == 0 {

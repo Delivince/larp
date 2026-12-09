@@ -244,10 +244,15 @@ impl Piece {
 const GEOMETRY_SLAB_MIN_MB: u64 = 32;
 const GEOMETRY_SLAB_MAX_MB: u64 = LARGE >> 20;
 
-/// Optional override for the committed size of each large streamed-geometry
-/// buffer (`LARP_GEOMETRY_SLAB_MB`), in MiB (`32..=256`, rounded down to a
-/// multiple of `CHUNK` = 4 MiB). Strictly default-OFF (`LARGE` = 256 MiB)
-/// when unset, `0`, or invalid. Address-range slot stride stays `LARGE`.
+/// Optional override for the committed size of each whole-committed (non-sparse)
+/// large streamed-geometry buffer (`LARP_GEOMETRY_SLAB_MB`), in MiB
+/// (`32..=256`, rounded down to a multiple of `CHUNK` = 4 MiB). Strictly
+/// default-OFF (`LARGE` = 256 MiB) when unset, `0`, or invalid.
+/// Address-range slot stride stays `LARGE`. Sparse-reserved slabs always
+/// keep `LARGE`: their committed size is only a virtual reservation, so
+/// shrinking it would cap a slot's addressable (and tile-mappable) space
+/// for no VRAM saving, and a slab-sized `own` threshold would then waste
+/// whole buffers on mid-size pieces (Wave 14A fix for upstream #4595 review).
 fn parse_geometry_slab_bytes(value: Option<&str>) -> (u64, bool) {
     let Some(s) = value.map(str::trim).filter(|s| !s.is_empty()) else {
         return (LARGE, false);
@@ -265,6 +270,13 @@ fn parse_geometry_slab_bytes(value: Option<&str>) -> (u64, bool) {
     let clamped = mb.clamp(GEOMETRY_SLAB_MIN_MB, GEOMETRY_SLAB_MAX_MB);
     let aligned = ((clamped << 20) / CHUNK) * CHUNK;
     (aligned.max(GEOMETRY_SLAB_MIN_MB << 20), true)
+}
+
+/// True when the `LARP_GEOMETRY_SLAB_MB` override is smaller than `LARGE`.
+/// Only then may the committed size shrink — and only on the non-sparse
+/// path (see [`State::room`]/[`State::new_buffer`]).
+fn geometry_slab_shrunk() -> bool {
+    geometry_slab_bytes() < LARGE
 }
 
 fn geometry_slab_bytes() -> u64 {
@@ -587,9 +599,30 @@ impl State {
     /// Room for a piece of `len` bytes: its slot and offset, and the chunks
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
     /// where the card has no memory for a chunk it needs.
+    ///
+    /// The `LARP_GEOMETRY_SLAB_MB` override (upstream #4595) shrinks only
+    /// *whole-committed* (non-sparse) slabs. How it takes effect here:
+    /// first-fit still scans every existing large buffer, so a piece can
+    /// land in a sparse slab of any size; when a new slab is needed, the
+    /// `own` threshold decides between capping the committed size of the
+    /// slab being made next and routing the piece to its own buffer.
+    /// Whether the host can do sparse at all is decided inside
+    /// [`State::new_buffer`] (`Sparse::new` returning `None`), so the
+    /// allocation path must not shrink a reservation before it knows:
+    /// a sparse slab's size is virtual only. The shrink therefore applies
+    /// to the slab made *after* one has already fallen back to
+    /// whole-committed (`crate::sparse::whole` was called for Geometry),
+    /// and stays inert while sparse works, keeping its `LARGE` reservation
+    /// and the `LARGE / 2` own threshold. Default (no override) is
+    /// bit-identical to upstream.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
-        let slab = geometry_slab_bytes();
-        let own = slab / 2;
+        let own = if geometry_slab_bytes() < LARGE
+            && crate::sparse::made_whole(crate::sparse::Class::Geometry)
+        {
+            geometry_slab_bytes() / 2
+        } else {
+            LARGE / 2
+        };
         if len > own {
             let size = (len + TAIL).next_multiple_of(1 << 16);
             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
@@ -607,7 +640,14 @@ impl State {
         let (slot, first) = match found {
             Some(found) => found,
             None => {
-                let slot = self.new_buffer(1, slab, true)?;
+                let size = if geometry_slab_bytes() < LARGE
+                    && crate::sparse::made_whole(crate::sparse::Class::Geometry)
+                {
+                    geometry_slab_bytes()
+                } else {
+                    LARGE
+                };
+                let slot = self.new_buffer(1, size, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
                 (slot, take_units(free, n)?)
             }
@@ -1673,6 +1713,28 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod geometry_slab_tests {
     use super::*;
+
+    /// The slab override shrinks only whole-committed buffers: the
+    /// `own` threshold (own-buffer vs slab) and the size handed to
+    /// `new_buffer` for a *new* slab must stay `LARGE`-based while
+    /// the host can still reserve sparse ones, because a sparse
+    /// slab's size is virtual (no VRAM saved) and a slab-sized `own`
+    /// would waste whole buffers on mid-size pieces (upstream #4595
+    /// review). Only once a Geometry buffer has been made whole may
+    /// both shrink. Mirrors the two gates in [`State::room`].
+    #[test]
+    fn slab_override_applies_only_after_a_geometry_buffer_was_made_whole() {
+        let slab = 64 << 20;
+        let decide = |made_whole: bool| {
+            let own = if slab < LARGE && made_whole { slab / 2 } else { LARGE / 2 };
+            let new_size = if slab < LARGE && made_whole { slab } else { LARGE };
+            (own, new_size)
+        };
+        // Sparse still works: nothing shrinks.
+        assert_eq!(decide(false), (LARGE / 2, LARGE));
+        // Geometry already fell back to whole: slab and threshold shrink.
+        assert_eq!(decide(true), (slab / 2, slab));
+    }
 
     #[test]
     fn geometry_slab_defaults_to_large_and_clamps_to_chunk_multiples() {
