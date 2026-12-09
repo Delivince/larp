@@ -1318,6 +1318,12 @@ fn bindings(
     if root_dwords(&made.0) <= 64 || !promoted.contains(&true) {
         return Some(made);
     }
+    // How often a pipeline gives up its stages' root SRVs of table constant views (the
+    // number that says whether a cheaper overflow than the lists is worth having).
+    static FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let direct: usize = made.2.iter().map(|s| s.plan.direct.len()).sum();
+    tracing::debug!(dwords = root_dwords(&made.0), direct, pipelines = n, "host root signature: past 64 dwords, constant views read through the lists");
     bindings_as(stages, &promoted).or(Some(made))
 }
 
@@ -2090,5 +2096,71 @@ mod direct_tests {
             bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
         assert_eq!(root_dwords(&params), 32 + 30);
         assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
+    }
+
+    /// A stage as `bindings` takes it, translated as `host` (no lists variant).
+    fn stage_of(host: larp_shader::emit::HostShader) -> Arc<Shader> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(Translated {
+            host,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+        }));
+        Arc::new(Shader {
+            stage: "stage",
+            hash: "stage".to_owned(),
+            container: Vec::new(),
+            translated: cell,
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+        })
+    }
+
+    /// The host lays out no stage in more dwords than the translator's bound
+    /// (`larp_shader::emit::root_dwords_bound`), and any two graphics stages within the
+    /// translator's budget fit one root signature with no fallback to the lists: the
+    /// translator's rule and budget are pinned to the host's layout and its 64 dwords.
+    #[test]
+    fn stages_within_the_translators_budget_fit_together() {
+        use larp_shader::emit::{DIRECT_BUDGET_GRAPHICS, MAX_DIRECT_SLOTS, ROOT_DWORDS, SLOT_FAULTS, UserData};
+        let mut stages = Vec::new();
+        for user in (0..=DIRECT_BUDGET_GRAPHICS).step_by(4) {
+            for direct in 0..=MAX_DIRECT_SLOTS {
+                for lists in [false, true] {
+                    for uavs in [&[][..], &[SLOT_FAULTS], &[1], &[1, SLOT_FAULTS]] {
+                        let mut s = larp_shader::emit::host::stub_ps();
+                        if user > 0 {
+                            s.user_data =
+                                vec![UserData { index: user - 1, slot: 0, root: larp_shader::RootType::Constants, dword: user - 1 }];
+                        }
+                        s.root_srvs = lists.then_some(SLOT_TABLES).into_iter().chain((0..direct).map(|k| SLOT_DIRECT_BASE + k)).collect();
+                        s.direct_constants = (0..direct)
+                            .map(|k| DirectConstant { root_slot: SLOT_DIRECT_BASE + k, table_param: 0, entry: u32::from(k), end: 16 })
+                            .collect();
+                        s.root_uavs = uavs.to_vec();
+                        if s.root_dwords_bound() <= DIRECT_BUDGET_GRAPHICS {
+                            stages.push((s.root_dwords_bound(), stage_of(s)));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(stages.len() > 100, "{} stages", stages.len());
+        for (bound, s) in &stages {
+            let (params, _, _) = bindings_as(&[(s, D3D12_SHADER_VISIBILITY_PIXEL, false)], &[false]).expect("translated");
+            assert!(root_dwords(&params) <= *bound, "host {} > bound {bound}", root_dwords(&params));
+        }
+        for (_, a) in &stages {
+            for (_, b) in &stages {
+                let pair = [(a, D3D12_SHADER_VISIBILITY_VERTEX, false), (b, D3D12_SHADER_VISIBILITY_PIXEL, false)];
+                let (params, _, bound) = bindings(&pair).expect("translated");
+                assert!(root_dwords(&params) <= ROOT_DWORDS, "{} dwords", root_dwords(&params));
+                assert!(bound.iter().all(|s| !s.lists), "fell back to the lists within the budget");
+            }
+        }
     }
 }

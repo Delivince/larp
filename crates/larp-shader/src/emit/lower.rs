@@ -281,21 +281,16 @@ fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u3
     found
 }
 
-/// The root signature dwords the host spends on `l`'s bindings (`larp-gpu`'s `HostPipeline`):
-/// its user data, two a root view, one the lists' table; two a root UAV (some are one-view
-/// tables, one).
+/// The root signature dwords the host spends on `l`'s bindings at most
+/// ([`super::root_dwords_bound`]).
 fn root_dwords(l: &Lowered) -> u32 {
-    let user = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
-    let srvs: u32 = l.root_srvs.iter().map(|&s| if s == super::shader::SLOT_TABLES { 1 } else { 2 }).sum();
-    user + srvs + 2 * (l.root_cbvs.len() + l.root_uavs.len()) as u32
+    super::root_dwords_bound(&l.user_data, &l.root_srvs, l.root_cbvs.len(), l.root_uavs.len())
 }
 
 /// The most root signature dwords ([`root_dwords`]) a program may reach with views read
-/// through root SRVs of their own: D3D12 allows 64 to a root signature, which a graphics
-/// pipeline's stages share (a vertex or mesh stage and a pixel stage, 30 each, with room for
-/// the quad mask stage's); a compute one has it alone.
+/// through root SRVs of their own ([`super::DIRECT_BUDGET_GRAPHICS`], [`super::DIRECT_BUDGET_COMPUTE`]).
 fn direct_budget(stage: HwStage) -> u32 {
-    if stage == HwStage::Cs { 56 } else { 30 }
+    if stage == HwStage::Cs { super::DIRECT_BUDGET_COMPUTE } else { super::DIRECT_BUDGET_GRAPHICS }
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;

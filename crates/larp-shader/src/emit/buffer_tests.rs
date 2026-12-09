@@ -459,7 +459,35 @@ pub(super) mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
-        run_and_read(host, shader, cases, typed, 1)
+        run_bound(host, shader, cases, typed, &Bound::default())
+    }
+
+    /// What [`run_bound`] binds besides [`run`]'s zeros: the table's list (t252) as
+    /// these dwords, a raw view in the view heap (slot, bytes, the view's size in bytes),
+    /// and root SRVs at these slots on these bytes.
+    #[derive(Default)]
+    struct Bound {
+        list: Vec<u32>,
+        raw: Option<(usize, Vec<u8>, u32)>,
+        root_srvs: Vec<(u8, Vec<u8>)>,
+    }
+
+    /// An upload buffer holding `bytes` (at least 256).
+    fn uploaded(device: &ID3D12Device, bytes: &[u8]) -> Result<ID3D12Resource, String> {
+        let b = buffer(device, (bytes.len() as u64).max(256), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a mapped upload buffer at least `bytes.len()` long.
+        unsafe {
+            b.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+            b.Unmap(0, None);
+        }
+        Ok(b)
+    }
+
+    /// [`run`] with `bound`'s list, heap view and root SRVs.
+    fn run_bound(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, bound: &Bound) -> Result<Vec<u32>, String> {
+        run_and_read(host, shader, cases, typed, 1, bound)
     }
 
     pub(in crate::emit) fn wave_hosts(width: u32) -> Vec<(String, Host)> {
@@ -484,10 +512,10 @@ pub(super) mod gpu {
     }
 
     pub(in crate::emit) fn run_words(host: &Host, shader: &HostShader, case: [u32; 4], words: usize) -> Result<Vec<u32>, String> {
-        run_and_read(host, shader, &[case], None, words)
+        run_and_read(host, shader, &[case], None, words, &Bound::default())
     }
 
-    fn run_and_read(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize) -> Result<Vec<u32>, String> {
+    fn run_and_read(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>, words: usize, bound: &Bound) -> Result<Vec<u32>, String> {
         assert!((1..=1024).contains(&words));
         let bytes = 4 * words as u64;
         let (root, pso) = host.compute_pipeline(shader)?;
@@ -536,6 +564,20 @@ pub(super) mod gpu {
             for k in 1..16 {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
+            }
+            let mut kept = Vec::new();
+            if let Some((slot, bytes, size)) = &bound.raw {
+                let b = uploaded(device, bytes)?;
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: size / 4, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+                    },
+                };
+                device.CreateShaderResourceView(&b, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step });
+                kept.push(b);
             }
             let strides = buffer(device, 1 << 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
             let mut p = std::ptr::null_mut();
@@ -599,6 +641,17 @@ pub(super) mod gpu {
                     0 => list.SetComputeRootConstantBufferView(param, zero_va),
                     1 if slot == super::super::SLOT_STRIDES => {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
+                    }
+                    1 if slot == super::super::SLOT_TABLES && !bound.list.is_empty() => {
+                        let words: Vec<u8> = bound.list.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let b = uploaded(device, &words)?;
+                        list.SetComputeRootShaderResourceView(param, b.GetGPUVirtualAddress());
+                        kept.push(b);
+                    }
+                    1 if let Some((_, bytes)) = bound.root_srvs.iter().find(|r| r.0 == slot) => {
+                        let b = uploaded(device, bytes)?;
+                        list.SetComputeRootShaderResourceView(param, b.GetGPUVirtualAddress());
+                        kept.push(b);
                     }
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
@@ -1736,11 +1789,9 @@ pub(super) mod gpu {
         (shader, super::super::shader::HEAP_HANDLES.with(|h| h.take()).len())
     }
 
-    /// The root signature dwords of `s`'s bindings, as `larp-gpu`'s host pipeline lays them
-    /// out (a root UAV taken as two).
+    /// The root signature dwords of `s`'s bindings ([`HostShader::root_dwords_bound`]).
     fn root_dwords(s: &HostShader) -> u32 {
-        let srvs: u32 = s.root_srvs.iter().map(|&r| if r == super::super::SLOT_TABLES { 1 } else { 2 }).sum();
-        s.user_data_dwords() + srvs + 2 * (s.root_cbvs.len() + s.root_uavs.len()) as u32
+        s.root_dwords_bound()
     }
 
     /// A table's constant view read only at offsets fixed in the code is read through a root
@@ -1832,13 +1883,92 @@ pub(super) mod gpu {
         let (mesh, _) = mesh_translated(&views(8));
         let kept = mesh.direct_constants.len();
         assert!((3..16).contains(&kept), "{:?}", order(&mesh));
-        assert!(root_dwords(&mesh) <= 30, "{} dwords: {:?}", root_dwords(&mesh), order(&mesh));
+        assert!(root_dwords(&mesh) <= super::super::DIRECT_BUDGET_GRAPHICS, "{} dwords: {:?}", root_dwords(&mesh), order(&mesh));
         let want: Vec<(u8, u32)> =
             [16, 15].into_iter().chain(1..).take(kept).enumerate().map(|(k, e)| (128 + k as u8, e)).collect();
         assert_eq!(order(&mesh), want);
         let compute = build_cs_full(&views(4), false, [1, 1, 1], false, true, None, |_| {});
         assert_eq!(compute.direct_constants.len(), 16, "{:?}", order(&compute));
-        assert!(root_dwords(&compute) <= 56, "{} dwords", root_dwords(&compute));
+        assert!(root_dwords(&compute) <= super::super::DIRECT_BUDGET_COMPUTE, "{} dwords", root_dwords(&compute));
+    }
+
+    /// The same program translated twice, its constant view through a root SRV of its own
+    /// and through the lists, each bound as the host binds it, reads the same dword on the
+    /// hardware and on WARP: for loads before, across and past the view's 256-byte rounding,
+    /// over views of every size around them. Through the lists: the list's word for entry 1
+    /// names heap slot 5, a raw view of the view's size rounded up to 256 bytes (`raw_at`,
+    /// zeros past it). Through the root SRV: the bytes `direct_plan` binds, in place or the
+    /// view's bytes then zeros. Bound as #3458's head bound them (in place, on to the
+    /// buffer's end), some of them read other bytes: the test can fail.
+    #[test]
+    fn a_root_srv_of_a_constant_view_reads_what_the_lists_read() {
+        use super::super::{DirectPlan, DirectSource, direct_plan};
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The buffer the view's bytes lie in, no dword zero (fixed seed).
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let bytes: Vec<u8> = (0..1 << 16)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x as u8) | 1
+            })
+            .collect();
+        let dword = |b: &[u8], at: u32| u32::from_le_bytes(b[at as usize..at as usize + 4].try_into().unwrap());
+        let mut ran = 0;
+        let mut head_differs = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            ran += 1;
+            for offset in [0u32, 16, 224, 240, 256, 272, 496, 4080] {
+                // s[12:15] = entry 1's descriptor; s[16:19] = its 16 bytes at `offset`; v0 = s19.
+                let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
+                body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, offset, NO_SOFFSET));
+                body.push(vop1(0x001, 0, sgpr(19)));
+                let (direct, _) = constants_cs(&body);
+                let d = *direct.direct_constants.first().expect("read through a root SRV of its own");
+                let (lists, _) = lower::with_lists(|| constants_cs(&body));
+                assert!(lists.direct_constants.is_empty());
+                let read = offset + 12;
+                let mut sizes = vec![4, 16, 252, 256, 260, 4096];
+                sizes.extend([read, read + 4, d.end, d.end + 4].into_iter().map(|s| s.next_multiple_of(4)));
+                for size in sizes {
+                    let rounded = size.next_multiple_of(256);
+                    let through_lists = Bound {
+                        list: vec![0, 5],
+                        raw: Some((5, bytes.clone(), rounded)),
+                        ..Default::default()
+                    };
+                    let a = run_bound(&host, &lists, &[[0; 4]], None, &through_lists).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                    // What the list read: the view's dword, or zeros past its rounding.
+                    let want = if read + 4 <= rounded { dword(&bytes, read) } else { 0 };
+                    assert_eq!(a, want, "{label}: lists, offset {offset}, size {size}");
+                    let bound = match direct_plan(DirectSource::Card, bytes.len() as u64, size, d.end) {
+                        DirectPlan::InPlace => bytes.clone(),
+                        DirectPlan::Padded { copy, .. } => {
+                            let mut b = bytes[..copy as usize].to_vec();
+                            b.resize(bytes.len(), 0);
+                            b
+                        }
+                    };
+                    let through_root = Bound { root_srvs: vec![(d.root_slot, bound)], ..Default::default() };
+                    let b = run_bound(&host, &direct, &[[0; 4]], None, &through_root).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                    assert_eq!(b, a, "{label}: offset {offset}, size {size}, end {}", d.end);
+                    // #3458's head: in place on to the buffer's end.
+                    let head = Bound { root_srvs: vec![(d.root_slot, bytes.clone())], ..Default::default() };
+                    let h = run_bound(&host, &direct, &[[0; 4]], None, &head).unwrap_or_else(|e| panic!("{label}: {e}"))[0];
+                    head_differs += usize::from(h != a);
+                }
+            }
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+        assert!(head_differs > 0, "the test cannot tell #3458's head's binding from the list's");
     }
 
     /// A wave64 program on a wave32 host, in a group of one console wave and of two: each
