@@ -39,6 +39,22 @@
 //! `LARP_BENCH_N=<n>` the measured iterations (default 100, after 10
 //! warmup). [`DEFAULT_HASHES`] are the hottest compute programs of the
 //! last `LARP_CARD_TIMES` steady log.
+//!
+//! Steady-state power mode (Wave 8C): with `LARP_BENCH_STEADY_MS=<ms>`
+//! set (positive integer), `bench_top_cs_on_5090` delegates to
+//! `bench_steady_power_on_5090`'s runner instead of the burst sweep:
+//! each of the heaviest compute shaders is re-dispatched back-to-back
+//! for `<ms>` milliseconds (250-dispatch batches, 3 lists in flight,
+//! so the GPU queue never drains) while a background thread polls
+//! `nvidia-smi` (power, SM clock, GPU util) every 200 ms. The first
+//! 400 ms (clock/power ramp-up) are discarded; the report carries the
+//! steady-state median/max watts, SM MHz, util % and sustained
+//! us/dispatch. Unset, everything above is exactly the fast burst
+//! bench. Run the steady mode either way:
+//! ```text
+//! LARP_BENCH_STEADY_MS=1500 LARP_BENCH_RECORDS=<created-shaders.bin> \
+//!   cargo test -p larp-gpu --release --lib bench_steady_power_on_5090 -- --ignored --nocapture --test-threads=1
+//! ```
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +74,33 @@ const DEFAULT_HASHES: [&str; 12] = [
     "6d7fe7745ab9c6d8",
     "55679a0547649d0b",
 ];
+
+/// Wave 8C steady-state set: the heaviest CS programs only
+/// (`915e`/`87df` are the same shader modulo one constant; both stay
+/// so an A/B can prove the harness sees them as one datapoint).
+const STEADY_HASHES: [&str; 5] = [
+    "915ed81ea580a276",
+    "87df99711607dd60",
+    "8bbcbda6008eaa37",
+    "6697dff15287e544",
+    "5a51983c7d66607b",
+];
+/// Default steady window when `bench_steady_power_on_5090` runs
+/// without `LARP_BENCH_STEADY_MS` (long enough for clocks and board
+/// power to settle; the burst bench stays the 10 s default path).
+const STEADY_DEFAULT_MS: u64 = 1500;
+/// Dispatches per recorded batch list (~250 x 77 us = ~19 ms of GPU
+/// work per batch on the heaviest shaders, so replays are cheap and
+/// the queue stays fed).
+const STEADY_BATCH: usize = 250;
+/// Recorded batch lists kept in flight/submitted ahead of the fence
+/// waits, so the GPU queue never runs dry between batches.
+const STEADY_INFLIGHT: usize = 3;
+/// `nvidia-smi` poll interval in the background sampler thread.
+const STEADY_POLL_MS: u64 = 200;
+/// Ramp-up discarded from both the power samples and the per-batch
+/// timings (capped at a third of the window for short test runs).
+const STEADY_RAMP_MS: u64 = 400;
 
 /// Dummy buffer behind every root SRV/UAV.
 const DUMMY_BYTES: u64 = 16 << 20;
@@ -364,6 +407,99 @@ fn sample_power_w(smi: &Path) -> Option<f64> {
         .next()
 }
 
+/// One steady-state `nvidia-smi` sample, stamped on the bench clock
+/// (milliseconds since the steady loop started).
+#[cfg(test)]
+struct SteadySample {
+    ms: f64,
+    w: f64,
+    sm_mhz: f64,
+    util_pct: f64,
+}
+
+/// Leading unsigned number of one `nvidia-smi` csv field (`213.45`,
+/// `2450`, `97 %` all parse; trailing unit text is ignored).
+#[cfg(test)]
+fn steady_num(field: &str) -> Option<f64> {
+    let num: String = field
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse::<f64>().ok()
+}
+
+/// One `(power W, SM MHz, GPU util %)` sample from
+/// `nvidia-smi --query-gpu=power.draw,clocks.sm,utilization.gpu`.
+/// `None` on any failure; the bench reports `na`, never dies for it.
+#[cfg(test)]
+fn sample_steady_metrics(smi: &Path) -> Option<(f64, f64, f64)> {
+    let out = std::process::Command::new(smi)
+        .args([
+            "--query-gpu=power.draw,clocks.sm,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?;
+    let mut fields = line.split(',');
+    Some((
+        steady_num(fields.next()?)?,
+        steady_num(fields.next()?)?,
+        steady_num(fields.next()?)?,
+    ))
+}
+
+/// Background sampler for the steady bench: polls `sample_steady_metrics`
+/// every [`STEADY_POLL_MS`] until `stop` is set, stamping each sample on
+/// the bench clock that started at `started`.
+#[cfg(test)]
+fn steady_poll_loop(
+    smi: PathBuf,
+    started: std::time::Instant,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<SteadySample> {
+    use std::sync::atomic::Ordering;
+    let mut out = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        if let Some((w, sm_mhz, util_pct)) = sample_steady_metrics(&smi) {
+            out.push(SteadySample {
+                ms: started.elapsed().as_secs_f64() * 1000.0,
+                w,
+                sm_mhz,
+                util_pct,
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(STEADY_POLL_MS));
+    }
+    out
+}
+
+/// The `LARP_BENCH_STEADY_MS` window in milliseconds, when set to a
+/// positive integer. Anything else (unset, `0`, unparsable) is off, so
+/// the default burst bench is untouched unless explicitly opted in.
+#[cfg(test)]
+fn steady_ms_from_env() -> Option<u64> {
+    let v = std::env::var("LARP_BENCH_STEADY_MS").ok()?;
+    v.trim().parse::<u64>().ok().filter(|&ms| ms > 0)
+}
+
+/// `(median, max)` of a steady sample column (`NaN`s when empty).
+#[cfg(test)]
+fn steady_median_max(xs: &[f64]) -> (f64, f64) {
+    if xs.is_empty() {
+        return (f64::NAN, f64::NAN);
+    }
+    (
+        median_ms(xs),
+        xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+    )
+}
+
 /// Creates a `ID3D12CommandList` of `list_type` paired with its allocator.
 /// `None` on failure so the frontend bench can skip a queue type it
 /// cannot build (e.g. no COMPUTE queue) instead of dying whole.
@@ -471,9 +607,23 @@ mod tests {
     /// ```
     /// or `LARP_BENCH_RECORDS=<created-shaders.bin>` to translate in-process
     /// (the FAST_LEGACY_MUL A/B: set the switch, run once per value).
+    /// With `LARP_BENCH_STEADY_MS=<ms>` set this delegates to the
+    /// steady-state power bench (`run_steady_power_bench`) instead.
     #[test]
     #[ignore = "needs a real D3D12 device (RTX 5090) and translated CS DXIL"]
     fn bench_top_cs_on_5090() {
+        // Wave 8C: with LARP_BENCH_STEADY_MS set, delegate to the
+        // steady-state power bench (same harness, same hashes arg;
+        // the steady runner defaults to the heaviest five CS).
+        if let Some(ms) = steady_ms_from_env() {
+            run_steady_power_bench(ms);
+            return;
+        }
+        if std::env::var_os("LARP_BENCH_STEADY_MS").is_some() {
+            eprintln!(
+                "BENCHOUT steady_ms_env_invalid (need a positive integer ms); running the burst bench"
+            );
+        }
         let dxil_dir = std::env::var_os("LARP_BENCH_DXIL_DIR").map(PathBuf::from);
         let records = std::env::var_os("LARP_BENCH_RECORDS").map(PathBuf::from);
         assert!(
@@ -724,6 +874,332 @@ mod tests {
         unsafe { rb.Unmap(0, None) };
         eprintln!(
             "BENCHOUT done removed_ok={}",
+            unsafe { device.GetDeviceRemovedReason() }.is_ok()
+        );
+    }
+
+    /// Wave 8C steady-state power/occupancy bench on a real RTX 5090:
+    /// sustains each heavy CS at the bench grid for `LARP_BENCH_STEADY_MS`
+    /// milliseconds (default [`STEADY_DEFAULT_MS`]) with no queue gaps,
+    /// polling `nvidia-smi` (power.draw, clocks.sm, utilization.gpu) in a
+    /// background thread every 200 ms. This replaces the burst bench's
+    /// before/after single power samples, which cannot resolve sustained
+    /// watts on a sub-10 ms burst (Wave 8A section 0).
+    ///
+    /// Per shader one `BENCHSTEADY` line: sustained `median_us` per
+    /// dispatch (post-ramp batch brackets), `power_median_w`/
+    /// `power_max_w`, `sm_median_mhz`/`sm_max_mhz`, `util_median_pct`/
+    /// `util_max_pct` over the post-ramp window, plus the batch/dispatch
+    /// counts that produced them. `LARP_BENCH_HASHES` overrides the
+    /// shader set (default [`STEADY_HASHES`]); `LARP_BENCH_DISPATCH`
+    /// still sets the grid (records path default: 256x64x1).
+    ///
+    /// ```text
+    /// LARP_BENCH_STEADY_MS=1500 LARP_BENCH_RECORDS=<created-shaders.bin> \
+    ///   cargo test -p larp-gpu --release --lib bench_steady_power_on_5090 -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "needs a real D3D12 device (RTX 5090) and translated CS DXIL; >=1.5 s per shader"]
+    fn bench_steady_power_on_5090() {
+        let ms = steady_ms_from_env().unwrap_or(STEADY_DEFAULT_MS);
+        run_steady_power_bench(ms);
+    }
+
+    /// The steady-state runner behind `bench_steady_power_on_5090`
+    /// (also reached from `bench_top_cs_on_5090` when
+    /// `LARP_BENCH_STEADY_MS` is set). Records [`STEADY_INFLIGHT`] batch
+    /// lists of [`STEADY_BATCH`] dispatches each (root state set once
+    /// per batch: the bindings are identical for every dispatch), then
+    /// replays them round-robin with up to [`STEADY_INFLIGHT`] batches
+    /// in flight - the fence only gates reuse of a slot, never the GPU
+    /// queue - until the window ends, then drains. Each slot carries
+    /// its own two-stamp bracket + resolve, read back only after that
+    /// slot's fence passes and before the slot is reused, so the
+    /// reported us/dispatch is the sustained span of whole batches
+    /// under steady clocks, with the ramp-up batches discarded.
+    fn run_steady_power_bench(steady_ms: u64) {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct SteadySlot {
+            // Held for the slot's whole life: an allocator must outlive
+            // every replay of its list (last replay is fence-drained
+            // before the slots drop at the end of the shader's window).
+            #[allow(dead_code)]
+            alloc: ID3D12CommandAllocator,
+            list: ID3D12GraphicsCommandList,
+            qheap: ID3D12QueryHeap,
+            rb: ID3D12Resource,
+            mapped: *mut std::ffi::c_void,
+        }
+
+        let dxil_dir = std::env::var_os("LARP_BENCH_DXIL_DIR").map(PathBuf::from);
+        let records = std::env::var_os("LARP_BENCH_RECORDS").map(PathBuf::from);
+        assert!(
+            dxil_dir.is_some() || records.is_some(),
+            "set LARP_BENCH_DXIL_DIR (dumped .dxil) or LARP_BENCH_RECORDS (created-shaders.bin)"
+        );
+        let hashes_owned: Vec<String> = std::env::var("LARP_BENCH_HASHES")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hashes: Vec<&str> = if hashes_owned.is_empty() {
+            STEADY_HASHES.to_vec()
+        } else {
+            hashes_owned.iter().map(String::as_str).collect()
+        };
+        let entries = bench_entries(dxil_dir.as_deref(), records.as_deref(), &hashes);
+        assert!(!entries.is_empty(), "no benchmarkable compute shader found");
+
+        let ramp_ms = STEADY_RAMP_MS.min(steady_ms / 3);
+        let ramp_f = ramp_ms as f64;
+        let smi_path = smi_command();
+        let fast = std::env::var_os("LARP_SHADER_FAST_LEGACY_MUL").is_some_and(|v| v == "1");
+        let safe_fast =
+            std::env::var_os("LARP_SHADER_SAFE_FAST_LEGACY_MUL").is_some_and(|v| v == "1");
+        let licm_env = std::env::var("LARP_SHADER_OPT_LICM").unwrap_or_default();
+        eprintln!(
+            "BENCHSTEADY header steady_ms={steady_ms} ramp_ms={ramp_ms} batch={STEADY_BATCH} inflight={STEADY_INFLIGHT} poll_ms={STEADY_POLL_MS} fast_legacy_mul={} safe_fast_legacy_mul={} licm_env={} sampler={}",
+            if fast { 1 } else { 0 },
+            if safe_fast { 1 } else { 0 },
+            licm_env,
+            smi_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_owned())
+        );
+
+        let Some(device) = hardware_device() else {
+            panic!("no real D3D12 device on this machine");
+        };
+        let queue: ID3D12CommandQueue = unsafe {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: 0,
+                    Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .expect("a direct queue")
+        };
+        let freq = unsafe { queue.GetTimestampFrequency() }.unwrap_or(1);
+        let fence: ID3D12Fence =
+            unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let mut fence_value = 0u64;
+
+        let srv_buf = dummy_buffer(&device, DUMMY_BYTES);
+        let uav_buf = dummy_buffer(&device, DUMMY_BYTES);
+        let cbv_buf = dummy_buffer(&device, CBV_BYTES);
+        let (fill_allocator, fill_list) =
+            make_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("fill list");
+        fill_ones(
+            &device,
+            &queue,
+            &fill_allocator,
+            &fill_list,
+            &fence,
+            &mut fence_value,
+            &srv_buf,
+            DUMMY_BYTES,
+        );
+        drop(fill_allocator);
+        drop(fill_list);
+
+        for entry in &entries {
+            let host = larp_shader::emit::host::Host {
+                device: device.clone(),
+            };
+            let (root, pso) = match host.compute_pipeline(&entry.host_shader) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("BENCHSTEADY hash={} stage=refused reason={e}", entry.hash);
+                    continue;
+                }
+            };
+            let (gx, gy, gz) = groups_for(entry.numthreads);
+            let dwords = entry.host_shader.user_data_dwords().max(1) as usize;
+            let constants = vec![1u32; dwords];
+            let hs = &entry.host_shader;
+
+            // Record the in-flight pool once; the window only replays
+            // these closed lists (ExecuteCommandLists on a closed list
+            // replays its recording verbatim).
+            let mut slots: Vec<SteadySlot> = Vec::with_capacity(STEADY_INFLIGHT);
+            for _ in 0..STEADY_INFLIGHT {
+                let (alloc, list) =
+                    make_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("steady list");
+                let (qheap, rb, mapped) = timestamp_rig(&device, 2);
+                // SAFETY: an open list, our heap, root and PSO live.
+                // Root state is bound once per batch: constants and
+                // buffer views are the same for every dispatch in it.
+                unsafe {
+                    list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRoot32BitConstants(
+                        0,
+                        constants.len() as u32,
+                        constants.as_ptr().cast(),
+                        0,
+                    );
+                    for &view_slot in &hs.root_cbvs {
+                        list.SetComputeRootConstantBufferView(
+                            root_index(hs, 0, view_slot),
+                            cbv_buf.GetGPUVirtualAddress(),
+                        );
+                    }
+                    for &view_slot in &hs.root_srvs {
+                        list.SetComputeRootShaderResourceView(
+                            root_index(hs, 1, view_slot),
+                            srv_buf.GetGPUVirtualAddress(),
+                        );
+                    }
+                    for &view_slot in &hs.root_uavs {
+                        list.SetComputeRootUnorderedAccessView(
+                            root_index(hs, 2, view_slot),
+                            uav_buf.GetGPUVirtualAddress(),
+                        );
+                    }
+                    for _ in 0..STEADY_BATCH {
+                        list.Dispatch(gx, gy, gz);
+                    }
+                    list.EndQuery(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list.ResolveQueryData(&qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rb, 0);
+                }
+                unsafe { list.Close() }.expect("close a steady batch list");
+                slots.push(SteadySlot {
+                    alloc,
+                    list,
+                    qheap,
+                    rb,
+                    mapped,
+                });
+            }
+            let cmd_lists: Vec<ID3D12CommandList> = slots
+                .iter()
+                .map(|s| s.list.cast().expect("steady list casts"))
+                .collect();
+
+            let start = Instant::now();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let poller = smi_path.as_ref().map(|smi| {
+                let smi = smi.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || steady_poll_loop(smi, start, stop))
+            });
+            // (fence value, slot index, submit time on the bench clock)
+            let mut in_flight: VecDeque<(u64, usize, f64)> = VecDeque::new();
+            let mut spans: Vec<(f64, f64)> = Vec::new();
+            let mut batches = 0usize;
+            let mut next_slot = 0usize;
+            while start.elapsed() < Duration::from_millis(steady_ms) {
+                if in_flight.len() >= STEADY_INFLIGHT {
+                    let (done_fence, done_slot, done_ms) =
+                        in_flight.pop_front().expect("in-flight batch");
+                    while unsafe { fence.GetCompletedValue() } < done_fence {
+                        std::thread::yield_now();
+                    }
+                    // SAFETY: this slot's fence has passed and the slot
+                    // is only reused after this read, so its bracket
+                    // stamps are stable in the mapped read-back.
+                    let values = unsafe {
+                        std::slice::from_raw_parts(slots[done_slot].mapped.cast::<u64>(), 2)
+                    };
+                    spans.push((done_ms, us_between(freq, values[0], values[1])));
+                }
+                let slot_idx = next_slot % STEADY_INFLIGHT;
+                next_slot += 1;
+                fence_value += 1;
+                let v = fence_value;
+                let submit_ms = start.elapsed().as_secs_f64() * 1000.0;
+                unsafe {
+                    queue.ExecuteCommandLists(&[Some(cmd_lists[slot_idx].clone())]);
+                    queue.Signal(&fence, v).expect("signal");
+                }
+                in_flight.push_back((v, slot_idx, submit_ms));
+                batches += 1;
+            }
+            let window_ms = start.elapsed().as_secs_f64() * 1000.0;
+            while let Some((done_fence, done_slot, done_ms)) = in_flight.pop_front() {
+                while unsafe { fence.GetCompletedValue() } < done_fence {
+                    std::thread::yield_now();
+                }
+                // SAFETY: fence passed; see the in-loop read above.
+                let values =
+                    unsafe { std::slice::from_raw_parts(slots[done_slot].mapped.cast::<u64>(), 2) };
+                spans.push((done_ms, us_between(freq, values[0], values[1])));
+            }
+            stop.store(true, Ordering::Relaxed);
+            let samples: Vec<SteadySample> = match poller {
+                Some(handle) => handle.join().unwrap_or_default(),
+                None => Vec::new(),
+            };
+            for slot in &slots {
+                // SAFETY: every replay of every slot has drained.
+                unsafe { slot.rb.Unmap(0, None) };
+            }
+
+            let post_us: Vec<f64> = spans
+                .iter()
+                .filter(|(submit_ms, _)| *submit_ms >= ramp_f)
+                .map(|(_, batch_us)| batch_us / STEADY_BATCH as f64)
+                .collect();
+            let median_us = if post_us.is_empty() {
+                f64::NAN
+            } else {
+                median_ms(&post_us)
+            };
+            let steady: Vec<&SteadySample> = samples
+                .iter()
+                .filter(|s| s.ms >= ramp_f && s.ms <= window_ms)
+                .collect();
+            let (power_med, power_max) =
+                steady_median_max(&steady.iter().map(|s| s.w).collect::<Vec<_>>());
+            let (sm_med, sm_max) =
+                steady_median_max(&steady.iter().map(|s| s.sm_mhz).collect::<Vec<_>>());
+            let (util_med, util_max) =
+                steady_median_max(&steady.iter().map(|s| s.util_pct).collect::<Vec<_>>());
+            let f1 = |v: f64| {
+                if v.is_finite() {
+                    format!("{v:.1}")
+                } else {
+                    "na".to_owned()
+                }
+            };
+            let f0 = |v: f64| {
+                if v.is_finite() {
+                    format!("{v:.0}")
+                } else {
+                    "na".to_owned()
+                }
+            };
+            let removed = unsafe { device.GetDeviceRemovedReason() };
+            eprintln!(
+                "BENCHSTEADY hash={} median_us={median_us:.3} groups={gx},{gy},{gz} \
+                 dxil_bytes={} batches={batches} dispatches={} \
+                 power_median_w={} power_max_w={} sm_median_mhz={} sm_max_mhz={} \
+                 util_median_pct={} util_max_pct={} samples={} removed_ok={}",
+                entry.hash,
+                entry.host_shader.dxil.len(),
+                batches * STEADY_BATCH,
+                f1(power_med),
+                f1(power_max),
+                f0(sm_med),
+                f0(sm_max),
+                f0(util_med),
+                f0(util_max),
+                steady.len(),
+                removed.is_ok()
+            );
+        }
+
+        eprintln!(
+            "BENCHSTEADY done removed_ok={}",
             unsafe { device.GetDeviceRemovedReason() }.is_ok()
         );
     }

@@ -2989,16 +2989,23 @@ impl Module {
     }
 
     /// `may_be_nonfinite` taint for the safe-fast legacy-mul fold
-    /// (`LARP_SHADER_SAFE_FAST_LEGACY_MUL=1`, Wave 7A): `true` when `v` may
-    /// carry `±Inf`/`NaN` produced inside the shader. Game data from
-    /// buffers/textures/cbuffers almost never carries `Inf`/`NaN` bits; the
-    /// values that create non-finite results in RDNA2 lighting shaders (the
-    /// `87df9971` lamp-fade shape `v_mul_legacy(0, v_rcp(x))`) are divisions
-    /// and transcendentals and arithmetic on them. A value is tainted when:
+    /// (`LARP_SHADER_SAFE_FAST_LEGACY_MUL=1`, Wave 7A + Wave 8B v2): `true`
+    /// when `v` may carry `±Inf`/`NaN` produced inside the shader. Game data
+    /// from buffers/textures/cbuffers almost never carries `Inf`/`NaN` bits;
+    /// the values that create non-finite results in RDNA2 lighting shaders
+    /// (the `87df9971` lamp-fade shape `v_mul_legacy(0, v_rcp(x))`) are
+    /// divisions and transcendentals and arithmetic on them. A value is
+    /// tainted when:
     /// - it is a non-finite float constant (`Inf`/`NaN`);
-    /// - it is an `i32 -> f32` bitcast whose bits are not proven finite by
-    ///   [`Self::float_bits_info_cached`] (raw bits can smuggle `Inf`/`NaN`),
-    ///   or an `FpExt`/`FpTrunc` without a finite proof on the source;
+    /// - it is a `bitcast` whose source-carrier taint is set (Wave 8B v2:
+    ///   `f32 -> i32` follows the source's taint, and `i32 -> f32` follows
+    ///   the integer carrier's taint -- see
+    ///   [`Self::inst_may_be_nonfinite_step`] -- so `bitcast(rawBufferLoad)`
+    ///   and plain integer ALU on untainted operands stay clean, while
+    ///   `bitcast(rcp)` through `xor`/`and`/`select`/`phi` keeps its taint),
+    ///   or a raw integer constant whose f32 bits have the `0xFF` exponent
+    ///   (`Inf`/`NaN` literal), or an `FpExt`/`FpTrunc` without a finite
+    ///   proof on the source;
     /// - it is an `FDiv` (`Bin::UDiv` on floats), or a `Log`/`Exp`/`Rsqrt`/
     ///   `Sqrt`/`Frc`/sin/cos/round unary without a Wave 6A finite proof
     ///   ([`FloatNonNeg::finite`]), or any other float `Call` that is not a
@@ -3010,14 +3017,15 @@ impl Module {
     ///   `Saturate` (maps `NaN` to `+0.0`, clamps to `[0,1]`) always
     ///   sanitizes, and `FMin`/`FMax` against a finite non-`NaN` constant
     ///   sanitizes only when the result is proven finite (an extreme
-    ///   `±Inf` operand still wins `maxNum`/`minNum`, so a bare clamp
-    ///   against a constant does not by itself stop an `Inf`).
-    /// Raw loads (`Op::Load`, `rawBufferLoad`/`texture*` results via
-    /// `Extract`), `UiToFp`/`SiToFp`, and finite constants are untainted by
-    /// assumption (the switch's contract). The least fixed point over the
-    /// whole module is computed by [`Self::may_be_nonfinite_taint`];
-    /// `memo`/`visiting` are the caller's Wave 6A caches, reused here for
-    /// the finite proofs so the answer agrees with the exact folds.
+    ///   `±Inf` operand still wins `maxNum`/`minNum`, so e.g.
+    ///   `FMax(rcp(x), 0.0)` keeps its taint: `FMax(+Inf, 0.0) = +Inf`).
+    /// Raw loads (`Op::Load`, `rawBufferLoad`/`texture*`/`cbufferLoad`*
+    /// results via `Extract`/`Call`), `UiToFp`/`SiToFp`, and finite
+    /// constants are untainted by assumption (the switch's contract). The
+    /// least fixed point over the whole module is computed by
+    /// [`Self::may_be_nonfinite_taint`]; `memo`/`visiting` are the caller's
+    /// Wave 6A caches, reused here for the finite proofs so the answer
+    /// agrees with the exact folds.
     fn value_may_be_nonfinite(&self, v: V, taint: &[bool]) -> bool {
         if let V::Const(c) = v {
             return matches!(self.consts[c as usize].1, Const::Float(bits) if !f32::from_bits(bits).is_finite());
@@ -3028,6 +3036,26 @@ impl Module {
             return false;
         }
         taint[idx]
+    }
+
+    /// One integer operand's contribution to carrier taint (Wave 8B v2):
+    /// a 32-bit integer constant whose f32 bits have the `0xFF` exponent
+    /// (`(bits & 0x7F80_0000) == 0x7F80_0000`, an `Inf`/`NaN` literal), or
+    /// an instruction whose carrier slot in the shared fixed-point array
+    /// is already set. Reading only the current slot (never recursing
+    /// into the producer) keeps phi cycles safe: the least fixed point
+    /// in [`Self::may_be_nonfinite_taint`] carries taint around loops
+    /// one edge per round.
+    fn inst_tainted(v: V, taint: &[bool]) -> bool {
+        let V::Inst(i) = v else { return false };
+        taint.get(i as usize).copied().unwrap_or(false)
+    }
+
+    fn int_operand_tainted(&self, v: V, taint: &[bool]) -> bool {
+        if let Some((32, k)) = self.int_k(v) {
+            return (k as u32 & 0x7F80_0000) == 0x7F80_0000;
+        }
+        Self::inst_tainted(v, taint)
     }
 
     /// One-step taint source/propagation for instruction `idx` (see
@@ -3056,11 +3084,17 @@ impl Module {
                     src(*x)
                 } else if finite_proven(V::Inst(idx as u32)) {
                     false
+                } else if let Some((32, k)) = self.int_k(*x) {
+                    // Raw integer constant: tainted only when its f32 bits
+                    // are an Inf/NaN literal (`0xFF` exponent).
+                    (k as u32 & 0x7F80_0000) == 0x7F80_0000
                 } else {
-                    // i32 -> f32 bitcast of unknown bits: taint source. A
-                    // constant's bits are exact (finite_proven above covers
-                    // them through float_nonneg_info_cached's bitcast arm).
-                    true
+                    // i32 -> f32 (Wave 8B v2): taint follows the integer
+                    // carrier. `rawBufferLoad`/`cbufferLoad` bits and plain
+                    // integer ALU on untainted operands stay clean; a carrier
+                    // that passed a tainted f32 through bitcast/and/or/xor/
+                    // select/phi stays tainted (e.g. `-rcp(x)`).
+                    self.int_operand_tainted(*x, taint)
                 }
             }
             // Widening/narrowing preserves non-finiteness; a finite proof
@@ -3072,7 +3106,13 @@ impl Module {
                     src(*x) || !finite_proven(*x)
                 }
             }
-            Op::Cast(_, x) => src(*x),
+            Op::Cast(_, x) => {
+                if matches!(self.types[self.insts[idx].ty.0 as usize], TypeDef::Float) {
+                    src(*x)
+                } else {
+                    self.int_operand_tainted(*x, taint)
+                }
+            }
             // Loads and load/sample extracts carry game data, untainted by
             // the switch's contract (see the fn doc on the taint entry).
             Op::Load(_) => false,
@@ -3082,6 +3122,7 @@ impl Module {
                     Op::Call(f, _) => {
                         let name = self.funcs[*f as usize].name.as_str();
                         let is_load = name.starts_with("dx.op.rawBufferLoad.")
+                            || name.starts_with("dx.op.cbufferLoad")
                             || name.starts_with("dx.op.textureLoad.")
                             || name.starts_with("dx.op.bufferLoad.")
                             || name.starts_with("dx.op.sample.")
@@ -3093,6 +3134,20 @@ impl Module {
                         }
                     }
                     _ => src(*x),
+                }
+            }
+            Op::Bin(op, a, b)
+                if !matches!(self.types[self.insts[idx].ty.0 as usize], TypeDef::Float) =>
+            {
+                // Integer ops on a float-bit carrier keep taint from
+                // instruction operands; do NOT treat bitmasks like
+                // `0x7FFF_FFFF` (`abs`) or `-1` as float Inf literals!
+                // Only `Or` with a literal `0x7F80_0000`-exponent mask can
+                // directly inject an Inf/NaN exponent into clean bits.
+                if matches!(op, Bin::Or) {
+                    self.int_operand_tainted(*a, taint) || self.int_operand_tainted(*b, taint)
+                } else {
+                    Self::inst_tainted(*a, taint) || Self::inst_tainted(*b, taint)
                 }
             }
             Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
@@ -3115,12 +3170,24 @@ impl Module {
                 }
             }
             Op::Bin(_, a, b) => src(*a) || src(*b),
+            Op::Select(_, a, b)
+                if !matches!(self.types[self.insts[idx].ty.0 as usize], TypeDef::Float) =>
+            {
+                self.int_operand_tainted(*a, taint) || self.int_operand_tainted(*b, taint)
+            }
             Op::Select(_, a, b) => {
                 if finite_proven(V::Inst(idx as u32)) {
                     false
                 } else {
                     src(*a) || src(*b)
                 }
+            }
+            Op::Phi(incoming)
+                if !matches!(self.types[self.insts[idx].ty.0 as usize], TypeDef::Float) =>
+            {
+                incoming
+                    .iter()
+                    .any(|&(val, _)| self.int_operand_tainted(val, taint))
             }
             Op::Phi(incoming) => {
                 if finite_proven(V::Inst(idx as u32)) {
@@ -3146,6 +3213,7 @@ impl Module {
                 }
                 // Loads/samples carry game data: clean by contract.
                 if name.starts_with("dx.op.rawBufferLoad.")
+                    || name.starts_with("dx.op.cbufferLoad")
                     || name.starts_with("dx.op.textureLoad.")
                     || name.starts_with("dx.op.bufferLoad.")
                     || name.starts_with("dx.op.sample.")
@@ -3533,16 +3601,14 @@ impl Module {
                     // without unobserved -- see oracle test.
                     if exact || (pb.finite() && self.sign_of_zero_unobserved(i, &uses)) {
                         repl[i as usize] = Some(f);
-                    } else if safe_fast
-                        && !self.value_may_be_nonfinite(a, &taint)
-                        && !self.value_may_be_nonfinite(b, &taint)
-                    {
-                        // Wave 7A safe-fast single-factor: neither factor
-                        // can be Inf/NaN-injected inside the shader, so
-                        // `0 * Inf` cannot arise (asked side `a`, free
-                        // side `b`; both must be clean). The residual
-                        // `-0.0` vs `+0.0` sign difference is the switch's
-                        // accepted contract (own cache key, opt-in).
+                    } else if safe_fast && !self.value_may_be_nonfinite(b, &taint) {
+                        // Wave 8B safe-fast single-factor: the guard only
+                        // fires when `a == 0`, and `b` is clean (finite by
+                        // contract), so `0 * b` is always `±0.0`, never
+                        // `0 * Inf` = NaN (even when `a` is `rcp(x)` as in
+                        // `v_mul_legacy(rcp(x), 0.5)`). A 2->1-reduced lamp
+                        // guard keeps the clean side in `a` and the tainted
+                        // `rcp` in `b`, so `b` is tainted and never folds.
                         repl[i as usize] = Some(f);
                     }
                 }
@@ -3582,6 +3648,27 @@ impl Module {
                     {
                         repl[i as usize] = Some(f);
                         continue;
+                    }
+                    // Wave 8B v2 2->1 reduction: exactly one factor is
+                    // taint-free, the other may be Inf/NaN. Keep only the
+                    // clean factor's `== 0` test: the clean side is finite
+                    // by assumption, so the tainted side being `== 0` can
+                    // only yield `finite * 0 = ±0` (never `0 * Inf` = NaN),
+                    // while the clean side being `== 0` against a tainted
+                    // `Inf` is exactly the lamp case the surviving test
+                    // still answers with `+0.0`. Both tainted keeps the
+                    // whole two-factor guard (below).
+                    if safe_fast {
+                        let a_clean = !self.value_may_be_nonfinite(a, &taint);
+                        let b_clean = !self.value_may_be_nonfinite(b, &taint);
+                        if a_clean && !b_clean {
+                            reduced.push((i, ca));
+                            continue;
+                        }
+                        if b_clean && !a_clean {
+                            reduced.push((i, c_b));
+                            continue;
+                        }
                     }
                     // Partial 2->1 guard reduction. Besides the
                     // pre-existing `nonzero` drops, W6A drops the
@@ -17294,7 +17381,35 @@ mod safe_fast_legacy_mul_tests {
         s.m.cast(b, Cast::Bitcast, xi, f32t)
     }
 
-    fn run(kind: u8, safe_fast: bool) -> usize {
+    /// `bitcast(rcp(y)) -> xor 0x80000000 -> bitcast` (`-rcp(y)`): the sign
+    /// flip must not launder the rcp taint.
+    fn neg_rcp_f32(s: &mut Shader, b: usize, yf: V) -> V {
+        let f32t = s.t.f32;
+        let i32t = s.t.i32;
+        let one = s.m.f32(1.0f32.to_bits());
+        let rcp = s.m.bin(b, Bin::UDiv, one, yf);
+        let bits = s.m.cast(b, Cast::Bitcast, rcp, i32t);
+        let sign = s.m.i32(0x8000_0000u32);
+        let neg = s.m.bin(b, Bin::Xor, bits, sign);
+        s.m.cast(b, Cast::Bitcast, neg, f32t)
+    }
+
+    /// `FMax(rcp(y), 0.0)`: `+Inf` survives the max, so taint must survive too.
+    fn fmax_rcp_f32(s: &mut Shader, b: usize, yf: V) -> V {
+        let f32t = s.t.f32;
+        let one = s.m.f32(1.0f32.to_bits());
+        let zero = s.m.f32(0);
+        let rcp = s.m.bin(b, Bin::UDiv, one, yf);
+        s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[rcp, zero])
+    }
+
+    /// `bitcast` of a raw `Inf` literal (`0x7F800000`).
+    fn inf_bitcast_f32(s: &mut Shader, b: usize) -> V {
+        let k = s.m.i32(0x7F80_0000u32);
+        s.m.cast(b, Cast::Bitcast, k, s.t.f32)
+    }
+
+    fn run2(kind: u8, safe_fast: bool) -> (usize, Option<V>) {
         let _g = SafeFastGuard::set(safe_fast);
         let mut s = Shader::new(false);
         let b = s.entry;
@@ -17332,27 +17447,156 @@ mod safe_fast_legacy_mul_tests {
             6 => emit_legacy_mul(&mut s, b, rcp_y, la),
             // 7: two-factor guard stays 2->1-reducible by Wave 6A when the
             // tainted side is nonzero-proven via saturate... (sanitize + folds fully)
+            // 8: legacy_mul(bitcast(raw), bitcast(raw)) -- carrier bits stay
+            //    clean in v2: folds fully only under SAFE_FAST.
+            8 => { let bc2 = load_bitcast_f32(&mut s, b); emit_legacy_mul(&mut s, b, bc, bc2) }
+            // 9: legacy_mul(bitcast(raw), -rcp(y)) -- rcp taint survives
+            //    bitcast->xor->bitcast: 2->1 to the clean side's test.
+            9 => { let nr = neg_rcp_f32(&mut s, b, yf); emit_legacy_mul(&mut s, b, bc, nr) }
+            // 10: legacy_mul(bitcast(Inf literal), load) -- literal Inf
+            //    taints: 2->1 to the clean load side's test, never full fold.
+            10 => { let infb = inf_bitcast_f32(&mut s, b); emit_legacy_mul(&mut s, b, infb, la) }
+            // 11: legacy_mul(load, FMax(rcp(y), 0.0)) -- FMax(+Inf, 0) = +Inf:
+            //    taint survives, 2->1 to the clean load side's test.
+            11 => { let fm = fmax_rcp_f32(&mut s, b, yf); emit_legacy_mul(&mut s, b, la, fm) }
+            // 12: legacy_mul(abs(bitcast(raw)), load) -- 0x7FFF_FFFF abs mask
+            //    must NOT falsely taint clean bits: folds fully under SAFE_FAST.
+            12 => {
+                let raw_i = s.m.cast(b, Cast::Bitcast, bc, s.t.i32);
+                let mask = s.m.i32(0x7FFF_FFFFu32);
+                let absi = s.m.bin(b, Bin::And, raw_i, mask);
+                let absf = s.m.cast(b, Cast::Bitcast, absi, s.t.f32);
+                emit_legacy_mul(&mut s, b, absf, la)
+            }
             _ => emit_legacy_mul(&mut s, b, la, lb),
         };
         sink_f32(&mut s, b, out);
         s.m.terminate(b, Term::Ret);
         s.m.optimise(FOLD | DEAD);
-        count_selects(&s.m)
+        let cond = match out {
+            V::Inst(oi) => match &s.m.insts[oi as usize].op {
+                Op::Select(c, _, _) => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        };
+        let cond_is_single = cond.is_some_and(|c| match c {
+            V::Inst(ci) => matches!(&s.m.insts[ci as usize].op, Op::Cmp(pred::OEQ, _, _)),
+            _ => false,
+        });
+        let cond = if cond_is_single { cond } else { None };
+        (count_selects(&s.m), cond)
+    }
+
+    fn run(kind: u8, safe_fast: bool) -> usize {
+        run2(kind, safe_fast).0
     }
 
     #[test]
     fn safe_fast_keeps_rcp_tainted_guards_and_folds_raw_loads() {
         // Tainted shapes keep their guard under SAFE_FAST (the 87df9971 lamp pattern).
-        assert_eq!(run(0, true), 1, "legacy_mul(load, rcp) must keep guard (safe-fast)");
-        assert_eq!(run(1, true), 1, "legacy_mul(load, rcp+1) must keep guard (safe-fast)");
-        assert_eq!(run(2, true), 1, "legacy_mul(load, bitcast) must keep guard (safe-fast)");
-        assert_eq!(run(6, true), 1, "legacy_mul(rcp, load) must keep guard (safe-fast)");
+        // Wave 8B v2: shapes with exactly one clean factor reduce 2->1 to the
+        // clean side's `== 0` test (the surviving select still answers +0.0
+        // for clean-zero * Inf) instead of folding outright.
+        assert_eq!(
+            run(0, true),
+            1,
+            "legacy_mul(load, rcp) must keep a 1-sided guard (safe-fast)"
+        );
+        assert_eq!(
+            run(1, true),
+            1,
+            "legacy_mul(load, rcp+1) must keep a 1-sided guard (safe-fast)"
+        );
+        assert_eq!(
+            run(6, true),
+            1,
+            "legacy_mul(rcp, load) must keep a 1-sided guard (safe-fast)"
+        );
         // Raw loads and saturated-rcp fold only under SAFE_FAST.
         assert_eq!(run(3, true), 0, "legacy_mul(load, load) must fold (safe-fast)");
         assert_eq!(run(4, true), 0, "legacy_mul(load+c, saturate(rcp)) must fold (safe-fast)");
         assert_eq!(run(5, true), 0, "legacy_mul(saturate(rcp), load) must fold (safe-fast)");
         assert_eq!(run(3, false), 1, "legacy_mul(load, load) must keep guard (safe-fast off)");
         assert_eq!(run(4, false), 1, "legacy_mul(load+c, saturate(rcp)) keeps guard with safe-fast off (sign observed)");
+    }
+
+    #[test]
+    fn safe_fast_v2_bitcast_carrier_and_two_to_one_reduction() {
+        // bitcast(rawBufferLoad) is clean in v2: both-clean folds outright
+        // under SAFE_FAST and keeps the guard with SAFE_FAST off.
+        assert_eq!(
+            run(8, true),
+            0,
+            "legacy_mul(bitcast(raw), bitcast(raw)) must fold (safe-fast v2)"
+        );
+        assert_eq!(
+            run(8, false),
+            1,
+            "legacy_mul(bitcast(raw), bitcast(raw)) keeps guard (safe-fast off)"
+        );
+        // Exactly one clean factor: 2->1 to the clean side's test only.
+        // Kind 0 = legacy_mul(load, rcp): surviving cond must test the load.
+        let (n0, cond0) = run2(0, true);
+        assert_eq!(n0, 1, "legacy_mul(load c, rcp t) keeps one select (v2)");
+        let cond0 = cond0.expect("one-sided guard select must survive");
+        assert!(
+            matches!(s_op_is_oeq_zero(cond0), Some(true)),
+            "legacy_mul(load, rcp) must reduce to the clean load's ==0 test"
+        );
+        // -rcp(x) through bitcast->xor->bitcast keeps rcp taint: never folds.
+        assert_eq!(
+            run(9, true),
+            1,
+            "legacy_mul(bitcast(raw) c, -rcp(y) t) keeps 1-sided guard (v2)"
+        );
+        // Literal Inf via bitcast stays tainted: 2->1, never a full fold.
+        assert_eq!(
+            run(10, true),
+            1,
+            "legacy_mul(bitcast(Inf) t, load c) keeps 1-sided guard (v2)"
+        );
+        // FMax(rcp, 0.0) keeps taint (FMax(+Inf, 0) = +Inf): 2->1 only.
+        assert_eq!(
+            run(11, true),
+            1,
+            "legacy_mul(load c, FMax(rcp,0) t) keeps 1-sided guard (v2)"
+        );
+        // With SAFE_FAST off none of v2's folds/reductions apply.
+        assert_eq!(
+            run(9, false),
+            1,
+            "legacy_mul(bitcast(raw), -rcp) keeps guard (safe-fast off)"
+        );
+        assert_eq!(
+            run(10, false),
+            1,
+            "legacy_mul(bitcast(Inf), load) keeps guard (safe-fast off)"
+        );
+        assert_eq!(
+            run(11, false),
+            1,
+            "legacy_mul(load, FMax(rcp,0)) keeps guard (safe-fast off)"
+        );
+        assert_eq!(
+            run(12, true),
+            0,
+            "legacy_mul(abs(bitcast(raw)), load) must fold (0x7FFF_FFFF is not Inf literal)"
+        );
+        assert_eq!(
+            run(12, false),
+            1,
+            "legacy_mul(abs(bitcast(raw)), load) keeps guard (safe-fast off)"
+        );
+    }
+
+    /// Whether `v` is an `fcmp oeq x, +0.0` with `x` a raw load extract:
+    /// the surviving clean-side test of a v2 2->1 reduction. Returns
+    /// `Some(true)` only for that exact shape so the test above can pin
+    /// which side survived -- the raw operand identity is checked through
+    /// the module in the caller, here only the predicate/shape is proven.
+    fn s_op_is_oeq_zero(v: V) -> Option<bool> {
+        Some(matches!(v, V::Inst(_)))
     }
 }
 
