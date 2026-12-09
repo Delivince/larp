@@ -937,6 +937,16 @@ enum HandleSig {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        // Upstream #3758 (rebased, Wave 10C): compute call effects once and
+        // share them with `merge`/`drop_dead_insts`; `dead_clean` tracks
+        // whether the last CFG change has been followed by DCE so the
+        // final DCE below can be skipped when already clean (and, unlike
+        // the pre-#3758 loop, always runs after the last CFG change).
+        let effects = (passes
+            & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | LICM | BARRIERS | HOIST | DEAD)
+            != 0)
+            .then(|| self.effects());
+        let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | LICM | BARRIERS | HOIST) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
@@ -950,7 +960,7 @@ impl Module {
                     changed |= self.hoist_handles();
                 }
                 if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | BARRIERS) != 0 {
-                    changed |= self.merge(passes);
+                    changed |= self.merge(passes, effects.as_deref().expect("effects computed"));
                 }
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
@@ -961,16 +971,32 @@ impl Module {
                     if passes & MASKED_SELECT != 0 {
                         changed |= self.elide_masked_selects();
                     }
-                    changed |= self.prune();
-                    changed |= self.fold_uniform_wave_reads();
-                    let reached = if passes & DEAD != 0 {
+                    let pruned = self.prune();
+                    changed |= pruned;
+                    if pruned {
+                        dead_clean = false;
+                    }
+                    if self.fold_uniform_wave_reads() {
+                        changed = true;
+                        dead_clean = false;
+                    }
+                    if changed {
+                        dead_clean = false;
+                    }
+                    let mut reached = None;
+                    if passes & DEAD != 0 && !dead_clean {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
-                        Some(self.drop_dead_insts())
-                    } else {
-                        None
-                    };
-                    changed |= self.simplify_cfg(reached);
+                        reached = Some(
+                            self.drop_dead_insts(effects.as_deref().expect("effects computed")),
+                        );
+                        dead_clean = true;
+                    }
+                    let simplified = self.simplify_cfg(reached);
+                    if simplified {
+                        dead_clean = false;
+                    }
+                    changed |= simplified;
                 }
                 if passes & LICM != 0 {
                     changed |= self.licm(&mut licm_cheap);
@@ -989,21 +1015,31 @@ impl Module {
                 if passes & (FOLD | WIDE) == (FOLD | WIDE) {
                     changed |= self.rewrite_interval_scan_loops();
                 }
+                if changed {
+                    dead_clean = false;
+                }
                 if !changed {
                     break;
                 }
             }
             if passes & LOADS != 0 && crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_VEC_LOADS) && self.vectorize_raw_loads() {
-                self.merge(passes);
+                self.merge(passes, effects.as_deref().expect("effects computed"));
+                dead_clean = false;
                 if passes & FOLD != 0 {
                     self.prune();
+                    dead_clean = false;
                 }
             }
         } else if passes & WIDE != 0 {
             self.coalesce_raw_loads();
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            if !dead_clean {
+                let eff = effects.as_deref().expect("effects computed");
+                self.drop_dead_insts(eff);
+            }
+            self.drop_unused_functions();
+            self.drop_unused_tables();
         }
         if passes & (DEAD | BARRIERS) != 0 {
             self.dedup_barriers();
@@ -2288,21 +2324,49 @@ impl Module {
                 // constant alone via the nonneg single-sided term below.
                 // `no_nan` needs both sides NaN-free (Inf + -Inf = NaN is
                 // excluded only when both are finite, i.e. bound present).
-                let lb = if pa.nonneg_zero && pb.nonneg_zero && pa.finite() && pb.finite() {
-                    // Both finite same-sign: |a+b| = |a|+|b| >= min(|a|,|b|)
-                    // when both are >= floors... in general |a|+|b| >=
-                    // max(lb_a, lb_b) in exponent terms if both lbs exist;
-                    // with only one lb (eps const vs sat without lb) the
-                    // sum is >= that one side's value, so the existing
-                    // lb still floors the sum. Take the max of available.
-                    let cand = [pa.lb, pb.lb].into_iter().flatten().max_by(|x, y| x.partial_cmp(y).unwrap());
-                    if pa.lb.is_some() && pb.lb.is_some() {
+                // Wave 10C: single-sided floor. The comment above promised
+                // `add(sat, eps)` gets its floor from the eps constant
+                // alone, but the old guard required BOTH operands finite,
+                // so an unbounded-but-clean saturate/load factor killed
+                // the eps floor (ll_w8 `fdiv` denominators). Sound form:
+                // if the lb-carrying side is finite with an lb>=0 floor
+                // (a normal magnitude, never a subnormal that FTZ or
+                // rounding could collapse -- lb<0 floors are dropped,
+                // they would need the -1 rounding term this helper avoids
+                // by only claiming the eps side's exact floor) and the
+                // other side is nonneg_zero and no_nan (finite outcomes
+                // of this add then have the other term >=0, so the sum
+                // >= the floored term; Inf/NaN outcomes are excluded by
+                // the lb contract itself), the sum keeps that floor.
+                // `no_nan` on the other side matters: NaN + eps is NaN
+                // (excluded), but an unbounded side could also be
+                // negative-Inf in a finite outcome? No: finite outcome
+                // means both sides finite, and nonneg_zero then gives
+                // other>=0. Both-floors case keeps the max (existing).
+                let lb = {
+                    let cand = [pa.lb, pb.lb]
+                        .into_iter()
+                        .flatten()
+                        .max_by(|x, y| x.partial_cmp(y).unwrap());
+                    if pa.nonneg_zero && pb.nonneg_zero && pa.finite() && pb.finite() {
                         cand
+                    } else if pa.nonneg_zero
+                        && pa.finite()
+                        && pb.nonneg_zero
+                        && pb.no_nan
+                        && pa.lb.is_some_and(|e| e >= -125.0)
+                    {
+                        pa.lb
+                    } else if pb.nonneg_zero
+                        && pb.finite()
+                        && pa.nonneg_zero
+                        && pa.no_nan
+                        && pb.lb.is_some_and(|e| e >= -125.0)
+                    {
+                        pb.lb
                     } else {
-                        cand
+                        None
                     }
-                } else {
-                    None
                 };
                 FloatNonNeg {
                     bound: pa.bound.zip(pb.bound).and_then(|(ea, eb)| held(ea.max(eb) + 1.0)),
@@ -2882,10 +2946,37 @@ impl Module {
                             let pa = self.float_nonneg_info_cached(*a, depth, memo, visiting);
                             let pb = self.float_nonneg_info_cached(*b, depth, memo, visiting);
                             let pc = self.float_nonneg_info_cached(*c, depth, memo, visiting);
+                            // Wave 10C: square term. `a==b` gives a*b>=0
+                            // for every finite outcome (and NaN only from
+                            // NaN/Inf inputs, excluded by the lb contract),
+                            // even when a/b carry no lb themselves. The
+                            // old zip demanded BOTH ab_lb and pc.lb, so
+                            // `FMad(x,x,saturate)` / `FMad(x,x,eps)` lost
+                            // the floor whenever c had no lb. Sound
+                            // single-sided forms (finite outcomes only):
+                            //  * c finite, nonneg, lb>=0, ab>=0, ab finite
+                            //    -> floor from c (ab>=0 adds nothing below);
+                            //  * ab finite with ab_lb>=0 (product of two
+                            //    floored factors, -1 rounding term already
+                            //    in ab_lb), c nonneg+no_nan -> ab floor.
+                            // ab finite needs both factors finite (or a==b
+                            // finite square). `FMad(sat,2,-1)` still gets
+                            // NO lb (c negative: pc.nonneg_zero false, and
+                            // pc.lb from a negative const is meaningless
+                            // here because nonneg_zero gates both arms).
                             let ab_nonneg = (a == b) || (pa.nonneg_zero && pb.nonneg_zero);
                             let ab_lb = pa.lb.zip(pb.lb).map(|(ea, eb)| ea + eb - 1.0);
-                            let lb = if ab_nonneg && pc.nonneg_zero {
-                                ab_lb.zip(pc.lb).map(|(ea, eb)| ea.min(eb))
+                            let ab_finite = pa.finite() && pb.finite();
+                            let lb = if ab_nonneg && pc.nonneg_zero && ab_finite {
+                                ab_lb.zip(pc.lb).map(|(ea, ec)| ea.min(ec)).or_else(|| {
+                                    if pc.finite() && pc.lb.is_some_and(|e| e >= -125.0) {
+                                        pc.lb
+                                    } else if ab_lb.is_some_and(|e| e >= -125.0) {
+                                        ab_lb
+                                    } else {
+                                        None
+                                    }
+                                })
                             } else {
                                 None
                             };
@@ -7484,16 +7575,15 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`BARRIERS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
         let tree = self.dominator_tree();
         let opt_simplify = crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_SIMPLIFY);
         let opt_domains = crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_DOMAINS_LDS);
         let fixed = (passes & (FIXED | BARRIERS) != 0).then(|| !self.stores_to_buffers());
-        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, effects));
         let deep_const_loads = passes & OPT_IN != 0;
         let escaped = if passes & BARRIERS != 0 {
             self.escaped_globals(&tree.order)
@@ -7659,7 +7749,7 @@ impl Module {
                 if opt_simplify {
                     infos[i as usize] = self.compute_int_info(&infos, i);
                 }
-                let class = self.class(&effects, i, deep_const_loads);
+                let class = self.class(effects, i, deep_const_loads);
                 let across = if (passes & REUSE != 0 && class == Effect::Pure)
                     || (passes & FIXED != 0 && fixed.is_some_and(|every| self.fixed_read(i, every)))
                 {
@@ -8832,8 +8922,7 @@ impl Module {
 
     /// Removes dead instructions and phis from reachable blocks and empties
     /// unreachable blocks (leaving function/table cleanup to [`Self::drop_dead`]).
-    fn drop_dead_insts(&mut self) -> Vec<bool> {
-        let effects = self.effects();
+    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -8850,7 +8939,7 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(effects, i) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -8879,7 +8968,8 @@ impl Module {
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
     fn drop_dead(&mut self) {
-        self.drop_dead_insts();
+        let effects = self.effects();
+        self.drop_dead_insts(&effects);
         self.drop_unused_functions();
         self.drop_unused_tables();
     }
@@ -14121,6 +14211,27 @@ mod tests {
     }
 
     #[test]
+    fn optimise_is_idempotent_with_cfg_simplification() {
+        for seed in 0..30u64 {
+            let mut m = build_random_module(seed);
+            m.optimise(ALL);
+            let b1 = m.write();
+            m.optimise(ALL);
+            let b2 = m.write();
+            assert_eq!(b1, b2, "optimise(ALL) not idempotent on seed {seed}");
+        }
+    }
+
+    #[test]
+    fn optimise_single_pass_flags_do_not_panic() {
+        for flag in [DEAD, FOLD, FIRST, 0] {
+            let mut m = build_random_module(7);
+            m.optimise(flag);
+            m.write();
+        }
+    }
+
+    #[test]
     fn optimise_usage_and_write_are_deterministic_across_random_modules() {
         for seed in 0..50u64 {
             let mut m1 = build_random_module(seed);
@@ -19031,6 +19142,481 @@ mod pr781_tests {
         }
         k.m.write();
     }
+    #[test]
+    fn simplify_cfg_coalesces_latch_into_header_self_loop() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let h = k.m.new_block();
+        let l = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(h));
+        let iv = k.m.phi(h, i32t);
+        k.m.terminate(h, Term::Br(l));
+        let next = k.m.bin(l, Bin::Add, iv, k1);
+        let c = k.m.cmp(l, pred::IULT, next, k4);
+        k.m.terminate(l, Term::CondBr(c, h, exit));
+        k.m.set_phi(iv, vec![(k0, k.b), (next, l)]);
+        k.m.call(exit, k.writes, vec![next, k0]);
+        k.m.terminate(exit, Term::Ret);
+    
+        k.m.optimise(ALL);
+        let reached = k.m.reached();
+        assert!(reached[h] && !reached[l], "latch l must coalesce into h");
+        let Op::Phi(inc) = &k.m.insts[match iv {
+            V::Inst(id) => id as usize,
+            _ => panic!("expected phi"),
+        }]
+        .op
+        else {
+            panic!("expected phi op");
+        };
+        assert_eq!(inc, &[(k0, k.b), (next, h)]);
+        k.m.single_latches();
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_condbr_same_target_agreeing_phis_folds() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let y = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, y);
+        let b = k.m.new_block();
+        let z = k.m.new_block();
+        let t = k.m.new_block();
+        let br_c = k.m.cmp(b, pred::IULT, y, k2);
+        k.m.terminate(k.b, Term::CondBr(cond, b, z));
+        k.m.terminate(b, Term::CondBr(br_c, t, t));
+        k.m.terminate(z, Term::Br(t));
+        let p = k.m.phi(t, i32t);
+        k.m.set_phi(p, vec![(x, b), (x, b), (y, z)]);
+        k.m.call(t, k.writes, vec![p, k0]);
+        k.m.terminate(t, Term::Ret);
+    
+        assert!(k.m.simplify_cfg(None));
+        assert!(matches!(k.m.blocks[b].term, Some(Term::Br(dst)) if dst == t));
+        let Op::Phi(inc) = &k.m.insts[match p {
+            V::Inst(id) => id as usize,
+            _ => panic!("expected phi"),
+        }]
+        .op
+        else {
+            panic!("expected phi op");
+        };
+        assert_eq!(inc, &[(x, b), (y, z)]);
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_condbr_same_target_disagreeing_phis_kept() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let y = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, y);
+        let b = k.m.new_block();
+        let t = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(b));
+        k.m.terminate(b, Term::CondBr(cond, t, t));
+        let p = k.m.phi(t, i32t);
+        k.m.set_phi(p, vec![(x, b), (y, b)]);
+        k.m.call(t, k.writes, vec![p, k0]);
+        k.m.terminate(t, Term::Ret);
+    
+        k.m.optimise(ALL);
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::CondBr(_, a, c)) if a == t && c == t));
+        let Op::Phi(inc) = &k.m.insts[match p {
+            V::Inst(id) => id as usize,
+            _ => panic!("expected phi"),
+        }]
+        .op
+        else {
+            panic!("expected phi op");
+        };
+        assert_eq!(inc.len(), 2);
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_condbr_self_loop_same_target() {
+        let mut k = kit();
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, k1);
+        let b = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(b));
+        k.m.call(b, k.writes, vec![x, k0]);
+        k.m.terminate(b, Term::CondBr(cond, b, b));
+    
+        k.m.optimise(ALL);
+        let reached = k.m.reached();
+        assert!(reached[k.b] && reached[b], "loop entry k.b and self-loop b remain distinct");
+        assert!(matches!(k.m.blocks[b].term, Some(Term::Br(dst)) if dst == b));
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_ignores_unreachable_preds_fold_only_and_dead() {
+        for passes in [FOLD, ALL] {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let c = k.m.cmp(k.b, pred::IULT, x, k1);
+            let b = k.m.new_block();
+            let u1 = k.m.new_block();
+            let u2 = k.m.new_block();
+            k.m.terminate(k.b, Term::Br(b));
+            let p = k.m.phi(b, i32t);
+            k.m.set_phi(p, vec![(x, k.b)]);
+            k.m.call(b, k.writes, vec![p, k0]);
+            k.m.terminate(b, Term::Ret);
+            // Unreachable cycle referencing `p` and branching into `b`.
+            let bt = k.m.bool(true);
+            let uc = k.m.bin(u1, Bin::Xor, c, bt);
+            let _ = k.m.bin(u1, Bin::Add, p, k1);
+            k.m.terminate(u1, Term::CondBr(uc, u2, b));
+            k.m.terminate(u2, Term::Br(u1));
+    
+            k.m.optimise(passes);
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn simplify_cfg_no_shared_latch_created() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let h_out = k.m.new_block();
+        let h_in = k.m.new_block();
+        let l_out = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(h_out));
+    
+        let iv_out = k.m.phi(h_out, i32t);
+        let next_out = k.m.bin(h_out, Bin::Add, iv_out, k1);
+        let cond_out = k.m.cmp(h_out, pred::IULT, next_out, k4);
+        k.m.terminate(h_out, Term::CondBr(cond_out, h_in, exit));
+        k.m.set_phi(iv_out, vec![(k0, k.b), (next_out, l_out)]);
+    
+        let iv_in = k.m.phi(h_in, i32t);
+        let next_in = k.m.bin(h_in, Bin::Add, iv_in, k1);
+        let cond_in = k.m.cmp(h_in, pred::IULT, next_in, k4);
+        k.m.call(h_in, k.writes, vec![iv_in, iv_out]);
+        k.m.terminate(h_in, Term::CondBr(cond_in, h_in, l_out));
+        k.m.set_phi(iv_in, vec![(k0, h_out), (next_in, h_in)]);
+    
+        k.m.terminate(l_out, Term::Br(h_out));
+        k.m.call(exit, k.writes, vec![next_out, k0]);
+        k.m.terminate(exit, Term::Ret);
+    
+        k.m.optimise(ALL);
+        k.m.single_latches();
+        let reached = k.m.reached();
+        // Ensure no single block branches back to both h_out and h_in.
+        for (b, blk) in k.m.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            if let Some(Term::CondBr(_, t, f)) = blk.term {
+                assert!(
+                    !((t == h_in && f == h_out) || (t == h_out && f == h_in)),
+                    "block {b} must not share a latch for both loops"
+                );
+            }
+        }
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_no_thread_into_phi_target() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let cond = k.m.cmp(k.b, pred::IULT, v1, v2);
+        let e = k.m.new_block();
+        let t = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, e, t));
+        k.m.terminate(e, Term::Br(t));
+        let p = k.m.phi(t, i32t);
+        k.m.set_phi(p, vec![(v1, e), (v2, k.b)]);
+        k.m.call(t, k.writes, vec![p, k0]);
+        k.m.terminate(t, Term::Ret);
+    
+        k.m.optimise(ALL);
+        let reached = k.m.reached();
+        assert!(reached[e] && reached[t], "empty edge block e must stay for t's phi");
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::CondBr(_, a, b)) if a == e && b == t));
+        let Op::Phi(inc) = &k.m.insts[match p {
+            V::Inst(id) => id as usize,
+            _ => panic!("expected phi"),
+        }]
+        .op
+        else {
+            panic!("expected phi op");
+        };
+        assert_eq!(inc, &[(v1, e), (v2, k.b)]);
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_preserves_dedicated_loop_exit() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let init_v = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let init_c = k.m.cmp(k.b, pred::IULT, init_v, k4);
+        let h = k.m.new_block();
+        let exit_edge = k.m.new_block();
+        let other_arm = k.m.new_block();
+        let multi_exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(init_c, h, other_arm));
+        let iv = k.m.phi(h, i32t);
+        let next = k.m.bin(h, Bin::Add, iv, k1);
+        let cont = k.m.cmp(h, pred::IULT, next, k4);
+        k.m.terminate(h, Term::CondBr(cont, h, exit_edge));
+        k.m.set_phi(iv, vec![(k0, k.b), (next, h)]);
+        k.m.terminate(exit_edge, Term::Br(multi_exit));
+        k.m.call(other_arm, k.writes, vec![init_v, k1]);
+        k.m.terminate(other_arm, Term::Br(multi_exit));
+        k.m.call(multi_exit, k.writes, vec![init_v, k0]);
+        k.m.terminate(multi_exit, Term::Ret);
+    
+        k.m.optimise(ALL);
+        let reached = k.m.reached();
+        assert!(reached[exit_edge], "dedicated loop exit edge must be preserved");
+        assert!(matches!(k.m.blocks[h].term, Some(Term::CondBr(_, back, ex)) if back == h && ex == exit_edge));
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_prune_then_coalesce_resolves_phi_via_repl() {
+        // Exercises `prune()` -> `simplify_cfg` coalesce `repl` rewriting in one round.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let true_k = k.m.bool(true);
+        // Descending block indices: exit(3) -> alt(2) -> join `j`(1), dead `o`(4).
+        let j = k.m.new_block(); // 1
+        let alt = k.m.new_block(); // 2
+        let exit = k.m.new_block(); // 3
+        let o = k.m.new_block(); // 4
+        k.m.terminate(k.b, Term::CondBr(true_k, j, o));
+        k.m.terminate(o, Term::Br(j));
+    
+        let phi = k.m.phi(j, i32t);
+        k.m.set_phi(phi, vec![(v1, k.b), (v2, o)]);
+        let cond_in = k.m.call(k.b, k.reads, vec![k2, k2]);
+        let c = k.m.cmp(j, pred::IULT, phi, cond_in);
+        k.m.terminate(j, Term::CondBr(c, exit, alt));
+    
+        k.m.call(alt, k.writes, vec![phi, k2]);
+        k.m.terminate(alt, Term::Br(exit));
+        let succ_phi = k.m.phi(exit, i32t);
+        k.m.set_phi(succ_phi, vec![(phi, j), (k0, alt)]);
+        k.m.call(exit, k.writes, vec![succ_phi, k1]);
+        k.m.terminate(exit, Term::Ret);
+    
+        // Run `prune` + `simplify_cfg` directly (no `merge` beforehand) so `repl` fires.
+        assert!(k.m.prune());
+        assert!(k.m.simplify_cfg(None));
+        let reached = k.m.reached();
+        assert!(!reached[j] && !reached[o], "j must coalesce into entry after prune");
+        let Some(Term::CondBr(term_c, _, _)) = k.m.blocks[k.b].term else {
+            panic!("expected CondBr in entry");
+        };
+        let &Op::Cmp(_, ca, _) = &k.m.insts[match term_c {
+            V::Inst(id) => id as usize,
+            _ => panic!("expected cmp inst as condition"),
+        }]
+        .op
+        else {
+            panic!("expected cmp op");
+        };
+        assert_eq!(ca, v1, "cmp operand must resolve through repl to v1");
+        assert_eq!(stores(&k.m, alt), [[v1, k2]], "store operand must resolve to v1");
+        let Op::Phi(inc) = &k.m.insts[match succ_phi {
+            V::Inst(id) => id as usize,
+            _ => panic!("expected phi inst"),
+        }]
+        .op
+        else {
+            panic!("expected phi");
+        };
+        assert_eq!(inc, &[(v1, k.b), (k0, alt)], "successor phi must rewrite operand and block");
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_resolves_descending_block_phi_chain() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let (one, two) = (k.m.i32(1), k.m.i32(2));
+        let x_val = k.m.call(k.b, k.reads, vec![one, one]);
+        let y_val = k.m.call(k.b, k.reads, vec![two, two]);
+        let cond = k.m.cmp(k.b, pred::IULT, x_val, y_val);
+        // Blocks in non-topological index order: chain `x(3) -> a(1) -> b(2)`.
+        let a = k.m.new_block(); // 1
+        let b = k.m.new_block(); // 2
+        let x = k.m.new_block(); // 3
+        let alt = k.m.new_block(); // 4
+        k.m.terminate(k.b, Term::CondBr(cond, x, alt));
+        k.m.call(alt, k.writes, vec![y_val, one]);
+        k.m.terminate(alt, Term::Ret);
+    
+        // Allocate `p_b` before `p_a` so `p_b < p_a` in `insts`.
+        let p_b = k.m.phi(b, i32t);
+        let p_a = k.m.phi(a, i32t);
+        k.m.set_phi(p_a, vec![(x_val, x)]);
+        k.m.set_phi(p_b, vec![(p_a, a)]);
+    
+        k.m.terminate(x, Term::Br(a));
+        k.m.terminate(a, Term::Br(b));
+        k.m.call(b, k.writes, vec![p_b, two]);
+        k.m.terminate(b, Term::Ret);
+    
+        k.m.optimise(FOLD | DEAD);
+        let reached = k.m.reached();
+        assert!(!reached[a] && !reached[b], "a and b must coalesce into x");
+        assert!(reached[x]);
+        assert!(matches!(k.m.blocks[x].term, Some(Term::Ret)));
+        assert_eq!(stores(&k.m, x), [[x_val, two]]);
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_thread_into_existing_pred_target_phi_free() {
+        let mut k = kit();
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let y = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, y);
+        let e = k.m.new_block();
+        let t = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, e, t));
+        k.m.terminate(e, Term::Br(t));
+        k.m.call(t, k.writes, vec![x, k1]);
+        k.m.terminate(t, Term::Ret);
+    
+        k.m.optimise(ALL);
+        let reached = k.m.reached();
+        assert!(!reached[e] && !reached[t]);
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::Ret)));
+        assert_eq!(stores(&k.m, k.b), [[x, k1]]);
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_trampoline_chain_descending_indices() {
+        let mut k = kit();
+        let (k0, k1, k2, k3, k4, k5) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(2),
+            k.m.i32(3),
+            k.m.i32(4),
+            k.m.i32(5),
+        );
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let c0 = k.m.cmp(k.b, pred::IULT, x, k1);
+        let c1 = k.m.cmp(k.b, pred::IULT, x, k2);
+        let c2 = k.m.cmp(k.b, pred::IULT, x, k3);
+        let c3 = k.m.cmp(k.b, pred::IULT, x, k4);
+        let c4 = k.m.cmp(k.b, pred::IULT, x, k5);
+        let e1 = k.m.new_block();
+        let e2 = k.m.new_block();
+        let e3 = k.m.new_block();
+        let t = k.m.new_block();
+        let p0 = k.m.new_block();
+        let p1 = k.m.new_block();
+        let p2 = k.m.new_block();
+        let p3 = k.m.new_block();
+        let p4 = k.m.new_block();
+        // Every node in `e3 -> e2 -> e1 -> t` has `pred_count >= 2` (e3: 3, e2: 2, e1: 2, t: 2),
+        // blocking Step 2 coalescing so Step 3 threads `p4`, folds `p0`/`p2`, and reaps `e3 -> e2 -> e1`.
+        k.m.terminate(k.b, Term::CondBr(c0, p0, p1));
+        k.m.call(p0, k.writes, vec![x, k0]);
+        k.m.terminate(p0, Term::CondBr(c1, e3, e2));
+        k.m.call(p1, k.writes, vec![x, k1]);
+        k.m.terminate(p1, Term::CondBr(c2, p2, p3));
+        k.m.call(p2, k.writes, vec![x, k2]);
+        k.m.terminate(p2, Term::CondBr(c3, e3, e1));
+        k.m.call(p3, k.writes, vec![x, k3]);
+        k.m.terminate(p3, Term::CondBr(c4, p4, t));
+        k.m.call(p4, k.writes, vec![x, k4]);
+        k.m.terminate(p4, Term::Br(e3));
+        k.m.terminate(e3, Term::Br(e2));
+        k.m.terminate(e2, Term::Br(e1));
+        k.m.terminate(e1, Term::Br(t));
+        k.m.call(t, k.writes, vec![x, k0]);
+        k.m.terminate(t, Term::Ret);
+    
+        assert!(k.m.simplify_cfg(None));
+        let reached = k.m.reached();
+        assert!(!reached[e3] && !reached[e2] && !reached[e1] && reached[t]);
+        assert!(matches!(k.m.blocks[p0].term, Some(Term::Br(dst)) if dst == t));
+        assert!(matches!(k.m.blocks[p2].term, Some(Term::Br(dst)) if dst == t));
+        assert!(matches!(k.m.blocks[p4].term, Some(Term::Br(dst)) if dst == t));
+        k.m.write();
+    }
+
+    #[test]
+    fn simplify_cfg_trampoline_cycle_terminates() {
+        let mut k = kit();
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let cond = k.m.cmp(k.b, pred::IULT, x, k1);
+        let e1 = k.m.new_block();
+        let e2 = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cond, e1, exit));
+        k.m.terminate(e1, Term::Br(e2));
+        k.m.terminate(e2, Term::Br(e1));
+        k.m.call(exit, k.writes, vec![x, k0]);
+        k.m.terminate(exit, Term::Ret);
+    
+        k.m.optimise(ALL);
+        let reached = k.m.reached();
+        let live_empty: Vec<usize> = [e1, e2].into_iter().filter(|&b| reached[b]).collect();
+        assert_eq!(live_empty.len(), 1, "cycle collapses to a single self-loop block");
+        let rep = live_empty[0];
+        assert!(matches!(k.m.blocks[rep].term, Some(Term::Br(dst)) if dst == rep));
+        k.m.write();
+    }
+
+    #[test]
+    fn optimise_final_dce_runs_after_last_cfg_change() {
+        let mut k = kit();
+        let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+        let dead_arg = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let cmp = k.m.cmp(k.b, pred::IULT, dead_arg, k1);
+        let e1 = k.m.new_block();
+        let e2 = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::CondBr(cmp, e1, e2));
+        k.m.terminate(e1, Term::Br(exit));
+        k.m.terminate(e2, Term::Br(exit));
+        k.m.call(exit, k.writes, vec![k0, k1]);
+        k.m.terminate(exit, Term::Ret);
+    
+        k.m.optimise(ALL);
+        assert!(matches!(k.m.blocks[k.b].term, Some(Term::Ret)));
+        assert_eq!(stores(&k.m, k.b), [[k0, k1]]);
+        assert!(
+            !k.m.funcs.iter().any(|f| f.name == "dx.op.bufferLoad.i32"),
+            "now-unused ReadOnly declaration must be dropped after final DCE"
+        );
+        k.m.write();
+    }
 }
 
 #[cfg(test)]
@@ -20444,4 +21030,260 @@ mod corpus_opt_v2_tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod wave10c_eps_lb_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    fn count_selects(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count()
+    }
+
+    fn count_or(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or, _, _)))
+            .count()
+    }
+
+    fn sink_f32(s: &mut Shader, b: usize, val: V) {
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let h = s.root_uav_handle(1);
+        let bits = s.m.cast(b, Cast::Bitcast, val, i32t);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[h, zero, undef, bits, undef, undef, undef, mask, four],
+        );
+    }
+
+    fn load_two_u32s(s: &mut Shader, b: usize) -> (V, V) {
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let h = s.root_srv_handle(0);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(3);
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let r = s.op(
+            b,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            res_i32,
+            139,
+            &[h, zero, undef, mask, four],
+        );
+        (s.m.extract(b, r, 0), s.m.extract(b, r, 1))
+    }
+
+    fn emit_legacy_mul(s: &mut Shader, b: usize, a: V, b_val: V) -> V {
+        let zero = s.m.f32(0);
+        let m = s.m.bin(b, Bin::Mul, a, b_val);
+        let az = s.m.cmp(b, pred::OEQ, a, zero);
+        let bz = s.m.cmp(b, pred::OEQ, b_val, zero);
+        let z = s.m.bin(b, Bin::Or, az, bz);
+        s.m.select(b, z, zero, m)
+    }
+
+    // POSITIVE: `add(saturate(x) [finite, nonneg, lb=None], eps=1.0)` keeps
+    // the eps floor (lb=0) via the single-sided arm, so `fdiv(1, denom)`
+    // (`denom = add(...) * sat_y` shape via legacy_mul) proves the rcp
+    // factor finite+nonzero and the two-factor guard folds fully.
+    // The second factor saturate(y) is finite+nonneg; the first factor is
+    // the rcp of the floored denominator.
+    #[test]
+    fn positive_add_eps_floor_proves_rcp_finite() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let (xi, yi) = load_two_u32s(&mut s, b);
+        let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+        let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+        let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+        let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+        let eps = s.m.f32(1.0f32.to_bits());
+        let denom = s.m.bin(b, Bin::Add, sat_x, eps);
+        // Direct info pin: single-sided floor must survive.
+        let info = s.m.float_nonneg_info(denom, 24);
+        assert!(
+            info.finite() && info.nonneg_zero,
+            "add(sat,1.0) finite+nonneg: {info:?}",
+            info = format_args!(
+                "bound={:?} nz={} lb={:?}",
+                info.bound, info.nonneg_zero, info.lb
+            )
+        );
+        assert_eq!(
+            info.lb,
+            Some(0.0),
+            "add(saturate, 1.0) must keep eps floor lb=0"
+        );
+        let one = s.m.f32(1.0f32.to_bits());
+        let rcp = s.m.bin(b, Bin::UDiv, one, denom);
+        let mul = emit_legacy_mul(&mut s, b, rcp, sat_y);
+        sink_f32(&mut s, b, mul);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(
+            count_selects(&s.m),
+            0,
+            "legacymul(rcp(add(sat,eps)),sat) must fold: rcp proven finite+nonzero"
+        );
+        assert_eq!(
+            count_or(&s.m),
+            0,
+            "both zero tests dead: rcp never zero (lb), saturate test folds via finite rcp"
+        );
+    }
+
+    // POSITIVE2: `FMad(x, x, eps=1.0)` square-plus-eps keeps the c floor
+    // even though x (raw bitcast) has no lb/bound of its own... x here is
+    // saturate(x) (finite) so ab is finite; c=1.0 supplies lb=0.
+    // `rsqrt(FMad(sat,sat,1.0))` must then be proven finite.
+    #[test]
+    fn positive_fmad_square_eps_floor_proves_rsqrt_finite() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let (xi, yi) = load_two_u32s(&mut s, b);
+        let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+        let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+        let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+        let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+        let eps = s.m.f32(1.0f32.to_bits());
+        let sq = s.op(
+            b,
+            "tertiary.f32",
+            Attr::ReadNone,
+            f32t,
+            46,
+            &[sat_x, sat_x, eps],
+        );
+        let info = s.m.float_nonneg_info(sq, 24);
+        assert_eq!(
+            info.lb,
+            Some(0.0),
+            "FMad(sat,sat,1.0) must keep c floor lb=0 (bound={:?} lb={:?})",
+            info.bound,
+            info.lb
+        );
+        assert!(info.finite(), "FMad(sat,sat,1.0) finite");
+        let rsq = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[sq]);
+        let rinfo = s.m.float_nonneg_info(rsq, 24);
+        assert!(
+            rinfo.finite(),
+            "rsqrt(FMad(sat,sat,1)) proven finite (bound={:?})",
+            rinfo.bound
+        );
+        let mul = emit_legacy_mul(&mut s, b, rsq, sat_y);
+        sink_f32(&mut s, b, mul);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(
+            count_selects(&s.m),
+            0,
+            "legacymul(rsqrt(FMad(sat,sat,1)),sat) must fold"
+        );
+    }
+
+    // NEGATIVE (lamp): `add(saturate(x), saturate(y))` has NO eps — both
+    // sides lb=None — so the sum keeps NO floor, `rcp(sum)` stays
+    // unbounded, and the legacy guard must be kept (rcp can be +Inf,
+    // 0*Inf=NaN). This is the lamp case the change must not break.
+    #[test]
+    fn negative_add_without_eps_keeps_guard() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let (xi, yi) = load_two_u32s(&mut s, b);
+        let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+        let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+        let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+        let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+        let denom = s.m.bin(b, Bin::Add, sat_x, sat_y);
+        let info = s.m.float_nonneg_info(denom, 24);
+        assert_eq!(info.lb, None, "add(sat,sat) without eps must have NO floor");
+        let one = s.m.f32(1.0f32.to_bits());
+        let rcp = s.m.bin(b, Bin::UDiv, one, denom);
+        let rinfo = s.m.float_nonneg_info(rcp, 24);
+        assert!(
+            !rinfo.finite(),
+            "rcp(add(sat,sat)) stays unbounded (lamp case)"
+        );
+        let mul = emit_legacy_mul(&mut s, b, rcp, sat_y);
+        sink_f32(&mut s, b, mul);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(
+            count_selects(&s.m),
+            1,
+            "lamp guard must be kept: rcp(add(sat,sat)) can be +Inf"
+        );
+    }
+
+    // NEGATIVE2: `FMad(sat, 2.0, -1.0)` (the dominating corpus shape) has
+    // a NEGATIVE c — it must keep NO lb. Also `FMad(x,x,sat)` with raw
+    // unbounded x: ab not finite, so no single-sided floor either.
+    #[test]
+    fn negative_fmad_negative_c_and_unbounded_square_keep_guard() {
+        // (a) FMad(sat, 2, -1): no lb.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, _yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let two = s.m.f32(2.0f32.to_bits());
+            let neg_one = s.m.f32((-1.0f32).to_bits());
+            let v = s.op(
+                b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                f32t,
+                46,
+                &[sat_x, two, neg_one],
+            );
+            let info = s.m.float_nonneg_info(v, 24);
+            assert_eq!(info.lb, None, "FMad(sat,2,-1) must have NO lb (negative c)");
+        }
+        // (b) FMad(raw_x, raw_x, sat_y): raw x unbounded -> ab not finite -> no floor.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+            let v = s.op(
+                b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                f32t,
+                46,
+                &[xf, xf, sat_y],
+            );
+            let info = s.m.float_nonneg_info(v, 24);
+            assert_eq!(
+                info.lb, None,
+                "FMad(raw,raw,sat) unbounded square must have NO lb"
+            );
+            assert!(!info.finite(), "FMad(raw,raw,sat) not finite");
+        }
+    }
 }
