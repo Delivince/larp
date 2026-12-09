@@ -1230,7 +1230,14 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let direct = crate::heapfeed::direct_bytes();
+    let [objects_direct, taken_direct] = crate::shadow::direct_uploads();
+    if c.iter().all(|&v| v == 0)
+        && waits == [0, 0]
+        && direct == 0
+        && objects_direct == 0
+        && taken_direct == 0
+    {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -1246,7 +1253,8 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; written straight into \
+         card memory the CPU maps, with no copy: the fed heap {:.2} MB, buffer objects {:.2} MB, taken buffers {:.2} MB",
         h.0,
         h.1,
         o.0,
@@ -1259,6 +1267,9 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        mb(direct),
+        mb(objects_direct),
+        mb(taken_direct),
     );
 }
 

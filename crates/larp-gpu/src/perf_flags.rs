@@ -138,9 +138,31 @@ pub(crate) fn copies_placed() -> bool {
     )
 }
 
+/// [`fed_direct_from`] for `LARP_FED_DIRECT`'s value.
+pub(crate) fn fed_direct_from(value: Option<&OsStr>) -> bool {
+    opted_in(value)
+}
+
+/// Write buffer-object and taken-buffer copies straight into card memory
+/// the CPU maps (`GPU_UPLOAD` / CPU-visible VRAM), with no copies on the
+/// copy queue; also asks for the fed heap's direct feed like
+/// `LARP_FEED_DIRECT` (`crate::heapfeed`). Opt-in, off by default, so an
+/// A/B run on a card with ReBAR (e.g. RTX 5090) can compare against the
+/// staging + copy-queue path unchanged.
+#[inline]
+pub(crate) fn fed_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    read_flag(
+        &ON,
+        "LARP_FED_DIRECT",
+        "buffer-object and taken copies written straight into card memory the CPU maps",
+        fed_direct_from,
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{flag_on, opted_in};
+    use super::{fed_direct_from, flag_on, opted_in};
     use std::ffi::OsStr;
 
     #[test]
@@ -151,6 +173,17 @@ mod tests {
         }
         for value in ["1", " ON ", "true", "Yes"] {
             assert!(opted_in(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn fed_direct_is_opt_in_and_off_unless_asked() {
+        assert!(!fed_direct_from(None));
+        for value in ["", "0", "off", " false ", "no", "typo"] {
+            assert!(!fed_direct_from(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["1", " ON ", "true", "Yes"] {
+            assert!(fed_direct_from(Some(OsStr::new(value))), "{value:?}");
         }
     }
 

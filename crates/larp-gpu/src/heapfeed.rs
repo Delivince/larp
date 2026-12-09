@@ -576,6 +576,63 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The bytes written straight into the mapped card buffer ([`Direct`])
+/// since [`direct_bytes`] last took them.
+static DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes announcements wrote straight into the mapped card buffer since
+/// the last call (for the copy queue's line).
+pub(crate) fn direct_bytes() -> u64 {
+    DIRECT_BYTES.swap(0, Ordering::Relaxed)
+}
+
+/// A card buffer mapped for the CPU (write-combined card memory:
+/// `GPU_UPLOAD`, or NVAPI's CPU-visible video memory), mapped for the
+/// run and written, never read. Buffer-object and taken-buffer copies
+/// use it too (`crate::shadow`'s `owned_upload`): each upload writes the
+/// copy's bytes where the card reads them.
+#[derive(Clone, Copy)]
+pub(crate) struct Direct(*mut u8);
+
+// SAFETY: the mapping lives for the run (the fed heap, and the copies
+// holding one, are never let go while it is written) and each of its
+// bytes is written by one thread at a time (its stripe's lock, or the
+// upload lock); the pointer itself is only copied between threads.
+unsafe impl Send for Direct {}
+
+// SAFETY: as `Send`'s; the pointer itself is only copied between threads.
+unsafe impl Sync for Direct {}
+
+impl Direct {
+    /// `base`, the mapped first byte of the card buffer; `None` for null
+    /// (the buffer is not in card memory the CPU maps).
+    pub(crate) fn new(base: *mut u8) -> Option<Direct> {
+        (!base.is_null()).then_some(Direct(base))
+    }
+
+    /// The mapped first byte.
+    pub(crate) fn ptr(self) -> *mut u8 {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for Direct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Direct({:p})", self.0)
+    }
+}
+
+/// Title bytes `[from, to)` of the heap that begins at `start` into the
+/// mapped card buffer at `base`, then a store fence: write-combined stores
+/// are seen by the card's work submitted after they leave the CPU's
+/// buffers, and the fence makes them leave before any later submission.
+fn write_direct(base: Direct, start: usize, from: usize, to: usize) {
+    // SAFETY: `[from - start, to - start)` lies in the mapped buffer, which
+    // spans the heap's range.
+    take(from, unsafe { base.0.add(from - start) }, to - from);
+    store_fence();
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -2886,7 +2943,10 @@ fn direct_switch(value: Option<&str>) -> bool {
 /// default), read once.
 fn direct_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| direct_switch(std::env::var("LARP_FEED_DIRECT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        direct_switch(std::env::var("LARP_FEED_DIRECT").ok().as_deref())
+            || direct_switch(std::env::var("LARP_FED_DIRECT").ok().as_deref())
+    })
 }
 
 /// Whether the direct feed is taken, given whether it is asked for and how
@@ -2981,22 +3041,33 @@ static DIRECT_CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwL
 static STRIPES: [Mutex<()>; STRIPE_COUNT] = [const { Mutex::new(()) }; STRIPE_COUNT];
 const STRIPE_COUNT: usize = 256;
 const STRIPE_SHIFT: u32 = 16;
-#[cfg(test)]
 const STRIPE_BYTES: usize = 1 << STRIPE_SHIFT;
 
 /// The stripes heap offsets `[a, b)` meet (`a < b`), as a set of
 /// [`STRIPE_COUNT`] bits.
 fn stripes(a: usize, b: usize) -> [u64; STRIPE_COUNT / 64] {
-    let (first, last) = (a >> STRIPE_SHIFT, (b - 1) >> STRIPE_SHIFT);
-    if last - first + 1 >= STRIPE_COUNT {
-        return [!0; STRIPE_COUNT / 64];
-    }
     let mut set = [0u64; STRIPE_COUNT / 64];
-    for g in first..=last {
-        let i = g % STRIPE_COUNT;
+    for (i, _, _) in stripe_spans(a, b) {
         set[i / 64] |= 1 << (i % 64);
     }
     set
+}
+
+/// Heap offsets `[from, to)` cut at the stripes' bounds, in order: each
+/// piece's stripe lock (its index in [`STRIPES`]) and the piece. The
+/// pieces follow on from `from` to `to` with no gap, each in one stripe.
+fn stripe_spans(from: usize, to: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut at = from;
+    std::iter::from_fn(move || {
+        if at >= to {
+            return None;
+        }
+        let stripe = at >> STRIPE_SHIFT;
+        let till = ((stripe + 1) << STRIPE_SHIFT).min(to);
+        let span = (stripe % STRIPE_COUNT, at, till);
+        at = till;
+        Some(span)
+    })
 }
 
 /// The stripes of a set, in ascending order.
@@ -3017,7 +3088,7 @@ fn stripe_order(set: [u64; STRIPE_COUNT / 64]) -> impl Iterator<Item = usize> {
 /// writer's bytes over the same range cannot land first, and the title's
 /// next submission finds them in card memory.
 #[inline]
-fn store_fence() {
+pub(crate) fn store_fence() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE is part of x86-64. (On the pinned toolchain the
     // intrinsic is still `unsafe` to call: E0133 without the block.)
@@ -4479,6 +4550,54 @@ mod tests {
     }
 
     #[test]
+    fn a_range_is_cut_at_the_stripes_bounds_each_piece_under_its_own_lock() {
+        let size = STRIPE_BYTES;
+        let from = 5 * size - 10;
+        let to = (STRIPE_COUNT + 7) * size + 3;
+        let spans: Vec<_> = stripe_spans(from, to).collect();
+        assert_eq!(spans.first().map(|s| s.1), Some(from));
+        assert_eq!(spans.last().map(|s| s.2), Some(to));
+        for w in spans.windows(2) {
+            assert_eq!(w[0].2, w[1].1, "the pieces follow on");
+        }
+        for &(lock, at, till) in &spans {
+            assert!(at < till);
+            assert_eq!(
+                at >> STRIPE_SHIFT,
+                (till - 1) >> STRIPE_SHIFT,
+                "one stripe a piece"
+            );
+            assert_eq!(lock, (at >> STRIPE_SHIFT) % STRIPE_COUNT);
+        }
+        assert_eq!(stripe_spans(from, from).count(), 0);
+        assert_eq!(
+            stripe_spans(size, size + 1).collect::<Vec<_>>(),
+            vec![(1, size, size + 1)]
+        );
+    }
+
+    #[test]
+    fn direct_writes_land_at_the_range_offset_and_nowhere_else() {
+        // Title memory: a heap of 64 bytes at `title`; the "card buffer" a
+        // plain buffer standing in for the mapped one.
+        let title: Vec<u8> = (0..64u8).collect();
+        let start = title.as_ptr() as usize;
+        let mut card = vec![0xEEu8; 64];
+        let base = Direct::new(card.as_mut_ptr()).expect("not null");
+        write_direct(base, start, start + 8, start + 20);
+        write_direct(base, start, start + 60, start + 64);
+        for (i, &b) in card.iter().enumerate() {
+            let wanted = if (8..20).contains(&i) || (60..64).contains(&i) {
+                i as u8
+            } else {
+                0xEE
+            };
+            assert_eq!(b, wanted, "byte {i}");
+        }
+        assert!(Direct::new(std::ptr::null_mut()).is_none());
+    }
+
+    #[test]
     fn outside_cuts_out_the_cards_own_ranges() {
         let cut = |from, to, own: &[(usize, usize)]| outside(from, to, own).into_iter().collect::<Vec<_>>();
         assert_eq!(cut(0, 100, &[]), [(0, 100)]);
@@ -4621,5 +4740,106 @@ mod tests {
         // Where two ranges meet, one writer's bytes, whole.
         let (c, d) = (ranges[0].0.max(ranges[1].0), ranges[0].1.min(ranges[1].1));
         assert!((c..d).all(|i| at(i) == at(c)));
+    }
+
+    /// RTX 5090 hardware check (HOMEPC, native Windows D3D12): a
+    /// `GPU_UPLOAD` heap is allocated, written straight through its CPU
+    /// mapping and fenced, and the device stays up. Ignored by default
+    /// because it needs a real adapter; run with `--ignored --nocapture`
+    /// on the 5090 (ReBAR on). Skips softly where no device can be made.
+    #[test]
+    #[ignore = "needs RTX 5090 hardware (HOMEPC): cargo test automatic_5090 ignored filter"]
+    fn hardware_5090_fed_direct_gpu_upload_keeps_device_ok() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface as _;
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe {
+            D3D12CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1,
+                &mut device,
+            )
+        }
+        .is_err()
+        {
+            eprintln!("no D3D12 device; skipping hardware check");
+            return;
+        }
+        let device = device.expect("device");
+        let _ = device.cast::<ID3D12Device10>();
+        // GPU_UPLOAD support, as `Host::card_mapped_kind` asks it.
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        assert!(asked.is_ok(), "OPTIONS16 query: {asked:?}");
+        assert!(
+            options.GPUUploadHeapSupported.as_bool(),
+            "this adapter advertises no GPU_UPLOAD heaps; fed-direct needs them"
+        );
+        const SIZE: u64 = 1 << 20;
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: SIZE,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&desc, &mut heap) }.expect("create GPU_UPLOAD heap");
+        let heap = heap.expect("heap");
+        let bdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: SIZE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreatePlacedResource(
+                &heap,
+                0,
+                &bdesc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        }
+        .expect("create placed buffer in GPU_UPLOAD heap");
+        let buffer = buffer.expect("buffer");
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)) }
+            .expect("map GPU_UPLOAD buffer");
+        assert!(!data.is_null(), "GPU_UPLOAD mapping is null");
+        let direct = Direct::new(data.cast()).expect("direct mapping");
+        // SAFETY: `direct` maps the whole 1 MiB buffer; the writes below
+        // stay inside it and are fenced before the device is submitted to.
+        let into = unsafe { std::slice::from_raw_parts_mut(direct.ptr(), SIZE as usize) };
+        for (i, b) in into.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        store_fence();
+        // A second direct write at an offset, fenced again (the fed path).
+        write_direct(direct, 0, 4096, 8192);
+        unsafe { buffer.Unmap(0, None) };
+        assert_eq!(
+            unsafe { device.GetDeviceRemovedReason() },
+            Ok(()),
+            "device removed by GPU_UPLOAD direct writes"
+        );
     }
 }
