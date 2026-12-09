@@ -478,6 +478,10 @@ pub(crate) struct State {
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
     singles: (usize, Vec<u32>),
+    /// Inline 4-byte-aligned bump-pointer scratch slab for `SLOT_TABLES`
+    /// descriptor-slot lists, avoiding `HostList::scratch` Mutex locks and
+    /// 256-byte padding on every table bind.
+    table_slab: TableSlab,
     /// The raw view of each scratch chunk that holds lists, by the title
     /// heap and the chunk's buffer: its dynamic slot; under chunk 0, the
     /// slot that reads zeros for null constant views
@@ -504,6 +508,19 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
+    /// on an untouched spare state can skip a redundant [`State::clear`].
+    recycled_clean: bool,
+    /// Cached `(list_id, HEAP_STRUCTURES_GEN)` for `rt::heap_structures_cached`.
+    rt_heap_ok: (u64, u64),
+    /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply.
+    kept_list: u64,
+    /// Raw COM pointers already kept on `kept_list`.
+    kept_ptrs: crate::host::FastSet<usize>,
+    /// PSO raw pointers whose name has already been recorded on `kept_list`.
+    noted_pipelines: crate::host::FastSet<usize>,
+    /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
+    kept_unk: Vec<KeptUnk>,
     /// Host pipelines already noted on `kept_pipelines_list` (avoids repeated
     /// `used_pipeline` + `keep` mutex locks on repeat PSO binds in one list).
     kept_pipelines_list: u64,
@@ -513,6 +530,11 @@ pub(crate) struct State {
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
     fed_held: (u64, usize),
 }
+
+/// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
+pub(crate) struct KeptUnk(pub(crate) usize, pub(crate) windows::core::IUnknown);
+// SAFETY: D3D12 PSO and root-signature COM interfaces are free-threaded.
+unsafe impl Send for KeptUnk {}
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -848,6 +870,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.mark_used();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -877,8 +900,67 @@ impl State {
         }
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
+        self.table_slab.clear();
         self.list_views.clear();
         self.tables_gone = true;
+    }
+}
+
+/// Size of each scratch slab carved from [`HostList::scratch_view`] for
+/// `SLOT_TABLES` descriptor-slot lists (64 KiB = 16,384 `u32` words per slab).
+const TABLE_SLAB_BYTES: usize = 64 << 10;
+
+/// Inline 4-byte-aligned bump-pointer scratch slab for [`State::place`].
+/// `SLOT_TABLES` reads one `ByteAddressBuffer` SRV from byte 0 (`align = 4`),
+/// so packing consecutive lists at 4-byte alignment avoids per-table
+/// `HostList::scratch` mutex acquisitions and 256-byte CBV alignment padding.
+#[derive(Default)]
+struct TableSlab {
+    list_id: u64,
+    heap_key: usize,
+    chunk: usize,
+    base_offset: u64,
+    base_ptr: Option<std::ptr::NonNull<u8>>,
+    used: usize,
+    cap: usize,
+    view: u32,
+}
+
+// SAFETY: `base_ptr` points into persistently mapped host upload scratch memory
+// kept alive by the owning `HostList` until `State::reset` / `State::drop_tables`,
+// which clear `TableSlab` before or when the list's scratch chunks can be reused.
+unsafe impl Send for TableSlab {}
+
+impl TableSlab {
+    fn clear(&mut self) {
+        self.list_id = 0;
+        self.heap_key = 0;
+        self.chunk = 0;
+        self.base_offset = 0;
+        self.base_ptr = None;
+        self.used = 0;
+        self.cap = 0;
+        self.view = 0;
+    }
+
+    /// Bumps `bytes` (non-zero multiple of 4) from the active slab if
+    /// `(list_id, heap_key)` matches and enough space remains.
+    #[inline]
+    fn alloc(&mut self, list_id: u64, heap_key: usize, bytes: usize) -> Option<(usize, u64, *mut u32)> {
+        if bytes == 0 || self.list_id != list_id || self.heap_key != heap_key || self.chunk == 0 {
+            return None;
+        }
+        let base = self.base_ptr?;
+        let next = self.used.checked_add(bytes)?;
+        if next > self.cap {
+            return None;
+        }
+        let at = self.used;
+        self.used = next;
+        // SAFETY: `at + bytes <= self.cap` and `base` covers `self.cap` mapped
+        // bytes inside the active scratch chunk, aligned to 4 bytes (`bytes` is `4 * n`).
+        let ptr = unsafe { base.as_ptr().add(at) }.cast::<u32>();
+        Some((self.chunk, self.base_offset + at as u64, ptr))
     }
 }
 
@@ -2528,8 +2610,24 @@ impl State {
     }
 
     pub(crate) fn reset(&mut self, pipeline: This) {
-        self.clear();
+        if !std::mem::take(&mut self.recycled_clean) {
+            self.clear();
+        }
         self.pipeline = pipeline as usize;
+    }
+
+    /// Marks this draw state dirty so the next [`Self::reset`] runs a full
+    /// [`Self::clear`] instead of skipping it.
+    #[inline]
+    pub(crate) fn mark_used(&mut self) {
+        self.recycled_clean = false;
+    }
+
+    /// Clears this state for `SPARE_STATES` reuse and marks it clean so an
+    /// untouched [`Self::reset`] avoids a duplicate [`Self::clear`].
+    pub(crate) fn clear_for_recycle(&mut self) {
+        self.clear();
+        self.recycled_clean = true;
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -2588,6 +2686,7 @@ impl State {
             built_pool,
             lent,
             singles,
+            table_slab,
             list_views,
             tables_gone,
             upload_blocks,
@@ -2598,6 +2697,12 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            recycled_clean,
+            rt_heap_ok,
+            kept_list,
+            kept_ptrs,
+            noted_pipelines,
+            kept_unk,
             kept_pipelines_list,
             kept_pipelines,
             fed_held,
@@ -2662,6 +2767,7 @@ impl State {
         }
         singles.0 = 0;
         singles.1.reuse();
+        table_slab.clear();
         list_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
@@ -2673,6 +2779,12 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *recycled_clean = false;
+        *rt_heap_ok = (0, 0);
+        *kept_list = 0;
+        kept_ptrs.clear();
+        noted_pipelines.clear();
+        kept_unk.reuse();
         *kept_pipelines_list = 0;
         kept_pipelines.reuse();
         *fed_held = (0, 0);
@@ -2727,6 +2839,27 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.cache_topology(topology) {
             emit_topology(list, topology);
+        }
+    }
+
+    /// Flushes buffered COM holds into `list`'s deferred holds under one lock
+    /// before `list` is checked for `untouched()` or closed.
+    pub(crate) fn flush_kept(&mut self, list: &HostList) {
+        if self.kept_list == list.id() && !self.kept_unk.is_empty() {
+            list.keep_batch(&mut self.kept_unk);
+        }
+    }
+
+    #[inline]
+    fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) {
+        if self.kept_ptrs.insert(id)
+            && let Some(unk) = unk
+        {
+            if self.kept_list == list.id() {
+                self.kept_unk.push(KeptUnk(id, unk.clone()));
+            } else {
+                list.keep(unk);
+            }
         }
     }
 
@@ -3149,6 +3282,7 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -3605,6 +3739,13 @@ impl State {
                 }
             }
         });
+        let list_id = list.id();
+        if self.kept_list != list_id {
+            self.kept_list = list_id;
+            self.kept_ptrs.clear();
+            self.noted_pipelines.clear();
+            self.kept_unk.clear();
+        }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         let pso_raw = p.pso.as_raw() as usize;
@@ -3612,17 +3753,22 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
-            let list_id = list.id();
+            // Noted once per list (a repeat switch back to an already-noted
+            // pipeline still keeps its COM holds below, which is cheap in
+            // state memory; the deferred flush stays one lock per close).
+            if self.noted_pipelines.insert(pso_raw) {
+                list.used_pipeline(&p.name);
+            }
+            // The title may release the pipeline before it submits the list.
+            // Buffered per list and flushed in one lock at close/cut.
+            self.keep_unk(list, pso_raw, p.pso_unk.as_ref());
+            self.keep_unk(list, root, p.root_unk.as_ref());
+            // Local kept_pipelines bookkeeping kept for the existing bind tests.
             if self.kept_pipelines_list != list_id {
                 self.kept_pipelines_list = list_id;
                 self.kept_pipelines.clear();
             }
-            if self.kept_pipelines.insert(pso_raw) {
-                list.used_pipeline(&p.name);
-                // The title may release the pipeline before it submits the list.
-                list.keep(&p.pso);
-                list.keep(&p.root);
-            }
+            self.kept_pipelines.insert(pso_raw);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3640,7 +3786,7 @@ impl State {
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            if stage.heap_structures && !crate::rt::heap_structures_cached(list, &stage.shader.hash, &mut self.rt_heap_ok) {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
@@ -5499,8 +5645,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+            && {
+                let l6 = &list.list7;
+                {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     #[cfg(not(feature = "diagnostics"))]
@@ -5522,7 +5669,6 @@ impl State {
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
-                Err(_) => false,
             };
         self.queried(list, ran);
         if !ran {
@@ -5962,11 +6108,20 @@ impl State {
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
         }
-        let view = match self.list_views.get(&(heap_key, target)) {
-            Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
-            _ => {
-                once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
-                return None;
+        let view = if target != 0
+            && self.table_slab.chunk == target
+            && self.table_slab.heap_key == heap_key
+            && self.table_slab.list_id == list.id()
+            && starts.iter().all(|p| p.chunk == target)
+        {
+            self.table_slab.view
+        } else {
+            match self.list_views.get(&(heap_key, target)) {
+                Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
+                _ => {
+                    once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
+                    return None;
+                }
             }
         };
         if !lone {
@@ -6422,19 +6577,41 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        let bytes = n.checked_mul(4)?;
+        let list_id = list.id();
+        if let Some(hit) = self.table_slab.alloc(list_id, heap_key, bytes) {
+            return Some(hit);
+        }
+        let alloc_bytes = if bytes > 0 && bytes <= TABLE_SLAB_BYTES { TABLE_SLAB_BYTES } else { bytes };
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
-        let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
+        let Some((buffer, offset, _, to)) = list.scratch_view(alloc_bytes as u64) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !self.list_views.contains_key(&(heap_key, chunk)) {
-            let view = self.single(heap_key, host)?;
-            // SAFETY: a live buffer.
-            let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
-            self.list_views.insert((heap_key, chunk), view);
+        let view = match self.list_views.get(&(heap_key, chunk)) {
+            Some(&view) => view,
+            None => {
+                let view = self.single(heap_key, host)?;
+                // SAFETY: a live buffer.
+                let width = unsafe { buffer.GetDesc() }.Width;
+                host.raw_at(view, &buffer, 0, width);
+                self.list_views.insert((heap_key, chunk), view);
+                view
+            }
+        };
+        if bytes > 0 && bytes <= TABLE_SLAB_BYTES {
+            self.table_slab = TableSlab {
+                list_id,
+                heap_key,
+                chunk,
+                base_offset: offset,
+                base_ptr: std::ptr::NonNull::new(to),
+                used: bytes,
+                cap: alloc_bytes,
+                view,
+            };
         }
         Some((chunk, offset, to.cast()))
     }
@@ -9024,5 +9201,110 @@ mod slot_table_used_tests {
         s.used = true;
         s.release();
         assert!(s.built.words.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod keep_batch_tests {
+    use super::State;
+
+    #[test]
+    fn keep_batch_state_tracking_dedups_and_resets_cleanly() {
+        let mut state = Box::<State>::default();
+        state.kept_list = 42;
+        assert!(state.noted_pipelines.insert(0x1000));
+        assert!(!state.noted_pipelines.insert(0x1000));
+        assert!(state.kept_ptrs.insert(0x1000));
+        assert!(state.kept_ptrs.insert(0x2000));
+        assert!(!state.kept_ptrs.insert(0x1000));
+
+        state.clear();
+        assert_eq!(state.kept_list, 0);
+        assert!(state.kept_ptrs.is_empty());
+        assert!(state.noted_pipelines.is_empty());
+        assert!(state.kept_unk.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod table_slab_tests {
+    use std::ptr::NonNull;
+    use super::TableSlab;
+
+    #[test]
+    fn table_slab_bumps_4byte_aligned_and_invalidates_on_list_or_heap_change() {
+        let mut backing = [0u32; 16];
+        let mut slab = TableSlab {
+            list_id: 7,
+            heap_key: 0x1000,
+            chunk: 0x2000,
+            base_offset: 256,
+            base_ptr: NonNull::new(backing.as_mut_ptr().cast()),
+            used: 0,
+            cap: 64,
+            view: 99,
+        };
+
+        assert!(slab.alloc(7, 0x1000, 0).is_none());
+        assert_eq!(slab.used, 0);
+
+        let (c1, off1, p1) = slab.alloc(7, 0x1000, 12).expect("first alloc fits");
+        assert_eq!((c1, off1), (0x2000, 256));
+        assert_eq!(p1 as usize, backing.as_ptr() as usize);
+
+        let (c2, off2, p2) = slab.alloc(7, 0x1000, 20).expect("second alloc bumps 4B-aligned");
+        assert_eq!((c2, off2), (0x2000, 268));
+        assert_eq!(p2 as usize, backing.as_ptr() as usize + 12);
+
+        assert!(slab.alloc(8, 0x1000, 4).is_none());
+        assert!(slab.alloc(7, 0x1001, 4).is_none());
+        assert_eq!(slab.used, 32);
+
+        assert!(slab.alloc(7, 0x1000, usize::MAX).is_none());
+        assert!(slab.alloc(7, 0x1000, 36).is_none());
+        let (_, off3, _) = slab.alloc(7, 0x1000, 32).expect("exact fit");
+        assert_eq!(off3, 288);
+        assert!(slab.alloc(7, 0x1000, 4).is_none());
+        assert!(slab.alloc(7, 0x1000, 0).is_none());
+
+        slab.clear();
+        assert!(slab.alloc(7, 0x1000, 4).is_none());
+        assert!(slab.base_ptr.is_none());
+    }
+}
+
+#[cfg(test)]
+mod recycled_clean_tests {
+    use super::State;
+
+    #[test]
+    fn recycled_clean_skips_redundant_clear_only_when_untouched() {
+        let mut state = Box::<State>::default();
+        state.set_pipeline(0x1234 as crate::object::This);
+        state.upload_block(0x1000, 64);
+        state.clear_for_recycle();
+        assert!(state.recycled_clean);
+        assert!(state.upload_blocks.is_empty());
+
+        state.upload_block(0x2000, 128);
+        state.reset(0x5678 as crate::object::This);
+        assert!(!state.recycled_clean);
+        assert_eq!(state.pipeline, 0x5678);
+        assert_eq!(state.upload_blocks.len(), 1);
+
+        state.clear_for_recycle();
+        state.upload_block(0x3000, 64);
+        state.mark_used();
+        assert!(!state.recycled_clean);
+        state.reset(std::ptr::null());
+        assert!(!state.recycled_clean);
+        assert!(state.upload_blocks.is_empty());
+
+        state.clear_for_recycle();
+        state.tables_done();
+        assert!(!state.recycled_clean);
+        assert!(state.tables_gone);
+        state.reset(std::ptr::null());
+        assert!(!state.tables_gone);
     }
 }

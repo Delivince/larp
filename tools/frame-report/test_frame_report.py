@@ -29,6 +29,20 @@ class FrameTests(unittest.TestCase):
         self.assertIsNone(result["bvh"])
         self.assertEqual(result["dropped"], 0)
 
+    def test_coarse_card_timing_summary_keeps_gpu_totals_parseable(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
+            "10 fps, 100 ms/frame, 10 draws/frame; dropped per frame: 0",
+            "card's time by what ran (LARP_CARD_TIMES), per frame over 10 frames: "
+            "graphics queue 23.00 ms in 4 kinds, compute queue 0.00 ms in 0 kinds, "
+            "0.0 marks not taken (list full); the heaviest as ms a frame: none; "
+            "per-pipeline draw breakdown not recorded (coarse mode)",
+        ]
+        rows = list(frame_report.windows(lines))
+        summary = frame_report.summarize(rows)
+        self.assertEqual(summary["gpu"], 23.0)
+        self.assertEqual(summary["coverage"]["gpu"], 1)
+
     def test_color_missing_and_mismatched_windows(self):
         header = "times between presents over 3 frames: median 22, 95th percentile 23, longest 24"
         lines = [

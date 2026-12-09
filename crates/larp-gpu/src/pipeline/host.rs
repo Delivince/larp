@@ -13,7 +13,7 @@ use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
 use crate::host::host;
@@ -575,6 +575,9 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch.
+    pub(crate) pso_unk: Option<windows::core::IUnknown>,
+    pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -819,8 +822,10 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
-                pso,
-                root,
+                pso: pso.clone(),
+                pso_unk: pso.cast::<windows::core::IUnknown>().ok(),
+                root: root.clone(),
+                root_unk: root.cast::<windows::core::IUnknown>().ok(),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -876,8 +881,10 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
-                pso,
-                root,
+                pso: pso.clone(),
+                pso_unk: pso.cast::<windows::core::IUnknown>().ok(),
+                root: root.clone(),
+                root_unk: root.cast::<windows::core::IUnknown>().ok(),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1003,8 +1010,10 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
-            pso,
-            root,
+            pso: pso.clone(),
+            pso_unk: pso.cast::<windows::core::IUnknown>().ok(),
+            root: root.clone(),
+            root_unk: root.cast::<windows::core::IUnknown>().ok(),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),

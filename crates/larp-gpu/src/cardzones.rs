@@ -67,7 +67,8 @@
 //! timestamps is added to its mark's name when the list lands, by queue, and
 //! the frame line is followed by the heaviest forty. Dispatches go under
 //! their program, and with the sums on so do draws, under their pipeline's
-//! programs (not their set of targets, the profiler's coarser zones): a
+//! programs; coarse mode groups draws by target set, like the profiler's
+//! zones, and omits the per-pipeline draw breakdown. Detailed mode takes a
 //! timestamp wherever the draws change pipeline. Under vkd3d-proton that
 //! does not end its render pass: a timestamp whose index the list has not
 //! used yet is written inside the open pass, its reset moved to the list's
@@ -120,11 +121,50 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
-/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
-/// set and not 0).
+/// How the card's time is summed by what ran (LARP_CARD_TIMES).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CardTimesMode {
+    Off,
+    /// Keep timestamps, but group draws by render-target set rather than
+    /// inserting a timestamp at every pipeline change.
+    Coarse,
+    /// Keep the detailed per-pipeline draw breakdown.
+    Detailed,
+}
+
+impl CardTimesMode {
+    fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("coarse") => Self::Coarse,
+            // Preserve the existing switch contract: every non-empty value
+            // other than "0" enables detailed timing.
+            Some(value) if !value.is_empty() && value != "0" => Self::Detailed,
+            _ => Self::Off,
+        }
+    }
+
+    fn enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    fn draws_by_pipeline(self) -> bool {
+        self == Self::Detailed
+    }
+
+    fn limit(self) -> usize {
+        if self == Self::Detailed { 4095 } else { 255 }
+    }
+}
+
+fn times_mode() -> CardTimesMode {
+    static MODE: OnceLock<CardTimesMode> = OnceLock::new();
+    *MODE.get_or_init(|| CardTimesMode::parse(std::env::var("LARP_CARD_TIMES").ok().as_deref()))
+}
+
+/// Whether the card's time is summed by what ran. "coarse" keeps sums
+/// while grouping draws by target set; other enabled values keep pipeline detail.
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    times_mode().enabled()
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -136,13 +176,13 @@ fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times_mode().draws_by_pipeline()
 }
 
-/// Marks a list keeps: one timestamp each and one at the close. By
-/// pipeline a list marks far more often than for the profiler's zones.
+/// Marks a list keeps: one timestamp each and one at the close. Detailed
+/// mode allows 4095 marks; coarse mode and Tracy's target zones allow 255.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    times_mode().limit()
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -1064,19 +1104,26 @@ pub(crate) fn report() {
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draw_detail = if times_mode() == CardTimesMode::Coarse {
+        "per-pipeline draw breakdown not recorded (coarse mode)".to_owned()
+    } else {
+        format!(
+            "the draws of all pipelines by their last stage's program (the pixel program where there is one), the heaviest thirty of {} as ms a frame: {}",
+            last_stage.len(),
+            draws.join("; ")
+        )
+    };
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
-         frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
-         program where there is one), the heaviest thirty of {} as ms a frame: {}",
+         frame, the longest stretch in ms): {}; {}",
         queues[0].0,
         queues[0].1,
         queues[1].0,
         queues[1].1,
         FULL.swap(0, Ordering::Relaxed) as f64 / frames,
         heaviest.join("; "),
-        last_stage.len(),
-        draws.join("; ")
+        draw_detail
     );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
@@ -1333,5 +1380,27 @@ mod owner_landed_tests {
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod times_mode_tests {
+    use super::CardTimesMode;
+
+    #[test]
+    fn card_times_mode_preserves_the_existing_switch_contract() {
+        assert_eq!(CardTimesMode::parse(None), CardTimesMode::Off);
+        assert_eq!(CardTimesMode::parse(Some("")), CardTimesMode::Off);
+        assert_eq!(CardTimesMode::parse(Some("0")), CardTimesMode::Off);
+        assert_eq!(CardTimesMode::parse(Some("coarse")), CardTimesMode::Coarse);
+        assert_eq!(CardTimesMode::parse(Some("1")), CardTimesMode::Detailed);
+        assert_eq!(CardTimesMode::parse(Some("false")), CardTimesMode::Detailed);
+        assert!(!CardTimesMode::Off.enabled());
+        assert!(CardTimesMode::Coarse.enabled());
+        assert!(CardTimesMode::Detailed.enabled());
+        assert!(!CardTimesMode::Coarse.draws_by_pipeline());
+        assert!(CardTimesMode::Detailed.draws_by_pipeline());
+        assert_eq!(CardTimesMode::Coarse.limit(), 255);
+        assert_eq!(CardTimesMode::Detailed.limit(), 4095);
     }
 }
