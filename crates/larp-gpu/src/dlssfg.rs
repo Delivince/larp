@@ -1551,7 +1551,7 @@ fn settled(mut presenting: MutexGuard<'static, Option<Presenting>>) -> MutexGuar
 /// the swap chain's `Present`. Counted by the thread that does: the
 /// title's or the pacer's. With no host (the run is ending) the turn and
 /// its copy are skipped and the present is made plain.
-fn present_to(swap_chain: &IDXGISwapChain3, host: Option<&Host>, staged: Option<(&ID3D12Resource, &ID3D12Resource)>) {
+fn present_to(swap_chain: &IDXGISwapChain3, host: Option<&Host>, staged: Option<&(ID3D12Resource, ID3D12Resource)>) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
     let turn = host.and_then(|host| {
         crate::present_queue::get().map(|own| {
