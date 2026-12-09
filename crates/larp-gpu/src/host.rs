@@ -8664,6 +8664,25 @@ fn coalesce_sends() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_COALESCE_SENDS"))
 }
 
+/// `LARP_COALESCE_CARD_BEFORE`: with `LARP_COALESCE_SENDS=1`, let `card_before`
+/// send-up and card-copy lists ride inside the submission batch instead of
+/// flushing helpers and emitting 1-2 extra `ExecuteCommandLists` calls.
+/// Default ON when coalescing is enabled; set `0`/`off`/`false`/`no` to disable.
+fn coalesce_card_before() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_COALESCE_CARD_BEFORE")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// Closed helper command lists built during a `GRAPHICS` submission that will
 /// be prepended into its `ExecuteCommandLists` call to avoid separate
 /// `ExecuteCommandLists` (`vkQueueSubmit`) round-trips.
@@ -10453,8 +10472,12 @@ impl Host {
         back: &[Declared],
         flown: bool,
         queue: usize,
-        coalesce: Option<&mut PreludeSends>,
+        mut coalesce: Option<&mut PreludeSends>,
     ) -> Option<CardPlan> {
+        let ride_batch = coalesce.is_some()
+            && flown
+            && queue == crate::queues::GRAPHICS
+            && coalesce_card_before();
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
@@ -10552,7 +10575,8 @@ impl Host {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         if (!dirty.is_empty() || !copies.is_empty())
-            && let Some(prelude) = coalesce
+            && let Some(prelude) = coalesce.as_deref_mut()
+            && !ride_batch
         {
             self.flush_prelude_sends(prelude);
         }
@@ -10658,10 +10682,60 @@ impl Host {
                             list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                         }
                     }
+                    if ride_batch {
+                        // Riding inside the submission batch: no end-of-ExecuteCommandLists
+                        // implicit decay before card_copies/title lists, so decay every
+                        // modified buffer back to COMMON and flush hash buffer UAV writes.
+                        let mut decay: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                        let mut seen = std::collections::HashSet::new();
+                        for (shadow, ranges) in &dirty {
+                            let Some((_, before, _)) = shadow.card_sides() else { continue };
+                            if !ranges.is_empty() && seen.insert(shadow.buffer.as_raw() as usize) {
+                                let from = if before.is_some() {
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                } else {
+                                    D3D12_RESOURCE_STATE_COPY_DEST
+                                };
+                                decay.push(transition(&shadow.buffer, from, D3D12_RESOURCE_STATE_COMMON));
+                            }
+                            if let Some(before) = before {
+                                let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                                if (is_whole || !ranges.is_empty()) && seen.insert(before.as_raw() as usize) {
+                                    decay.push(uav_barrier_for(before));
+                                }
+                            }
+                        }
+                        if merge_copies {
+                            for c in &copies {
+                                if seen.insert(c.dst.buffer.as_raw() as usize) {
+                                    decay.push(transition(
+                                        &c.dst.buffer,
+                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_COMMON,
+                                    ));
+                                }
+                                if seen.insert(c.src.buffer.as_raw() as usize) {
+                                    decay.push(transition(
+                                        &c.src.buffer,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_COMMON,
+                                    ));
+                                }
+                            }
+                        }
+                        if !decay.is_empty() {
+                            list.ResourceBarrier(&decay);
+                        }
+                    }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if ride_batch {
+                            let batch = coalesce.as_deref_mut().expect("ride_batch implies a batch");
+                            batch.lists.push(Some(list.cast()?));
+                        } else {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -10670,7 +10744,9 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
+            if !ride_batch {
+                self.card_sent(crate::queues::GRAPHICS);
+            }
             used.push((CardListKind::Sync, sync));
         }
         // Behind the send-up, in a list of their own when not merged above (every
@@ -10695,10 +10771,38 @@ impl Host {
                     for c in &copies {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
+                    if ride_batch {
+                        let mut decay: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len() * 2);
+                        let mut seen = std::collections::HashSet::new();
+                        for c in &copies {
+                            if seen.insert(c.dst.buffer.as_raw() as usize) {
+                                decay.push(transition(
+                                    &c.dst.buffer,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                ));
+                            }
+                            if seen.insert(c.src.buffer.as_raw() as usize) {
+                                decay.push(transition(
+                                    &c.src.buffer,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                ));
+                            }
+                        }
+                        if !decay.is_empty() {
+                            list.ResourceBarrier(&decay);
+                        }
+                    }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        if ride_batch {
+                            let batch = coalesce.as_deref_mut().expect("ride_batch implies a batch");
+                            batch.lists.push(Some(list.cast()?));
+                        } else {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                        }
                         Ok(())
                     })?;
                     Ok(())
@@ -10707,7 +10811,9 @@ impl Host {
             if let Err(e) = recorded {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
-            self.card_sent(crate::queues::GRAPHICS);
+            if !ride_batch {
+                self.card_sent(crate::queues::GRAPHICS);
+            }
             used.push((CardListKind::Sync, sync));
         }
         // The copies' buffers live until the flight lands.
