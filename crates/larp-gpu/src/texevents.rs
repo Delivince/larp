@@ -805,24 +805,51 @@ struct Entry {
     chain: [u64; crate::writers::DEPTH],
 }
 
+/// The texture the slot at `handle` shows among `slots` (an address's) is
+/// `hosted` from here on; false if the slot is not among them.
+fn reshow<T: Clone>(slots: &mut [(u64, T)], handle: u64, hosted: &T) -> bool {
+    match slots.iter_mut().find(|(h, _)| *h == handle) {
+        Some(slot) => {
+            slot.1 = hosted.clone();
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_slot_made_again_at_its_address_changes_only_its_own_note() {
+    let mut slots = vec![(1u64, 'a'), (2, 'b'), (3, 'c')];
+    assert!(reshow(&mut slots, 2, &'x'));
+    assert_eq!(slots, [(1, 'a'), (2, 'x'), (3, 'c')]);
+    assert!(!reshow(&mut slots, 4, &'y'));
+    assert_eq!(slots, [(1, 'a'), (2, 'x'), (3, 'c')]);
+}
+
+/// A map by title slot, read in no order: each making of a slot asks it a
+/// few times under the registry's lock, which a tree of the slots shown made
+/// ~3 us of a drain's ~6 us making.
+type Slots<T> = std::collections::HashMap<u64, T, crate::host::FastHash>;
+
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    by_handle: Slots<Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
+    written: Slots<u64>,
     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: Slots<(Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
@@ -836,12 +863,27 @@ impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_slot(handle);
+            return;
+        };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        // Made again at the address it showed (most makings): its notes are
+        // changed where they are, with no tree's node taken out and put back.
+        if let Some(old) = self.by_handle.get_mut(&handle)
+            && old.address == at
+            && let Some(slots) = self.by_address.get_mut(&at)
+            && reshow(slots, handle, hosted)
+        {
+            *old = shown;
+            self.lingering.remove(&handle);
+            return;
+        }
+        self.forget_slot(handle);
+        self.by_handle.insert(handle, shown);
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -2079,7 +2121,13 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        // (`find` found the entry's texture when it has one of this view's
+        // description: the trees are not walked twice for it.)
+        let new = match &texture.texture {
+            Ok((hosted, _)) => Some(hosted.clone()),
+            Err(_) => r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()),
+        };
+        let Some(new) = new else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {

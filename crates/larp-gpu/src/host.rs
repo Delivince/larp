@@ -16637,9 +16637,10 @@ impl Host {
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
         // sends, so what the piece held before does not matter.
+        let writeback = upload_writeback(&self.device);
         if let Some(buffer) = crate::heaps::buffer(
             &self.device,
-            crate::heaps::Kind::Upload,
+            if writeback { crate::heaps::Kind::Shared } else { crate::heaps::Kind::Upload },
             pool,
             size,
             D3D12_RESOURCE_STATE_GENERIC_READ,
@@ -16653,9 +16654,18 @@ impl Host {
             }
         }
         crate::made::at("upload buffer", size);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_UPLOAD,
-            ..Default::default()
+        let heap = if writeback {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            }
+        } else {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            }
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -16701,6 +16711,245 @@ impl Host {
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None
             }
+        }
+    }
+}
+
+/// Whether upload buffers live in write-back system memory (a custom heap:
+/// CPU write-back, L0) instead of the upload heap.
+///
+/// A driver may back the upload heap with card memory the CPU writes through
+/// the BAR (with Resizable BAR on). Over a slow link that makes every upload
+/// copy crawl: on an RTX 5060 Ti behind a Thunderbolt 3 dock, CPU writes into
+/// the upload heap ran at 0.22 GB/s (the same as into GPU_UPLOAD memory, and
+/// the same measured on bare metal), against ~20 GB/s into system memory, and
+/// the ~55 MB of uploads a busy frame copies took ~300 ms. In write-back
+/// system memory the copies run at memory speed and the card reads the bytes
+/// over the bus itself, as it reads the read-back heap's.
+///
+/// Chosen once by timing CPU writes into a small upload-heap buffer:
+/// write-back memory is used below `UPLOAD_HEAP_SLOW_GBPS`.
+/// `LARP_UPLOAD_WRITEBACK=1` or `=0` forces either way.
+fn upload_writeback(device: &ID3D12Device) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let forced = std::env::var("LARP_UPLOAD_WRITEBACK").ok();
+        if let Some(on) = forced.as_deref().and_then(writeback_forced) {
+            tracing::info!(on, "upload memory: write-back system memory instead of the upload heap, as LARP_UPLOAD_WRITEBACK says");
+            return on;
+        }
+        let gbps = upload_heap_write_rate(device);
+        let on = writeback_choice(forced.as_deref(), gbps);
+        if let Some(gbps) = gbps {
+            tracing::info!(
+                on,
+                "upload memory: CPU writes into the upload heap run at {gbps:.2} GB/s; write-back system memory instead when under {UPLOAD_HEAP_SLOW_GBPS} GB/s"
+            );
+        }
+        on
+    })
+}
+
+/// What `LARP_UPLOAD_WRITEBACK` forces, if it names either way.
+fn writeback_forced(value: &str) -> Option<bool> {
+    match value.trim() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// [`upload_writeback`]'s choice from `LARP_UPLOAD_WRITEBACK` and the
+/// measured upload-heap write speed: what the variable forces, else
+/// write-back memory under [`UPLOAD_HEAP_SLOW_GBPS`]; the upload heap when
+/// nothing was measured.
+fn writeback_choice(forced: Option<&str>, gbps: Option<f64>) -> bool {
+    match forced.and_then(writeback_forced) {
+        Some(on) => on,
+        None => gbps.is_some_and(|gbps| gbps < UPLOAD_HEAP_SLOW_GBPS),
+    }
+}
+
+/// CPU write speed into the upload heap under which uploads go to write-back
+/// system memory: far below any PCIe or memory speed of a card in a slot, far
+/// above the 0.22 GB/s measured through a Thunderbolt 3 dock.
+const UPLOAD_HEAP_SLOW_GBPS: f64 = 2.0;
+
+/// GB/s of CPU writes into a fresh upload-heap buffer: the best of a few
+/// 4 MiB copies, so first-touch costs do not count.
+fn upload_heap_write_rate(device: &ID3D12Device) -> Option<f64> {
+    const SIZE: usize = 4 << 20;
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_UPLOAD,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: SIZE as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of an upload buffer.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut buffer,
+        )
+    }
+    .ok()?;
+    let buffer = buffer?;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a live upload buffer, mapped whole.
+    unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+    let source = vec![0x5a_u8; SIZE];
+    let mut best = f64::MAX;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        // SAFETY: the mapping is SIZE bytes, and nothing else uses the buffer.
+        unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data.cast::<u8>(), SIZE) };
+        best = best.min(started.elapsed().as_secs_f64());
+    }
+    // SAFETY: mapped above.
+    unsafe { buffer.Unmap(0, None) };
+    Some(SIZE as f64 / best.max(1e-9) / 1e9)
+}
+
+#[cfg(test)]
+mod upload_writeback_tests {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::Interface;
+
+    use super::{UPLOAD_HEAP_SLOW_GBPS, transition, upload_heap_write_rate, writeback_choice};
+
+    #[test]
+    fn the_variable_forces_either_way_whatever_was_measured() {
+        for on in ["1", "on", "true", "yes", " 1 "] {
+            assert!(writeback_choice(Some(on), Some(50.0)), "{on:?}");
+            assert!(writeback_choice(Some(on), None), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no", "0\n"] {
+            assert!(!writeback_choice(Some(off), Some(0.22)), "{off:?}");
+            assert!(!writeback_choice(Some(off), None), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn unforced_follows_the_measured_speed() {
+        assert!(writeback_choice(None, Some(0.22)), "a Thunderbolt 3 dock's 0.22 GB/s");
+        assert!(!writeback_choice(None, Some(10.0)), "a card in a slot");
+        assert!(!writeback_choice(None, Some(UPLOAD_HEAP_SLOW_GBPS)), "the threshold itself keeps the upload heap");
+        assert!(!writeback_choice(None, None), "nothing measured keeps the upload heap");
+    }
+
+    #[test]
+    fn a_value_naming_neither_way_leaves_it_to_the_measurement() {
+        assert!(writeback_choice(Some("maybe"), Some(0.22)));
+        assert!(!writeback_choice(Some(""), Some(10.0)));
+    }
+
+    fn buffer(device: &ID3D12Device, heap: D3D12_HEAP_PROPERTIES, size: u64, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }
+            .expect("CreateCommittedResource failed");
+        made.expect("buffer")
+    }
+
+    /// The bytes the CPU writes into write-back system memory reach the card
+    /// as written, with no flush: what upload buffers there rely on. Copied
+    /// into card memory, as uploads are, then back out to check.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn write_back_system_memory_is_a_coherent_copy_source() {
+        const SIZE: u64 = 4 << 20;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+
+        let rate = upload_heap_write_rate(&device).expect("upload heap write rate");
+        assert!(rate.is_finite() && rate > 0.0, "{rate}");
+
+        let writeback = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let source = buffer(&device, writeback, SIZE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = buffer(
+            &device,
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            SIZE,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let back = buffer(
+            &device,
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            SIZE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let pattern: Vec<u8> = (0..SIZE as usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+
+        // SAFETY: plain mapping, copies within the buffers' SIZE bytes, and
+        // fence-synchronized execution; the source is written before the list runs.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            source.Map(0, None, Some(&mut data)).expect("Map failed");
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), data.cast::<u8>(), SIZE as usize);
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("CreateCommandList");
+            list.CopyBufferRegion(&card, 0, &source, 0, SIZE);
+            list.ResourceBarrier(&[transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &card, 0, SIZE);
+            list.Close().expect("Close");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("command list"))]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+            source.Unmap(0, None);
+
+            let mut read = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut read)).expect("Map failed");
+            let got = std::slice::from_raw_parts(read.cast::<u8>(), SIZE as usize);
+            let first_wrong = got.iter().zip(&pattern).position(|(a, b)| a != b);
+            back.Unmap(0, None);
+            assert_eq!(first_wrong, None, "bytes differ from offset {first_wrong:?}");
         }
     }
 }

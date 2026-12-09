@@ -5866,12 +5866,42 @@ impl<'a> Lower<'a> {
         self.as_float(rb)
     }
 
+    /// Multiply two half inputs and add a third without losing the side of a half
+    /// rounding boundary. The product is exact in f32 (at most 22 significant
+    /// bits). TwoSum recovers the signed error of adding the two f32 terms.
+    fn fused_half_sum(&mut self, a: V, b: V, addend: V) -> V {
+        let c = self.cur;
+        let product = self.s.m.bin(c, Bin::Mul, a, b);
+        let sum = self.fmad(a, b, addend);
+        let addend_part = self.s.m.bin(c, Bin::Sub, sum, product);
+        let product_part = self.s.m.bin(c, Bin::Sub, sum, addend_part);
+        let product_error = self.s.m.bin(c, Bin::Sub, product, product_part);
+        let addend_error = self.s.m.bin(c, Bin::Sub, addend, addend_part);
+        let error = self.s.m.bin(c, Bin::Add, product_error, addend_error);
+
+        // Round to odd before narrowing. For an inexact sum, set its low bit
+        // on the side toward the exact value. An already odd sum stays put.
+        let bits = self.as_int(sum);
+        let error_bits = self.as_int(error);
+        let signs = self.s.m.bin(c, Bin::Xor, bits, error_bits);
+        let shift = self.s.m.i32(31);
+        let down = self.s.m.bin(c, Bin::AShr, signs, shift);
+        let towards = self.s.m.bin(c, Bin::Add, bits, down);
+        let one = self.s.m.i32(1);
+        let odd = self.s.m.bin(c, Bin::Or, towards, one);
+        let magnitude = self.unary(6, error);
+        let zero = self.s.m.f32(0);
+        // Ordered comparison also preserves the original result for infinities and NaNs.
+        let inexact = self.s.m.cmp(c, pred::OGT, magnitude, zero);
+        let result = self.s.m.select(c, inexact, odd, bits);
+        self.as_float(result)
+    }
+
     /// `f` narrowed to an f16 in the low bits as the console's 16-bit float results are:
     /// rounded as MODE's field for them says at this point ([`round16`]), toward zero
     /// where the program set that (the title does around its 16-bit interpolation), else
-    /// to nearest even ([`Self::f16_bits`]). (`f` is an f32 result of halves here;
-    /// rounding it again to 16 bits gives the rounding of the exact result, 24 bits being
-    /// more than twice 11 and two.)
+    /// to nearest even ([`Self::f16_bits`]). Fused half results preserve the side of
+    /// rounding boundaries in their f32 intermediate (see [`Self::fused_half_sum`]).
     // shortcut: rounding toward +-infinity, or a mode not known at this point (paths that
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
@@ -6054,6 +6084,50 @@ impl<'a> Lower<'a> {
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
         self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
+    /// Specialize an integer median when its bounds are known or one input is
+    /// the smallest or largest value of the type.
+    fn integer_median_bounds(&mut self, signed: bool, operands: [V; 3]) -> Option<V> {
+        // DXIL IMin/IMax or UMin/UMax and their domains.
+        let (min, max, floor, ceiling) = if signed {
+            (38, 37, i64::from(i32::MIN), i64::from(i32::MAX))
+        } else {
+            (40, 39, 0, i64::from(u32::MAX))
+        };
+        let ordered = |k: i64| if signed { i64::from(k as i32) } else { i64::from(k as u32) };
+        let mut inputs = operands.map(|v| (v, self.s.m.int_value(v).map(ordered)));
+        inputs.sort_by_key(|(_, constant)| constant.is_none());
+        let [(_, first), (b, second), (d, third)] = inputs;
+        let first = first?;
+        let Some(second) = second else {
+            // Removing a known extreme leaves the nearer of the two other values.
+            let op = if first == floor {
+                min
+            } else if first == ceiling {
+                max
+            } else {
+                return None;
+            };
+            return Some(self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, op, &[b, d]));
+        };
+        let (lo, hi) = (first.min(second), first.max(second));
+        if let Some(v) = third {
+            return Some(self.s.m.i32(v.clamp(lo, hi) as u32));
+        }
+        if lo == hi {
+            return Some(self.s.m.i32(lo as u32));
+        }
+        let mut value = d;
+        if lo > floor {
+            let lo = self.s.m.i32(lo as u32);
+            value = self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, max, &[value, lo]);
+        }
+        if hi < ceiling {
+            let hi = self.s.m.i32(hi as u32);
+            value = self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, min, &[value, hi]);
+        }
+        Some(value)
     }
 
     /// The median of three. With a NaN among them the hardware gives the
@@ -12127,13 +12201,20 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc_val = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc_val) {
+                let mut acc = match self.floats.get(&acc_val) {
                     Some(&x) => x,
                     None => {
                         let x = self.i32_of(acc_val)?;
                         self.as_float(x)
                     }
                 };
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let z = self.s.m.f32(0x8000_0000);
+                    acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                }
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
@@ -13339,15 +13420,23 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                let mut acc = self
+                    .s
+                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let z = self.s.m.f32(0x8000_0000);
+                    acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                }
+                acc
             } else {
                 self.half_fsrc(inst, 2)?
             };
             let r = match name {
-                // shortcut: fused f16 multiply-adds as FMad in f32 (the
-                // product is exact; the sum rounds twice).
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
+                "v_fma_f16" | "v_fmac_f16" => self.fused_half_sum(a, b, acc),
+                "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
                     self.max_min(true, t, acc)
@@ -13660,8 +13749,7 @@ impl<'a> Lower<'a> {
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
                     "min_f16" => self.max_min(false, xs[0], xs[1]),
                     "max_f16" => self.max_min(true, xs[0], xs[1]),
-                    // shortcut: FMad in f32, as v_fma_f16.
-                    _ => self.fmad(xs[0], xs[1], xs[2]),
+                    _ => self.fused_half_sum(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
                     f = self.unary(7, f);
@@ -13918,12 +14006,12 @@ impl<'a> Lower<'a> {
                         let t = pick(self, gt, a, b);
                         pick(self, gt, t, d)
                     }
-                    _ => {
+                    _ => self.integer_median_bounds(signed, [a, b, d]).unwrap_or_else(|| {
                         let lo = pick(self, lt, a, b);
                         let hi = pick(self, gt, a, b);
                         let t = pick(self, lt, hi, d);
                         pick(self, gt, lo, t)
-                    }
+                    }),
                 }
             }
             "v_perm_b32" => {
@@ -15037,6 +15125,64 @@ impl<'a> Lower<'a> {
                         let k26 = self.s.m.i32(26);
                         os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
                     }
+                }
+            }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27)
+            // rounds the scaled coordinate to nearest-even on a 1/64 grid of a texel, then drops
+            // the fraction; the host's truncates. So a coordinate up to 1/128 of a texel below
+            // an edge reads the texel after the edge there and the one before it here, and on
+            // NVIDIA so does u = n * (1 / w), a few ULPs above it. The title's shadow min/max
+            // mips read their 2x2 blocks at such corners. So the coordinates move up by half
+            // that grid step, 1/128 of a texel of the level the host reads: rounding, then
+            // truncating. A coordinate further than that below an edge reads what it read before.
+            if op == 62
+                && !*unorm
+                && kind != 5
+                && shs.len() == 1
+                && let Source::Constant(w) = ss
+                && point_rounds(w)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let z = self.s.m.i32(0);
+                let s = super::StaticSampler::from_words([w[0], w[1], w[2], w[3]]);
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. A sampler without a mip filter has levels 0 to 0.
+                let mip = if name == "image_sample_l" || s.mip_lod_bias != 0.0 || s.min_lod != 0.0 {
+                    let named = if name == "image_sample_l" {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        to_float(self, lod)
+                    } else {
+                        self.s.m.f32(0)
+                    };
+                    let f = |l: &mut Self, x: f32| l.s.m.f32(x.to_bits());
+                    let bias = f(self, s.mip_lod_bias);
+                    let (lo, hi) = (f(self, s.min_lod), f(self, s.max_lod));
+                    let (half, zero) = (f(self, 0.5), f(self, 0.0));
+                    let lod = self.s.m.bin(c, Bin::Add, named, bias);
+                    let lod = self.binary(36, lod, hi); // minimum
+                    let lod = self.binary(35, lod, lo); // maximum
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    let lod = self.unary(27, lod); // round down
+                    let d0 = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+                    let levels = self.s.m.extract(c, d0, 3);
+                    let levels = self.s.m.cast(c, Cast::UiToFp, levels, f32t);
+                    let one = f(self, 1.0);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    let lod = self.binary(36, lod, last); // minimum
+                    let lod = self.binary(35, lod, zero); // maximum
+                    self.s.m.cast(c, Cast::FpToUi, lod, i32t)
+                } else {
+                    z
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 128.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
                 }
             }
             let mut args = vec![h, sh];
@@ -17349,6 +17495,13 @@ const RCP_CARRIERS: &[&str] = &[
     "v_min_f32",
     "v_max_f32",
 ];
+
+/// Whether the console's immediate sampler of words `w` (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate: point magnification and minification
+/// (word 2, bits 20-23) and its truncation bit (word 0, bit 27) clear.
+fn point_rounds(w: &[u32]) -> bool {
+    w.len() >= 4 && w[0] >> 27 & 1 == 0 && w[2] >> 20 & 0xF == 0
+}
 
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]

@@ -444,13 +444,16 @@ pub(super) mod gpu {
     /// `stride` there. An unordered view of the buffer from byte 64 (for
     /// stores; the translation reads a view the program picks from the heap
     /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// resource view of other memory whose first two dwords are those. With
+    /// `texture` (a width) instead, a shader resource view of a one-row
+    /// `R32_FLOAT` texture of that width whose texel x holds x.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
         read: Option<[u32; 2]>,
+        texture: Option<u32>,
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -583,11 +586,66 @@ pub(super) mod gpu {
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
                 match t.read {
+                    _ if t.texture.is_some() => {
+                        let width = t.texture.unwrap_or(1);
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(width),
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32_FLOAT,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        };
+                        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                        let mut tex: Option<ID3D12Resource> = None;
+                        device
+                            .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
+                            .map_err(|e| e.to_string())?;
+                        let tex = tex.ok_or("a texture")?;
+                        let up = buffer(device, u64::from((4 * width).next_multiple_of(256)), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut q = std::ptr::null_mut();
+                        up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                        for x in 0..width {
+                            q.cast::<f32>().add(x as usize).write(x as f32);
+                        }
+                        up.Unmap(0, None);
+                        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_FLOAT,
+                                Width: width,
+                                Height: 1,
+                                Depth: 1,
+                                RowPitch: (4 * width).next_multiple_of(256),
+                            },
+                        };
+                        let src = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointers the copy never releases.
+                            pResource: std::mem::transmute_copy(&up),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                        };
+                        let dst = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&tex),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                        list.ResourceBarrier(&[transition(
+                            &tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        device.CreateShaderResourceView(&tex, None, at);
+                        _source.extend([tex, up]);
+                    }
                     None => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
@@ -614,7 +672,7 @@ pub(super) mod gpu {
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
@@ -885,7 +943,7 @@ pub(super) mod gpu {
                     ("stored", 1u32, store, stores[k], None),
                     ("loaded", 2, load, loads[k], Some(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, stride, read, texture: None };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
@@ -898,6 +956,45 @@ pub(super) mod gpu {
                 }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A point sample at a named level, of an immediate sampler whose truncation bit is
+    /// clear, at u = n * (1 / w) (a texel's left edge but for the float error) reads texel n,
+    /// as the console's rounding sampler does: the host's truncating one read n - 1 for most
+    /// n on NVIDIA with w = 20 (the shadow min/max mips read their 2x2 blocks so).
+    #[test]
+    fn point_samples_on_a_texel_edge_read_the_texel_after_it() {
+        // SOP1 `s_mov_b32 sdst, literal`.
+        let s_mov_lit = |sdst: u8, lit: u32| [0xBE80_0000 | u32::from(sdst) << 16 | 0x03 << 8 | 0xFF, lit];
+        // s7 = 0; s[12:19] the image descriptor at byte s3 of the view heap; s[20:23] a
+        // sampler: clamp on x, y and z, point filters and mip filter, levels 0 to 12;
+        // `image_sample_l v0, v[1:3], s[12:19], s[20:23] dmask:0x1 dim:2D`: u, v, level.
+        let mut body = vec![s_mov_b32(7, 0x80)];
+        body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+        body.extend(s_mov_lit(20, 0x92));
+        body.extend(s_mov_lit(21, 0x00C0_0000));
+        body.extend(s_mov_lit(22, 0x1400_0000));
+        body.push(s_mov_b32(23, 0x80));
+        body.extend([0xF090_0108, 1 | 3 << 16 | 5 << 21]);
+        let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+        let w = 20u32;
+        let typed = Typed { slot: 1, format: DXGI_FORMAT_R32_FLOAT, stride: 0, read: None, texture: Some(w) };
+        // Each edge n / w as the title reaches it, then 1/256 of a texel below it (inside half the
+        // console's 1/64 step: rounds up to n) and 1/64 below it (on its grid: stays at n - 1).
+        let at = |x: f32| [(x / w as f32).to_bits(), 0.5f32.to_bits(), 0, 32];
+        let cases: Vec<[u32; 4]> = (0..w)
+            .map(|n| [(n as f32 * (1.0 / w as f32)).to_bits(), 0.5f32.to_bits(), 0, 32])
+            .chain((1..w).flat_map(|n| [at(n as f32 - 1.0 / 256.0), at(n as f32 - 1.0 / 64.0)]))
+            .collect();
+        let mut wrong = Vec::new();
+        run_cases_with(&shader, &cases, Some(typed), |backend, [u, ..], got| {
+            // The console's read: rounded to a 1/64 grid of a texel (ties to even), then truncated.
+            let n = ((f64::from(f32::from_bits(u)) * f64::from(w) * 64.0).round_ties_even() / 64.0).floor() as f32;
+            if got != n.to_bits() {
+                wrong.push(format!("{backend}: u = {} read texel {}, want {n}", f32::from_bits(u), f32::from_bits(got)));
+            }
+        });
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -3589,4 +3686,220 @@ pub(super) mod gpu {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// `v_fmac_f16` applies bit 2 of `v.abs` and `v.neg` to the implicit
+    /// destination accumulator and writes only the selected half (GFX10 has no
+    /// `v_mac_f16` opcode).
+    #[test]
+    fn v_fmac_f16_applies_accumulator_abs_and_neg_modifiers() {
+        let v_fmac_f16 = |opsel: u8, abs: u8, neg: u8| -> [u32; 2] {
+            let w0 = (0x35u32 << 26)
+                | (0x136u32 << 16)
+                | (u32::from(opsel & 0xF) << 11)
+                | (u32::from(abs & 7) << 8);
+            let w1 = (u32::from(neg & 7) << 29) | vgpr(1) as u32 | ((vgpr(2) as u32) << 9);
+            [w0, w1]
+        };
+        let prog = |opsel, abs, neg| {
+            let mut body = vec![vop1(0x001, 0, vgpr(3))]; // v_mov_b32 v0, v3 (initial acc)
+            body.extend(v_fmac_f16(opsel, abs, neg));
+            build_valu_cs(&body)
+        };
+        // a = 2.0h (0x4000), b = 3.0h (0x4200) -> a*b = 6.0h.
+        let cases = [
+            // (opsel, abs, neg, initial v3, expected v0)
+            (0u8, 0u8, 0b100u8, 0x1234_4500u32, 0x1234_3C00u32), // 6 + (-5.0) = +1.0h; hi preserved
+            (0, 0b100, 0, 0x0000_C500, 0x0000_4980),             // 6 + |-5.0| = +11.0h
+            (0, 0b100, 0b100, 0x0000_C500, 0x0000_3C00),         // 6 + (-|-5.0|) = +1.0h
+            (0, 0b100, 0b100, 0x0000_4500, 0x0000_3C00),         // 6 + (-|+5.0|) = +1.0h
+            (0b1000, 0, 0b100, 0x4500_1234, 0x3C00_1234),        // hi half: 6 + (-5.0) = 1.0h; lo kept
+        ];
+        for (opsel, abs, neg, acc, want) in cases {
+            let shader = prog(opsel, abs, neg);
+            let input = [0x4000, 0x4200, acc, 0];
+            run_cases(&shader, &[input], |backend, _, got| {
+                assert_eq!(
+                    got, want,
+                    "{backend}: opsel={opsel:#x} abs={abs:#b} neg={neg:#b} acc={acc:#010x}: got {got:#010x}, want {want:#010x}"
+                );
+            });
+        }
+    }
+
+    /// `v_fmac_f32` / `v_mac_f32` / `v_mac_legacy_f32` apply bit 2 of `v.abs`
+    /// and `v.neg` to the implicit destination accumulator in VOP3 form.
+    #[test]
+    fn v_fmac_f32_applies_accumulator_abs_and_neg_modifiers() {
+        let vop3_mac = |opcode: u32, abs: u8, neg: u8| -> [u32; 2] {
+            let w0 = (0x35u32 << 26) | (opcode << 16) | (u32::from(abs & 7) << 8);
+            let w1 = (u32::from(neg & 7) << 29) | vgpr(1) as u32 | ((vgpr(2) as u32) << 9);
+            [w0, w1]
+        };
+        let prog = |opcode, abs, neg| {
+            let mut body = vec![vop1(0x001, 0, vgpr(3))]; // v_mov_b32 v0, v3 (initial acc)
+            body.extend(vop3_mac(opcode, abs, neg));
+            build_valu_cs(&body)
+        };
+        let opcodes = [
+            ("v_fmac_f32", 0x12bu32),
+            ("v_mac_f32", 0x11fu32),
+            ("v_mac_legacy_f32", 0x106u32),
+        ];
+        // a = 2.0f32, b = 3.0f32 -> a * b = 6.0f32.
+        let cases = [
+            // (abs, neg, initial acc, expected result)
+            (0u8, 0b100u8, 5.0f32, 1.0f32),   // 6 + (-5.0) = +1.0
+            (0b100, 0, -5.0f32, 11.0f32),     // 6 + |-5.0| = +11.0
+            (0b100, 0b100, -5.0f32, 1.0f32),  // 6 + (-|-5.0|) = +1.0
+            (0b100, 0b100, 5.0f32, 1.0f32),   // 6 + (-|+5.0|) = +1.0
+        ];
+        for (name, opcode) in opcodes {
+            for (abs, neg, acc, want) in cases {
+                let shader = prog(opcode, abs, neg);
+                let input = [2.0f32.to_bits(), 3.0f32.to_bits(), acc.to_bits(), 0];
+                let want_bits = want.to_bits();
+                run_cases(&shader, &[input], |backend, _, got| {
+                    assert_eq!(
+                        got, want_bits,
+                        "{backend} ({name}): abs={abs:#b} neg={neg:#b} acc={acc}: got {got:#010x}, want {want_bits:#010x}"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn fused_half_multiply_add_rounds_once() {
+        // Two independent lanes per row. Each expected result is rounded
+        // directly from the exact product plus addend, with both MODE settings.
+        let cases: [([u32; 3], u32, u32); 8] = [
+            ([0x3802_3e00, 0x4100_3c01, 0x0001_8001], 0x3d03_3e01, 0x3d02_3e01),
+            ([0x2014_be00, 0x2bd9_3c01, 0x3c00_0001], 0x3c01_be01, 0x3c00_be01),
+            ([0x0001_4450, 0x3800_40e0, 0x0001_8002], 0x0002_4941, 0x0001_4941),
+            ([0x7bff_3e00, 0x3c01_3c01, 0], 0x7c00_3e02, 0x7bff_3e01),
+            ([0x7c00_8000, 0xbc00_3c00, 0x0000_8000], 0xfc00_8000, 0xfc00_8000),
+            ([0x0001_3c00, 0x0001_3c00, 0xbc00_8001], 0xbc00_3c00, 0xbbff_3bff),
+            ([0x3c00_3c00, 0x3c00_3c00, 0xbc00_0000], 0x0000_3c00, 0x0000_3c00),
+            ([0x7c00_7c00, 0x0000_3c00, 0x3c00_fc00], 0x7e00_7e00, 0x7e00_7e00),
+        ];
+        let sources = u32::from(vgpr(1)) | (u32::from(vgpr(2)) << 9) | (u32::from(vgpr(3)) << 18);
+        let fma = [(0x35 << 26) | (0x34b << 16), sources];
+        let fmac = [(0x36 << 25) | (2 << 9) | u32::from(vgpr(1))];
+        // op_sel_hi selects the upper half of all three packed operands.
+        let packed = [(0x33 << 26) | (0x0e << 16) | (1 << 14), sources | (3 << 27)];
+        for mode in [0, 3] {
+            let inputs: Vec<_> = cases
+                .iter()
+                .flat_map(|&([a, b, c], nearest, trunc)| {
+                    let pair = [a, b, c, if mode == 0 { nearest } else { trunc }];
+                    [pair, pair.map(|v| v.rotate_left(16))]
+                })
+                .collect();
+            for wave64 in [false, true] {
+                for (name, op, both) in [
+                    ("v_fma_f16", fma.as_slice(), false),
+                    ("v_fmac_f16", fmac.as_slice(), false),
+                    ("v_pk_fma_f16", packed.as_slice(), true),
+                ] {
+                    // s_round_mode sets MODE[3:2]. v0 holds the accumulator
+                    // and the upper half that a scalar operation must preserve.
+                    let mut body = vec![0xbfa4_0000 | (mode << 2), vop1(1, 0, vgpr(3))];
+                    body.extend_from_slice(op);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &inputs, |backend, [a, b, c, want], got| {
+                        let want = if both { want } else { (c & 0xffff_0000) | (want & 0xffff) };
+                        for shift in [0, 16] {
+                            let actual = (got >> shift) as u16;
+                            let expected = (want >> shift) as u16;
+                            let matches = actual == expected
+                                || (expected == 0x7e00 && actual & 0x7fff > 0x7c00);
+                            assert!(
+                                matches,
+                                "{backend} {name} wave64={wave64} mode={mode} {a:08x} * {b:08x} + {c:08x}: {got:08x}, expected {want:08x}"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+
+    fn integer_median_words(signed: bool, sources: [u16; 3]) -> [u32; 2] {
+        let opcode = if signed { 0x158 } else { 0x159 };
+        let [a, b, c] = sources.map(u32::from);
+        [0x35 << 26 | opcode << 16, a | b << 9 | c << 18]
+    }
+
+    #[test]
+    fn integer_median_with_one_extreme_matches_the_median_of_three() {
+        let cases = [
+            [0, u32::MAX, 0x8000_0000, 0], [0x7fff_ffff, 0x8000_0000, 1, 0],
+            [5, 5, 3, 0], [3, 5, 5, 0], [5, 3, 5, 0], [u32::MAX; 4],
+        ];
+        for signed in [false, true] {
+            let (floor, ceiling) = if signed { (i32::MIN as u32, i32::MAX as u32) } else { (0, u32::MAX) };
+            for wave64 in [false, true] {
+                for (slot, literal) in [
+                    (0, None), (1, Some(11)), (0, Some(floor)), (1, Some(floor)), (2, Some(floor)),
+                    (0, Some(ceiling)), (1, Some(ceiling)), (2, Some(ceiling)),
+                ] {
+                    let mut sources = [vgpr(1), vgpr(2), vgpr(3)];
+                    if literal.is_some() {
+                        sources[slot] = 255; // VOP3 literal follows the instruction.
+                    }
+                    let mut body = integer_median_words(signed, sources).to_vec();
+                    body.extend(literal);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, [a, b, c, _], got| {
+                        let mut values = [a, b, c];
+                        if let Some(k) = literal {
+                            values[slot] = k;
+                        }
+                        values.sort_by_key(|&v| if signed { i64::from(v as i32) } else { i64::from(v) });
+                        assert_eq!(got, values[1], "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_median_folds_constant_bounds_in_every_position() {
+        let cases = [0x8000_0000, u32::MAX, 0, 3, 4, 5, 0x7fff_ffff].map(|x| [x, 0, 0, 0]);
+        let (x, four, minus_one) = (vgpr(1), 132, 193);
+        for wave64 in [false, true] {
+            for signed in [false, true] {
+                for sources in [
+                    [x, four, minus_one], [x, minus_one, four], [four, x, minus_one],
+                    [minus_one, x, four], [four, minus_one, x], [minus_one, four, x],
+                ] {
+                    let body = integer_median_words(signed, sources);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, [value, ..], got| {
+                        let want = if signed { (value as i32).clamp(-1, 4) as u32 } else { value.max(4) };
+                        assert_eq!(got, want, "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+                for (sources, expected) in [
+                    ([four, x, four], 4), ([four, minus_one, four], 4),
+                    ([four, minus_one, 128], if signed { 0 } else { 4 }),
+                ] {
+                    let body = integer_median_words(signed, sources);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, _, got| {
+                        assert_eq!(got, expected, "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+                let body = integer_median_words(signed, [x, 128, minus_one]);
+                let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                run_cases(&shader, &cases, |backend, [value, ..], got| {
+                    let expected = if signed { (value as i32).clamp(-1, 0) as u32 } else { value };
+                    assert_eq!(got, expected, "{backend} signed={signed} wave64={wave64}");
+                });
+            }
+        }
+    }
+
+
 }
