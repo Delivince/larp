@@ -89,6 +89,14 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+const SYNC_RENDER_TARGET: u32 = 0x40;
+const SYNC_RESOLVE: u32 = 0x100;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x100_0000;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -1725,6 +1733,30 @@ pub(crate) struct Transition {
 /// title entry is ([`title_groups`]), in as few `Barrier` calls as
 /// [`transition_runs`] allows. A title texture is driven by enhanced
 /// barriers alone.
+fn transition_side(layout: u32) -> (u32, u32) {
+    match layout {
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_COMMON | LAYOUT_DISPLAYED | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => (SYNC_ALL, ACCESS_COMMON),
+        LAYOUT_RENDER_TARGET => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+        LAYOUT_UNORDERED_ACCESS => (SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+        LAYOUT_DEPTH_STENCIL_WRITE => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+        LAYOUT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
+        LAYOUT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        LAYOUT_RESOLVE_DEST => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+        LAYOUT_RESOLVE_SOURCE => (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+        LAYOUT_SHADING_RATE_SOURCE => (SYNC_ALL_SHADING, ACCESS_SHADING_RATE_SOURCE),
+        LAYOUT_SHADER_RESOURCE => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        LAYOUT_DEPTH_STENCIL_READ => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
+fn transition_sync_access(from: u32, to: u32) -> ([u32; 2], [u32; 2]) {
+    let (sync_from, access_from) = transition_side(from);
+    let (sync_to, access_to) = transition_side(to);
+    ([sync_from, sync_to], [access_from, access_to])
+}
+
 pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     thread_local! {
         static SCRATCH: std::cell::RefCell<(Vec<TextureRecord>, crate::host::FastSet<usize>)> =
@@ -1736,14 +1768,18 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     SCRATCH.with_borrow_mut(|(records, seen)| {
         for run in transition_runs(transitions, seen) {
             records.clear();
-            records.extend(run.iter().map(|t| TextureRecord {
-                sync: [SYNC_ALL, SYNC_ALL],
-                access: [ACCESS_COMMON, ACCESS_COMMON],
-                layout: [state_layout(t.before), state_layout(t.after)],
-                resource: t.resource,
-                sub: [t.subresource, 0, 0, 0, 0, 0],
-                flags: 0,
-                _pad: 0,
+            records.extend(run.iter().map(|t| {
+                let layout = [state_layout(t.before), state_layout(t.after)];
+                let (sync, access) = transition_sync_access(layout[0], layout[1]);
+                TextureRecord {
+                    sync,
+                    access,
+                    layout,
+                    resource: t.resource,
+                    sub: [t.subresource, 0, 0, 0, 0, 0],
+                    flags: 0,
+                    _pad: 0,
+                }
             }));
             let group = Group {
                 kind: GROUP_TEXTURE,
@@ -2984,6 +3020,92 @@ mod tests {
     /// texture barriers the layer records for its own textures, on a
     /// high-performance adapter. Skipped (with the buffer test above
     /// still covering the regression) when no texture can be made.
+    #[test]
+    fn legacy_transition_sides_narrow_and_close_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let (sync, access) = transition_sync_access(LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE);
+        assert_eq!(sync, [SYNC_RENDER_TARGET, SYNC_ALL_SHADING]);
+        assert_eq!(access, [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE]);
+        let (sync, access) = transition_sync_access(LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ);
+        assert_eq!(sync, [SYNC_COPY, SYNC_ALL]);
+        assert_eq!(access, [ACCESS_COPY_DEST, ACCESS_COMMON]);
+        let (sync, access) = transition_sync_access(LAYOUT_UNDEFINED, LAYOUT_COPY_DEST);
+        assert_eq!(sync, [SYNC_NONE, SYNC_COPY]);
+        assert_eq!(access, [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]);
+
+        let Some(device) = hardware_device() else { return };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut value = 0u64;
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut tex_opt: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex_opt,
+            )
+        }
+        .expect("tex");
+        let tex = tex_opt.expect("tex present");
+        let raw = tex.as_raw();
+        let pairs = [
+            (LAYOUT_COMMON, LAYOUT_RENDER_TARGET),
+            (LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE),
+            (LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS),
+            (LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_SOURCE),
+            (LAYOUT_COPY_SOURCE, LAYOUT_COPY_DEST),
+            (LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ),
+            (LAYOUT_GENERIC_READ, LAYOUT_COMMON),
+            (LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET),
+        ];
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("queue");
+        for (from, to) in pairs {
+            let (sync, access) = transition_sync_access(from, to);
+            let rec = TextureRecord {
+                sync,
+                access,
+                layout: [from, to],
+                resource: raw,
+                sub: [u32::MAX, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: (&raw const rec).cast() },
+            };
+            let closed = hardware_close(&device, &queue, &fence, &mut value, D3D12_COMMAND_LIST_TYPE_DIRECT, |l7| {
+                unsafe { l7.Barrier(&[group]) };
+            });
+            assert!(closed.is_ok(), "narrowed transition {from}->{to} must close on DIRECT: {:?}", closed.err());
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+    }
+
     #[test]
     fn record_textures_shapes_close_on_hardware() {
         use windows::Win32::Graphics::Direct3D12::*;
