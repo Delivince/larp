@@ -4897,11 +4897,24 @@ const SPARE_MOST: u64 = 128 << 20;
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Preserves at least 256 MiB of DXGI VRAM budget headroom before allocating
+/// transient `GPU_UPLOAD` scratch chunks so list scratch traffic falls back to
+/// PC upload memory instead of evicting streamed textures during VRAM spikes
+/// or when the DXGI video-memory budget query is unavailable.
+fn scratch_card_headroom_fits(video_memory: Option<[u64; 4]>, size: u64) -> bool {
+    const HEADROOM: u64 = 256 << 20;
+    video_memory.is_some_and(|[budget, used, ..]| {
+        budget > 0 && used.saturating_add(size) <= budget.saturating_sub(HEADROOM)
+    })
+}
+
 /// A buffer of `size` bytes for scratch memory: in the card's memory
-/// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
+/// ([`SCRATCH_ON_CARD`]) if the host can and DXGI headroom allows, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    if scratch_card_headroom_fits(host.video_memory(), size)
+        && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
+    {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -15940,6 +15953,9 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// `(shadow_ptr, index)` of the most recently touched entry in `refreshes`,
+    /// avoiding repeated `FastMap` lookups across bursts on the same buffer.
+    last_index: (usize, usize),
 }
 
 /// What a batch has gathered for one copy.
@@ -15985,6 +16001,25 @@ impl Batch {
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
         let end = address + len;
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.last_index.0 == key && key != 0 {
+            let r = &mut self.refreshes[self.last_index.1];
+            if r.from <= address && end <= r.to {
+                #[cfg(feature = "diagnostics")]
+                if crate::askwhy::on() {
+                    r.members.push((address, len, ask));
+                }
+                return;
+            }
+            (r.from, r.to) = (r.from.min(address), r.to.max(end));
+            #[cfg(feature = "diagnostics")]
+            if crate::askwhy::on() {
+                r.members.push((address, len, ask));
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = ask;
+            return;
+        }
         let r = self.entry(shadow);
         (r.from, r.to) = (r.from.min(address), r.to.max(end));
         #[cfg(feature = "diagnostics")]
@@ -15993,6 +16028,10 @@ impl Batch {
         }
         #[cfg(not(feature = "diagnostics"))]
         let _ = ask;
+        if key != 0 {
+            let at = self.index[&key];
+            self.last_index = (key, at);
+        }
     }
 
     /// A range of `shadow`'s copy to bring up to date exactly
@@ -16019,6 +16058,7 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        self.last_index = (0, 0);
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -16079,6 +16119,7 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
+        self.last_index = (0, 0);
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
@@ -22768,5 +22809,24 @@ mod pure_queue_hw_tests {
         let done = unsafe { fence.GetCompletedValue() };
         assert!(done >= 1, "pure fence reached {done}");
         assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod scratch_card_headroom_tests {
+    use super::scratch_card_headroom_fits;
+
+    #[test]
+    fn preserves_256_mib_headroom_before_card_mapped_scratch() {
+        const MIB: u64 = 1 << 20;
+        let budget = 8192 * MIB;
+
+        // Fits with >= 256 MiB remaining.
+        assert!(scratch_card_headroom_fits(Some([budget, 7900 * MIB, 0, 0]), 36 * MIB));
+        // Would leave < 256 MiB remaining -> fall back to PC upload memory.
+        assert!(!scratch_card_headroom_fits(Some([budget, 7901 * MIB, 0, 0]), 36 * MIB));
+        // Unavailable or zero DXGI budget fails closed to PC upload memory.
+        assert!(!scratch_card_headroom_fits(None, 36 * MIB));
+        assert!(!scratch_card_headroom_fits(Some([0, 0, 0, 0]), 36 * MIB));
     }
 }

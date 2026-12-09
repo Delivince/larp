@@ -1054,15 +1054,28 @@ static void AddDetailedStatisticsUnusedRange(DetailedStatistics& inoutStats, UIN
 #ifndef _D3D12MA_MUTEX
 
 #ifndef D3D12MA_MUTEX
+#ifdef _WIN32
+    class Mutex
+    {
+    public:
+        Mutex() { InitializeSRWLock(&m_Lock); }
+        void Lock() { AcquireSRWLockExclusive(&m_Lock); }
+        void Unlock() { ReleaseSRWLockExclusive(&m_Lock); }
+
+    private:
+        SRWLOCK m_Lock;
+    };
+#else
     class Mutex
     {
     public:
         void Lock() { m_Mutex.lock(); }
         void Unlock() { m_Mutex.unlock(); }
-    
+
     private:
         std::mutex m_Mutex;
     };
+#endif
     #define D3D12MA_MUTEX Mutex
 #endif
 
