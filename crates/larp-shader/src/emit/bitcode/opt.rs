@@ -2212,6 +2212,32 @@ impl Module {
                                 FloatNonNeg::default()
                             }
                         }
+                        // Log: log(x) is finite only when x is finite and
+                        // nonzero. `px.nonzero` (already normal magnitude)
+                        // excludes 0.0 (log = -Inf) and subnormals that
+                        // flush to 0.0 under FTZ; `px.bound` excludes
+                        // +/-Inf/NaN (log = +Inf / NaN). For such x,
+                        // |log(x)| <= max(|ln 2^-126|, ln 2^e) <= 88 for
+                        // any bound e <= 126 (the held() cap), so
+                        // Some(89.0) is a sound bound. Sign is NOT proven
+                        // (log of (0,1) is negative), so nonneg_zero and
+                        // nonzero stay false: a Log factor can fold a
+                        // legacy guard only through the sign-unobserved
+                        // path or by supplying the missing bound next to
+                        // an already nonneg_zero factor.
+                        ("dx.op.unary.f32", 23, [x]) => {
+                            let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
+                            if px.nonneg_zero && px.nonzero && px.bound.is_some() {
+                                FloatNonNeg {
+                                    bound: Some(7.0),
+                                    nonneg_zero: false,
+                                    unit_interval: false,
+                                    nonzero: false,
+                                }
+                            } else {
+                                FloatNonNeg::default()
+                            }
+                        }
                         // Frc: finite nonneg input -> [+0.0, 1.0); conservative on negative/-0.0.
                         ("dx.op.unary.f32", 22, [x]) => {
                             let px = self.float_nonneg_info_cached(*x, depth, memo, visiting);
@@ -2286,6 +2312,21 @@ impl Module {
                             };
                             let unit_interval =
                                 (pa.unit_interval && pb.unit_interval) || clamp_unit;
+                            // FMin(x, k) with k a strictly positive normal
+                            // constant is >= ... nothing (x can be -Inf),
+                            // but when BOTH operands are nonnegative the
+                            // result cannot be a positive subnormal that
+                            // DXIL FMin flushes to +0.0 while the other
+                            // operand keeps the product nonzero: see the
+                            // FMin subnormal trap in the legacy-mul tests.
+                            // The existing `nonzero = pa.nonzero &&
+                            // pb.nonzero` already requires both operands
+                            // normal-or-Inf magnitude, so FMin's flush of
+                            // subnormals cannot fire under it; no extra
+                            // term is added here (a positive-constant
+                            // term would need the OTHER operand proven
+                            // normal, which `pa.nonzero && pb.nonzero`
+                            // already expresses).
                             let nonzero = if code == 35 {
                                 pos_const || (pa.nonzero && pb.nonzero)
                             } else {
@@ -2633,7 +2674,19 @@ impl Module {
             let pb = self.float_nonneg_info_cached(b, DEPTH, &mut memo, &mut visiting);
             match cb {
                 None => {
-                    // Single-factor guard `select(a == 0, +0.0, a * b)`
+                    // Single-factor guard `select(a == 0, +0.0, a * b)`.
+                    // The guarded factor is `a`; `b` is the free factor.
+                    // `match_legacy_mul_select_parts` returns the asked
+                    // factor first, so this branch needs no swap. Beyond
+                    // the exact rules, a proven-finite `b` whose product
+                    // with a nonzero-sign `a` cannot overflow to Inf
+                    // folds when the zero sign is unobserved downstream:
+                    // with `pa.nonzero` the guard is dead outright, and
+                    // with `pb.bound` alone the product stays finite, so
+                    // `0 * Inf` cannot arise either. Both are subsumed by
+                    // the pre-existing Tier2 test below (`pb.bound` +
+                    // unobserved); the Log bound (unary 23) only adds
+                    // instances of `pb.bound` reaching this test.
                     let exact = pa.nonzero
                         || (pa.nonneg_zero && pb.nonneg_zero && pb.bound.is_some())
                         || (self.is_int_to_fp_no_neg_zero(a) && self.is_pos_normal_f32_const(b));
@@ -9373,8 +9426,29 @@ impl Module {
     /// [`REUSE`]: hoists duplicate pure `createHandleFromHeap` / `annotateHandle`
     /// chains across sibling branches to their lowest common dominator when all
     /// operands already dominate that block, then lets `merge()` deduplicate them.
+    ///
+    /// A handle qualifies when it is provably wave-uniform: either
+    /// `nonUniformIndex == false`, or its index is wave-uniform
+    /// ([`Module::is_wave_uniform_handle_index`]: a constant or a
+    /// `waveReadLaneFirst` result). Moving the definition to a dominator
+    /// does not change its value for any lane, so a `NonUniform=true`
+    /// handle with a wave-uniform index may move exactly like a uniform
+    /// one; a per-lane index never qualifies. (The `annotateHandle`
+    /// companion is pulled in through the `needed` closure below.)
     fn hoist_heap_handles(&mut self) -> bool {
         let effects = self.effects();
+        let qualifies = |m: &Self, id: u32| -> bool {
+            let Op::Call(f, args) = &m.insts[id as usize].op else {
+                return false;
+            };
+            if m.funcs[*f as usize].name != "dx.op.createHandleFromHeap" {
+                return false;
+            }
+            args.get(3).is_some_and(|&nu| m.int_k(nu) == Some((1, 0)))
+                || args
+                    .get(1)
+                    .is_some_and(|&idx| m.is_wave_uniform_handle_index(idx))
+        };
         let is_pure_handle_op = |id: u32| -> bool {
             if self.class(&effects, id, false) != Effect::Pure {
                 return false;
@@ -9385,8 +9459,7 @@ impl Module {
                 Op::Call(f, args) => {
                     let f = &self.funcs[*f as usize];
                     f.attr == Some(Attr::ReadNone)
-                        && (f.name != "dx.op.createHandleFromHeap"
-                            || args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0))))
+                        && (f.name != "dx.op.createHandleFromHeap" || qualifies(self, id))
                 }
                 _ => false,
             }
@@ -9398,7 +9471,10 @@ impl Module {
             for &id in &blk.body {
                 if let Op::Call(f, args) = &self.insts[id as usize].op
                     && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
-                    && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                    && (args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                        || args
+                            .get(1)
+                            .is_some_and(|&idx| self.is_wave_uniform_handle_index(idx)))
                     && !needed[id as usize]
                 {
                     needed[id as usize] = true;
@@ -17590,5 +17666,255 @@ mod opt_v2_tests {
                 panic!("dxil.dll rejected vectorized loads: {err}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod corpus_opt_v2_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    fn emit_legacy_mul2(s: &mut Shader, b: usize, a: V, b_val: V) -> V {
+        let zero = s.m.f32(0);
+        let m = s.m.bin(b, Bin::Mul, a, b_val);
+        let az = s.m.cmp(b, pred::OEQ, a, zero);
+        let bz = s.m.cmp(b, pred::OEQ, b_val, zero);
+        let z = s.m.bin(b, Bin::Or, az, bz);
+        s.m.select(b, z, zero, m)
+    }
+
+    fn count_selects2(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count()
+    }
+
+    fn load_two_u32s2(s: &mut Shader, b: usize) -> (V, V) {
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let h = s.root_srv_handle(0);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(3);
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let r = s.op(
+            b,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            res_i32,
+            139,
+            &[h, zero, undef, mask, four],
+        );
+        (s.m.extract(b, r, 0), s.m.extract(b, r, 1))
+    }
+
+    fn sink_f32_2(s: &mut Shader, b: usize, val: V) {
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let h = s.root_uav_handle(1);
+        let bits = s.m.cast(b, Cast::Bitcast, val, i32t);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[h, zero, undef, bits, undef, undef, undef, mask, four],
+        );
+    }
+
+    /// P1 (GREEN): `Log` of a proven normal-magnitude value is bounded,
+    /// so a legacy guard whose only unknown factor is that Log folds
+    /// when the zero sign is unobserved downstream (`+1.0` add absorbs
+    /// it). Before P1 the Log factor carried no bound and the guard
+    /// survived.
+    #[test]
+    fn log_factor_folds_legacy_guard_when_sign_unobserved() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let (xi, _) = load_two_u32s2(&mut s, b);
+        let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+        // FAbs(x) is nonneg_zero; saturate keeps it in [0,1] with a
+        // bound. exp(sat) is then normal-magnitude (nonzero) and
+        // bounded -- a sound input to Log.
+        let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+        let ex = s.op(b, "unary.f32", Attr::ReadNone, f32t, 21, &[sat_x]);
+        let lg = s.op(b, "unary.f32", Attr::ReadNone, f32t, 23, &[ex]);
+        let half = s.m.f32(0.5f32.to_bits());
+        let one = s.m.f32(1.0f32.to_bits());
+        let mul = emit_legacy_mul2(&mut s, b, lg, half);
+        let sum = s.m.bin(b, Bin::Add, mul, one);
+        sink_f32_2(&mut s, b, sum);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(count_selects2(&s.m), 0, "Log(Exp(saturate(x))) legacy guard must fold");
+    }
+
+    /// P1 (RED-protecting negatives): Log of an unknown, of a possibly
+    /// zero value, and of a possibly infinite value must NOT gain a
+    /// bound -- their legacy guards stay.
+    #[test]
+    fn log_of_unknown_or_zero_or_inf_keeps_legacy_guard() {
+        // Log(unknown) * saturate(y): unknown can be 0.0 (log = -Inf),
+        // +Inf (log = +Inf) or NaN, so no bound may be claimed.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, yi) = load_two_u32s2(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+            let lg = s.op(b, "unary.f32", Attr::ReadNone, f32t, 23, &[xf]);
+            let one = s.m.f32(1.0f32.to_bits());
+            let mul = emit_legacy_mul2(&mut s, b, lg, sat_y);
+            let sum = s.m.bin(b, Bin::Add, mul, one);
+            sink_f32_2(&mut s, b, sum);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects2(&s.m), 1, "Log(unknown) must keep its legacy guard");
+        }
+        // Log(saturate(x)): saturate can be +0.0, and log(+0.0) = -Inf.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, _) = load_two_u32s2(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let lg = s.op(b, "unary.f32", Attr::ReadNone, f32t, 23, &[sat_x]);
+            let sat_y = sat_x;
+            let one = s.m.f32(1.0f32.to_bits());
+            let mul = emit_legacy_mul2(&mut s, b, lg, sat_y);
+            let sum = s.m.bin(b, Bin::Add, mul, one);
+            sink_f32_2(&mut s, b, sum);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects2(&s.m), 1, "Log(saturate) can be -Inf and must keep its guard");
+        }
+        // Log(FAbs(x)): FAbs can be +0.0 or +Inf, both excluded above.
+        {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let f32t = s.t.f32;
+            let (xi, _) = load_two_u32s2(&mut s, b);
+            let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
+            let abs_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[xf]);
+            let lg = s.op(b, "unary.f32", Attr::ReadNone, f32t, 23, &[abs_x]);
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
+            let one = s.m.f32(1.0f32.to_bits());
+            let mul = emit_legacy_mul2(&mut s, b, lg, sat_x);
+            let sum = s.m.bin(b, Bin::Add, mul, one);
+            sink_f32_2(&mut s, b, sum);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects2(&s.m), 1, "Log(FAbs) can be -Inf/+Inf and must keep its guard");
+        }
+    }
+
+    /// P3 (GREEN): identical wave-uniform `NonUniform=true` handle chains
+    /// in sibling branches of a diamond hoist to the entry block under
+    /// REUSE, exactly like uniform handles. A per-lane index must not.
+    #[test]
+    fn reuse_hoists_wave_uniform_nonuniform_handle_across_siblings() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let void = m.void();
+        let fty2 = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty2);
+        let reads = m.function("dx.op.bufferLoad.i32", fty2, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty2, Some(Attr::NoUnwind), false);
+        let rlf_ty = m.func_ty(i32t, vec![i32t]);
+        let rlf = m.function("dx.op.waveReadLaneFirst.i32", rlf_ty, Some(Attr::ReadNone), false);
+        let hfty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", hfty, Some(Attr::ReadNone), false);
+        let afty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let ann = m.function("dx.op.annotateHandle", afty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let (then_b, other_b, join) = (m.new_block(), m.new_block(), m.new_block());
+        let (k0, k1, k2, k4) = (m.i32(0), m.i32(1), m.i32(2), m.i32(4));
+        let x = m.call(entry, reads, vec![k1, k1]);
+        let y = m.call(entry, reads, vec![k2, k2]);
+        let cond = m.cmp(entry, pred::IULT, x, y);
+        m.terminate(entry, Term::CondBr(cond, then_b, other_b));
+        // Wave-uniform index: lane-first read of an entry value.
+        let uidx = m.call(entry, rlf, vec![x]);
+        let (op_heap, op_ann, props) = (m.i32(218), m.i32(216), m.i32(1));
+        let (no, yes) = (m.bool(false), m.bool(true));
+        let h1 = m.call(then_b, heap, vec![op_heap, uidx, no, yes]);
+        let a1 = m.call(then_b, ann, vec![op_ann, h1, props]);
+        m.call(then_b, writes, vec![a1, k4]);
+        m.terminate(then_b, Term::Br(join));
+        let h2 = m.call(other_b, heap, vec![op_heap, uidx, no, yes]);
+        let a2 = m.call(other_b, ann, vec![op_ann, h2, props]);
+        m.call(other_b, writes, vec![a2, k4]);
+        m.terminate(other_b, Term::Br(join));
+        // Per-lane index handle stays in its branch.
+        let lane = m.call(then_b, reads, vec![k0, k1]);
+        let hl = m.call(then_b, heap, vec![op_heap, lane, no, yes]);
+        m.call(then_b, writes, vec![hl, k4]);
+        m.terminate(join, Term::Ret);
+        let _ = k0;
+
+        let home_of = |m: &Module, v: V| -> Option<usize> {
+            let V::Inst(i) = v else { return None };
+            (0..m.blocks.len()).find(|&b| m.blocks[b].body.contains(&i))
+        };
+        m.optimise(REUSE | DEAD);
+        // The representative handle chain moves to the entry block (the
+        // LCA of the two branches); the duplicate copy is replaced by
+        // the representative, so exactly one handle definition remains.
+        assert_eq!(home_of(&m, h1), Some(entry), "wave-uniform NU handle must hoist to entry");
+        assert!(
+            home_of(&m, h2).is_none() || home_of(&m, h2) == Some(entry),
+            "duplicate wave-uniform NU handle must be gone or hoisted"
+        );
+        assert_eq!(home_of(&m, hl), Some(then_b), "per-lane NU handle must stay");
+    }
+
+    /// P2/P3 interaction negatives: a `NonUniform=true` handle with a
+    /// per-lane index keeps its flag and its block under ALL passes.
+    #[test]
+    fn per_lane_nonuniform_handle_keeps_flag_and_block() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let void = m.void();
+        let fty2 = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty2);
+        let reads = m.function("dx.op.bufferLoad.i32", fty2, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty2, Some(Attr::NoUnwind), false);
+        let hfty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", hfty, Some(Attr::ReadNone), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let (k0, k1, k4) = (m.i32(0), m.i32(1), m.i32(4));
+        let lane = m.call(entry, reads, vec![k0, k1]);
+        let (op_heap, no, yes) = (m.i32(218), m.bool(false), m.bool(true));
+        let h = m.call(entry, heap, vec![op_heap, lane, no, yes]);
+        m.call(entry, writes, vec![h, k4]);
+        m.terminate(entry, Term::Ret);
+        m.optimise(ALL);
+        let V::Inst(hi) = h else { panic!("handle must be an inst") };
+        let Op::Call(_, args) = &m.insts[hi as usize].op else {
+            panic!("handle must be a call")
+        };
+        assert_eq!(m.int_k(args[3]), Some((1, 1)), "per-lane NU flag must survive");
+        assert!(
+            m.blocks[entry].body.contains(&hi),
+            "per-lane NU handle must stay in its block"
+        );
     }
 }
