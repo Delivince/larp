@@ -4251,14 +4251,19 @@ fn record_jobs(
         // hazard), so beyond this flush no per-destination barrier is
         // needed here before `give_sizes` copies the sizes out: those
         // copies read `post` (transitioned above), not the structures.
+        let mut after: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(build_dests.len() + 2);
+        after.extend(build_dests.iter().map(|(_, r)| uav_barrier_for(r)));
+        if let Some(s) = &scratch {
+            after.push(uav_barrier_for(s));
+        }
+        if let Some(p) = &post {
+            after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
+        if !after.is_empty() {
+            l4.ResourceBarrier(&after);
+        }
         if let Some(post) = &post {
-            l4.ResourceBarrier(&[
-                uav_barrier(),
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            ]);
             l.keep(&post.resource);
-        } else {
-            l4.ResourceBarrier(&[uav_barrier()]);
         }
     }
     for (dest, resource, gpu, span, holds) in &tops {
