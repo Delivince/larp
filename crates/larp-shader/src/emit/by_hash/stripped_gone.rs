@@ -45,6 +45,23 @@
     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
+    // The next six tiled shadow programs, which have no `WHOLE` entry. Unlike the tiled shadow
+    // programs `WHOLE` gives lane pairs, they have code that moves values between lanes (DPP
+    // rows, `v_permlanex16_b32`, `v_readlane_b32`). Lane pairs (`Rule::LanePairs`) draw dark
+    // tile-sized blocks for them on foliage, fences and clothes on 32-lane hosts, so they have no
+    // rule; why is still open. Without one, and with the whole stall guard of
+    // `ir::without_skips`, no exact form takes them on such a host: they run as approximate local
+    // waves from the program as it is, each 32-lane half deciding for itself the wave-wide values
+    // their filtering steers by ("every lane's three weights are 1.0", "every lane holds the
+    // first lane's value", the wave's least and greatest depth ratio, "some lane's sample is
+    // below 0"). Their entries here matter only if a stripped form is taken: it then keeps its
+    // marks.
+    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC (without skips, scalars followed)
+    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC (without skips, scalars followed)
+    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC (without skips, scalars followed)
+    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC (without skips, scalars followed)
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB (without skips, scalars followed)
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB (without skips, scalars followed)
     0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC (without skips, scalars followed; 316 branches left out)
     0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha (without skips, scalars followed; 163 branches left out)
     0x191ecaed66eea3b1, // CS_ShadowRenderTiledCascades (without skips, scalars followed; 161 branches left out)

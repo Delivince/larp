@@ -852,7 +852,7 @@ fn emit_forms(
     // A scalar constant load can affect vector results even when its SGPRs
     // are dead at the join. The descriptor-join retry below does not see it.
     if native.stage == HwStage::Cs && native.wave64 && exec_load_skips_enabled(c)
-        && by_hash::rules_for_program(c, Some(native)) == by_hash::NO_RULES
+        && !by_hash::has_rules(c, Some(native))
     {
         let scalar_loads = ir::with_scalar_load_skips(|| {
             let p = ir::without_scalar_load_skips(p)?;
