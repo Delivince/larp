@@ -1616,7 +1616,7 @@ mod tests {
         use super::bitcode::opt::{ALL, BARRIERS, HOIST, LICM, OPT_IN};
 
         assert_eq!(parse_shader_opt(None) & OPT_IN, 0);
-        assert_eq!(parse_shader_opt(Some("0x1fff")), ALL);
+        assert_eq!(parse_shader_opt(Some("0x3fff")), ALL);
         assert_eq!(parse_shader_opt_licm(None), 0);
         assert_eq!(parse_shader_opt_licm(Some("")), 0);
         assert_eq!(parse_shader_opt_licm(Some("0")), 0);
