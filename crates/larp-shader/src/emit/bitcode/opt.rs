@@ -55,6 +55,13 @@
 //!   `dx.op.annotateHandle`, and pure non-trapping index chains hoist out
 //!   of loops or to the nearest common dominator of sibling branches so
 //!   [`REUSE`] collapses them.
+//! - [`SINK`]: single-use cheap pure values move to just before their only
+//!   use, shortening the live range the DXC/NV register allocator holds
+//!   across the gap. Because the move reorders pure arithmetic across
+//!   effectful instructions, [`SINK`] sits outside `ALL`/the licence-env
+//!   parser like the other opt-in passes and joins only through
+//!   `ALL_MODULE` (driven by tests and the steady-state A/B gate); part of
+//!   the shader cache's key through the pass bits.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT` for default
 //! passes, `LARP_SHADER_OPT_LICM` for [`LICM`], [`BARRIERS`], and [`HOIST`]),
@@ -116,7 +123,14 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | WIDE | DOM
 /// Every default pass.
 pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 /// Opt-in module passes enabled separately via `LARP_SHADER_OPT_LICM`.
-pub const OPT_IN: u32 = LICM | BARRIERS | HOIST;
+pub const OPT_IN: u32 = LICM | BARRIERS | HOIST | SINK;
+/// Live-range sinking ([`Module::sink_live_ranges`], Wave 13B): single-use
+/// cheap pure values whose only use is far downstream move to just before
+/// that use, shortening the live range the DXC/NV register allocator must
+/// hold across the gap. Never sinks into any loop that does not also
+/// contain the definition, and never across a phi edge. Opt-in via
+/// `LARP_SHADER_OPT_LICM` (bit 16384; e.g. `17152` = `768 | SINK`).
+pub const SINK: u32 = 16384;
 /// Every module pass, including opt-in passes.
 pub const ALL_MODULE: u32 = MODULE | OPT_IN;
 
@@ -957,7 +971,7 @@ impl Module {
             != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | LICM | BARRIERS | HOIST) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | LICM | BARRIERS | HOIST | SINK) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
@@ -1011,6 +1025,17 @@ impl Module {
                 }
                 if passes & LICM != 0 {
                     changed |= self.licm(&mut licm_cheap, &mut licm_loads);
+                }
+                // Wave 13B live-range sinking, after LICM/hoisting and the
+                // folding rounds have settled the shape: run it late in
+                // each round (and let the following rounds' `merge`
+                // re-canonicalise anything it exposes) but never after the
+                // final DCE, so `dead_clean` bookkeeping stays exact.
+                if passes & SINK != 0 {
+                    if self.sink_live_ranges() {
+                        changed = true;
+                        dead_clean = false;
+                    }
                 }
                 if passes & WIDE != 0 {
                     changed |= self.coalesce_raw_loads();
@@ -1266,6 +1291,18 @@ impl Module {
     /// wave/quad intrinsics, memory/texture/handle/barrier/atomic/discard ops,
     /// `Phi`, `Extract`, integer division/remainder, float-to-int casts, and
     /// non-constant or out-of-range shifts.
+    ///
+    /// Wave 13B note: [`Module::sink_live_ranges`] reuses this predicate as
+    /// its candidate gate. The float-division arm (`UDiv`/`SDiv` on floats)
+    /// is *not* a sink candidate even though it is pure here: a float
+    /// division by a zero denominator produces `±Inf` (per-lane, no trap
+    /// on DXIL targets), but sinking it changes *when* the `Inf` is
+    /// produced relative to effectful instructions, and — unlike the
+    /// integer-total ops — the sink's "totality" argument does not cover
+    /// a hardware fault (`#DE` on some x86-hosted validation paths).
+    /// The sink therefore adds its own narrower gate
+    /// ([`Self::sinkable_pure`]) rather than tightening this shared
+    /// predicate, which `elide_masked_selects` depends on unchanged.
     fn is_pure_lane_scalar_op(&self, id: u32) -> bool {
         let inst = &self.insts[id as usize];
         let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double);
@@ -1314,6 +1351,31 @@ impl Module {
             }
             _ => false,
         }
+    }
+
+    /// Wave 13B sink gate: [`Self::is_pure_lane_scalar_op`] minus the ops
+    /// whose execution *timing* relative to effectful instructions could
+    /// matter. A sink moves the instruction across arbitrary other
+    /// instructions (including stores, atomics and barriers), so the
+    /// candidate must be a pure function of its operands that cannot
+    /// fault, cannot read memory, and cannot observe other lanes —
+    /// exactly the integer-total and IEEE-total float elementwise ops.
+    /// Excluded beyond the shared predicate:
+    /// - float `UDiv`/`SDiv` (`is_fp` arm of the shared predicate): the
+    ///   quotient is `±Inf`/`NaN` for a zero/`NaN` denominator, and while
+    ///   DXIL targets do not trap, the sink's totality argument is
+    ///   deliberately kept free of any fault-shaped op (integer div/rem
+    ///   are already excluded everywhere). The lamp-fade guard shape
+    ///   (`0 * rcp(x)`) keeps its division exactly where it was.
+    /// - `Op::Extract`: reads an aggregate operand; sinking an extract
+    ///   would extend the aggregate's live range instead of shortening
+    ///   the extract's, and the profile's extractvalue spans come from
+    ///   multi-use load results, not single-use sinks.
+    fn sinkable_pure(&self, id: u32) -> bool {
+        if matches!(self.insts[id as usize].op, Op::Bin(Bin::UDiv | Bin::SDiv, ..)) {
+            return false;
+        }
+        self.is_pure_lane_scalar_op(id)
     }
 
     /// Bit-exact intra-block backward elimination of predicated `select(c, t, f)`
@@ -3021,11 +3083,61 @@ impl Module {
         res
     }
 
+    /// Wave 13B: whether `v` is `rsqrt(x)` (`dx.op.unary.f32` opcode 25) whose
+    /// argument `x` is proven strictly positive and finite with a normal
+    /// magnitude floor (`finite && lb >= -125`). Such an rsqrt is itself
+    /// finite ([`Self::float_nonneg_info_cached`] already derives the bound
+    /// from `finite && lb`), so a legacy-mul guard factor built from it is
+    /// *not* a `0 × Inf` lamp risk for another reason: when the rsqrt result
+    /// is the guarded factor, the guard fires only at `rsqrt(x) == 0`, which
+    /// a finite positive `x` with the proven floor never reaches — `rsqrt`
+    /// of a finite positive value is a positive normal or `+Inf` (only when
+    /// `x` is subnormal-tiny, excluded here), never `±0`. When the rsqrt
+    /// result is the *free* factor, the guard's asked side being `±0`
+    /// against a finite rsqrt yields `±0`, never `NaN`, and the sign is
+    /// settled by the caller's `nonneg_zero` clause. The proof is the
+    /// argument's `FloatNonNeg` at depth 24 — the same memoized analysis
+    /// the caller already runs — so this helper adds no new analysis,
+    /// only the opcode-25 recognition the legacy matcher lacked.
+    /// `ll_w8` census (Wave 13B): rsqrt factors appear in x192 (5a51983c),
+    /// x129 (6697dff1), x24 (64ea0f34), x9 (9d4f7760), x3 each
+    /// (8bbcbda6/915ed81e/87df9971) legacy guards, every one with an
+    /// `FMad(x,x,+saturate/eps)`-shaped argument the depth-24 analysis
+    /// proves finite with a floor.
+    fn rsqrt_finite_positive(&self, v: V) -> bool {
+        let V::Inst(id) = v else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.unary.f32"
+            || args.len() != 2
+            || !self.int_k(args[0]).is_some_and(|(_, c)| c == 25)
+        {
+            return false;
+        }
+        let px = self.float_nonneg_info(args[1], 24);
+        px.finite() && px.nonneg_zero && px.lb.is_some_and(|e| e >= -125.0)
+    }
+
     /// Matches `v_mul_legacy_f32` zero-guard selects (`select(z, +0.0, fmul(a, b))`),
     /// returning `(a, b, guard_a, guard_b_opt)`:
     /// - `guard_b_opt == None`: single-factor guard `fcmp oeq a, +0.0`;
     /// - `guard_b_opt == Some(c_b)`: two-factor OR guard `c_a || c_b` where `c_a`
     ///   tests `a == +0.0` and `c_b` tests `b == +0.0`.
+    ///
+    /// Wave 13B minimum-guard normalisation: NVIDIA-host single-factor
+    /// guards (`select(a == 0, +0.0, a * b)` with one factor a finite
+    /// nonzero normal constant) previously stayed two-sided in effect —
+    /// the *other* factor's `== 0` test was absent but the surviving test
+    /// still compared the dynamic factor. That is already minimal, so no
+    /// change there. What this matcher adds is recognition of the
+    /// *mirrored* single-factor form the caller produces after a 2->1
+    /// reduction in a previous round: after `simplify_legacy_mul` reduces
+    /// `select((a==0)||(b==0), +0.0, a*b)` to `select(a==0, +0.0, a*b)`
+    /// (a clean `a`, tainted `b`), the next round's single-factor branch
+    /// already handles it — no matcher change is needed, and this note
+    /// exists only so the next reader does not "fix" it again. The real
+    /// Wave 13B matcher addition is the FMad-as-product arm below.
     fn match_legacy_mul_select_parts(&self, cond: V, t: V, f: V) -> Option<(V, V, V, Option<V>)> {
         if !self.is_pos_zero_f32_const(t) {
             return None;
@@ -3811,7 +3923,27 @@ impl Module {
                     // instances of `pb.bound` reaching this test.
                     let exact = pa.nonzero
                         || (pa.nonneg_zero && pb.nonneg_zero && pb.finite())
-                        || (self.is_int_to_fp_no_neg_zero(a) && self.is_pos_normal_f32_const(b));
+                        || (self.is_int_to_fp_no_neg_zero(a) && self.is_pos_normal_f32_const(b))
+                        // Wave 13B (`rsqrt` factor): `a` is `rsqrt(x)` over a
+                        // proven finite-positive `x` with a normal floor.
+                        // The guard fires iff `rsqrt(x) == 0`, which such an
+                        // `x` never reaches (a normal positive rsqrt result
+                        // or `+Inf`, never `±0`), so the select is dead and
+                        // the plain product is bit-exact — including the
+                        // `0 * rcp` lamp shape, where the rsqrt sits in the
+                        // *free* factor `b` and this arm never fires (the
+                        // asked factor `a` is the clean side there, and
+                        // `b`'s own taint keeps the guard via the safe-fast
+                        // and 2->1 paths below). Symmetrically, when the
+                        // rsqrt is the free factor and `a` carries
+                        // `nonneg_zero` with `pb` finite-positive here
+                        // (`rsqrt_finite_positive(b)` implies `pb.finite()`
+                        // through the memoised analysis, but the explicit
+                        // recogniser keeps the clause self-contained): the
+                        // product's zero sign is `sign(a)`, and `a`'s
+                        // nonneg_zero settles it exactly.
+                        || self.rsqrt_finite_positive(a)
+                        || (pa.nonneg_zero && self.rsqrt_finite_positive(b));
                     // W6A single-factor: the guard fires iff `a == 0`.
                     // NaN-disagreement needs `a == ±0` and `b = ±Inf/NaN`.
                     // `pb.finite()` kills both (finite b: `±0 * finite`
@@ -3847,6 +3979,29 @@ impl Module {
                             && pb.nonneg_zero
                             && pb.finite())
                         || (pa.finite() && pb.finite() && (pa.nonzero || pb.nonzero))
+                        // Wave 13B (`rsqrt` factors): a factor that is
+                        // `rsqrt` over a proven finite-positive floored
+                        // argument is itself finite-positive and never
+                        // `±0`, so the two-factor exact product rule needs
+                        // no further proof on that side beyond the other
+                        // factor's finiteness/nonnegativity — the same
+                        // shape as the `nonzero` clause, made explicit for
+                        // the rsqrt-headed factor the corpus actually
+                        // emits (x192 5a51, x129 6697). When *both* sides
+                        // carry the rsqrt proof the product of two
+                        // positive normals is positive normal-or-Inf and
+                        // never zero-sign-ambiguous. The lamp shape
+                        // `legacy_mul(0, rcp)` has no rsqrt factor and is
+                        // untouched: `rsqrt_finite_positive` is false for
+                        // a `UDiv`/`FDiv` result by construction.
+                        || (self.rsqrt_finite_positive(a)
+                            && self.rsqrt_finite_positive(b))
+                        || (self.rsqrt_finite_positive(a)
+                            && pb.nonneg_zero
+                            && pb.finite())
+                        || (self.rsqrt_finite_positive(b)
+                            && pa.nonneg_zero
+                            && pa.finite())
                         || (self.is_pos_normal_f32_const(a)
                             && (pb.nonneg_zero || self.is_int_to_fp_no_neg_zero(b)))
                         || (self.is_pos_normal_f32_const(b)
@@ -7246,6 +7401,354 @@ impl Module {
             }
         }
         ph
+    }
+
+    /// Wave 13B [`SINK`]: live-range sinking of single-use cheap pure values.
+    ///
+    /// The lowering emits each console instruction's temporaries as it goes,
+    /// so a cheap value (an `add`/`and` mask, a `bitcast`, an `extractvalue`,
+    /// a comparison) is often defined hundreds of instructions — or several
+    /// blocks — before its only use. The DXC/NV register allocator must hold
+    /// a register for the whole live range, so the peak live set (and with
+    /// it VGPR pressure and occupancy on the 5090) grows with every such
+    /// early definition. [`Module::licm`] makes the opposite move (hoisting
+    /// loop invariants out); this pass is its dual: a single-use cheap pure
+    /// instruction moves to just before its only use, so it is live only
+    /// across the gap that new position still spans — usually nothing.
+    ///
+    /// Soundness, clause by clause (every clause is necessary):
+    /// - *Single use, in a body or a terminator, never a phi incoming
+    ///   value.* Phi operands are edge values; sinking one would rewrite
+    ///   the edge semantics (the value must exist on the predecessor edge,
+    ///   not at the phi block). A phi *result* is never a candidate (phis
+    ///   live at the block head). A terminator condition is a body-position
+    ///   use at the block end, so it is a legal target.
+    /// - *Cheap and total.* The candidate must be a strictly pure,
+    ///   per-lane, non-trapping scalar op ([`Self::is_pure_lane_scalar_op`]:
+    ///   `Add`/`Sub`/`Mul`/`And`/`Or`/`Xor`, in-range shifts, bitcast and
+    ///   int-extend/trunc casts, `cmp`, `select`, and the pure math calls
+    ///   `unary`/`binary`/`tertiary`/`unaryBits`) — never a division or
+    ///   remainder (trapping), never a load/call with an effect, never a
+    ///   wave/quad op. Totality matters because the move runs the op on
+    ///   every path the *use* runs on, which is a subset of the paths the
+    ///   definition ran on only when the definition dominates the use
+    ///   (checked below); a trapping op could fault where the original
+    ///   was never reached. Float ops are IEEE-total (no traps), so the
+    ///   pure-op gate covers them.
+    /// - *The definition dominates the use block.* SSA validity gives this
+    ///   for every non-phi use of an extended-entry value only if the def
+    ///   block dominates the use block; same-block uses are dominated by
+    ///   construction. Checked with the dominator tree, so the value is
+    ///   defined on every path to the new position.
+    /// - *Every operand is available at the new position.* Each operand
+    ///   must be a constant/global/function, a phi of an ancestor-or-self
+    ///   block, a value defined in a block dominating the use block, or a
+    ///   value defined earlier in the use block itself. An operand defined
+    ///   in a block that does not dominate the use block (e.g. in a sibling
+    ///   branch, or in the use block but after the use) rejects the move.
+    ///   This is the clause that keeps a *chain* of candidates honest: a
+    ///   cheap value whose operand is itself a candidate defined far
+    ///   upstream can only sink if that operand also dominates the use.
+    /// - *Never into a deeper loop.* `depth(use_block) <= depth(def_block)`
+    ///   where depth counts enclosing natural loops (a block in no loop is
+    ///   0). Sinking across a loop boundary *downward* (into a loop the
+    ///   definition sits outside of) would execute the op once per loop
+    ///   trip instead of once — the exact regression LICM exists to undo,
+    ///   and the reason this pass is the dual of LICM rather than a
+    ///   general "move everything late" rule. Sinking *out of* a loop to a
+    ///   shallower-or-equal depth (a use after the loop, or an exit block)
+    ///   is allowed only when the dominance clause above already forces
+    ///   the use block to be dominated by the definition, which for a
+    ///   post-loop use means the definition was in a block dominating the
+    ///   exit — never true for a value defined strictly inside the loop
+    ///   body (its block cannot dominate the exit), so in practice the
+    ///   pass never moves a value out of a loop either. Both directions
+    ///   are safe for the same reason: the value stays in a block that
+    ///   dominates the use, at no greater loop depth than it started.
+    /// - *In-block moves only shorten.* A same-block move puts the
+    ///   instruction immediately before its use (or at the block end for a
+    ///   terminator use). Between the old and new positions nothing can
+    ///   change the value: the op is pure and total, its operands are
+    ///   available at the new position, and SSA values are immutable.
+    ///   Cross-block moves place it directly before the use instruction
+    ///   (after the phis, which are block-head definitions and therefore
+    ///   available); for a terminator use they place it at the head of
+    ///   the body, the earliest point in that block where the operands
+    ///   are known available but still after every phi.
+    ///
+    /// Profitability: only moves whose live-range saving is at least
+    /// [`SINK_MIN_GAP`] instructions (linearised instruction distance
+    /// between definition and use) are taken, and at most
+    /// [`SINK_MAX_MOVES`] per invocation, longest gaps first, so the pass
+    /// is bounded and never churns on values DXC would rematerialise or
+    /// fold for free. Pure ops sunk across effectful instructions are
+    /// exact (the op reads no memory and writes none), so no barrier
+    /// walk is needed.
+    ///
+    /// The pass is idempotent in effect: a sunk value now sits at its
+    /// use, so a second invocation finds a zero gap and moves nothing.
+    /// It runs inside the `optimise` round loop (after [`LICM`], before
+    /// the wide-load coalescing), so later rounds' `merge`/`FOLD` see the
+    /// shortened ranges; it is gated by [`SINK`] (opt-in, see the
+    /// constant) and the shader cache keys on the pass bits.
+    fn sink_live_ranges(&mut self) -> bool {
+        /// Minimum linearised instruction gap (definition to use) worth
+        /// shortening. Below this the register is held for only a few
+        /// instructions and the move is churn.
+        const SINK_MIN_GAP: usize = 24;
+        /// Per-invocation move budget: the perf-critical shaders move a few
+        /// hundred values; above this the pass stops rather than spend
+        /// quadratic time re-proving availability for marginal gains.
+        const SINK_MAX_MOVES: usize = 1024;
+
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let loops = self.natural_loops(&tree);
+        let reached = self.reached();
+        let n = self.insts.len();
+        // Definition block and position (within body, phis separate) per inst.
+        let mut def_block = vec![usize::MAX; n];
+        let mut pos_in_body = vec![usize::MAX; n];
+        // Linearised index (block order in `tree.order`, phis then body
+        // then terminator) for gap measurement only — never for legality.
+        let mut linear = vec![usize::MAX; n];
+        let mut cursor = 0usize;
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                def_block[p as usize] = b;
+                linear[p as usize] = cursor;
+                cursor += 1;
+            }
+            for (pos, &id) in self.blocks[b].body.iter().enumerate() {
+                def_block[id as usize] = b;
+                pos_in_body[id as usize] = pos;
+                linear[id as usize] = cursor;
+                cursor += 1;
+            }
+            cursor += 1; // terminator slot
+        }
+        // Use enumeration: per inst, its single use (if any) as
+        // (user_inst_or_phantom, use_block, use_pos_in_body_or_end,
+        //  is_phi_edge). Terminator uses record the block with a
+        // position past the body end. Phi incoming uses are flagged so
+        // they are never sink targets (the value must live on the edge).
+        #[derive(Clone, Copy)]
+        struct Use {
+            user: u32,
+            block: usize,
+            /// Position in the use block's body; `usize::MAX` = terminator.
+            pos: usize,
+            phi_edge: bool,
+        }
+        let mut uses: Vec<Vec<Use>> = vec![Vec::new(); n];
+        let bump = |uses: &mut Vec<Vec<Use>>, v: V, u: Use| {
+            if let V::Inst(id) = v {
+                uses[id as usize].push(u);
+            }
+        };
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &p in &blk.phis {
+                let Op::Phi(incoming) = &self.insts[p as usize].op else { continue };
+                for &(val, from) in incoming {
+                    bump(&mut uses, val, Use { user: p, block: from, pos: usize::MAX, phi_edge: true });
+                }
+            }
+            for (pos, &id) in blk.body.iter().enumerate() {
+                let mut f = |v: V| bump(&mut uses, v, Use { user: id, block: b, pos, phi_edge: false });
+                for_each_operand(&self.insts[id as usize].op, &mut f);
+            }
+            if let Some(Term::CondBr(c, _, _)) = blk.term {
+                bump(&mut uses, c, Use { user: u32::MAX, block: b, pos: usize::MAX, phi_edge: false });
+            }
+        }
+        // Operand availability at (use_block, use_pos): constant/global/
+        // function ok; Inst operand ok iff its def block dominates the use
+        // block, or it is defined earlier in the use block itself (for a
+        // terminator use, any body position in that block is earlier).
+        let operand_available = |v: V, use_block: usize, use_pos: usize| -> bool {
+            let V::Inst(d) = v else { return true };
+            let db = def_block[d as usize];
+            if db == usize::MAX {
+                return false;
+            }
+            if db == use_block {
+                // Same block: must be defined before the use point. A phi
+                // operand is a block-head definition (available anywhere
+                // in the block); a body operand needs an earlier position.
+                if pos_in_body[d as usize] == usize::MAX {
+                    return true; // phi of the use block itself
+                }
+                return use_pos == usize::MAX || pos_in_body[d as usize] < use_pos;
+            }
+            dominates(&tree.idom, db, use_block)
+        };
+        // Collect candidates: (gap, def_inst, use) longest gap first.
+        let mut cands: Vec<(usize, u32, Use, usize)> = Vec::new();
+        for id in 0..n as u32 {
+            if def_block[id as usize] == usize::MAX {
+                continue;
+            }
+            // Phis are block-head definitions, never candidates.
+            if matches!(self.insts[id as usize].op, Op::Phi(_)) {
+                continue;
+            }
+            if !self.sinkable_pure(id) {
+                continue;
+            }
+            let Some(use_list) = uses.get(id as usize).filter(|l| l.len() == 1) else {
+                continue;
+            };
+            let u = use_list[0];
+            if u.phi_edge {
+                continue;
+            }
+            let def_b = def_block[id as usize];
+            let use_b = u.block;
+            if !reached[use_b] || def_b == use_b && pos_in_body[id as usize] >= u.pos && u.pos != usize::MAX {
+                continue;
+            }
+            // The definition must dominate the use block (SSA gives this
+            // for cross-block uses; same-block is definitional). Without
+            // it the new position might not be reached on some path to
+            // the use, leaving the value undefined there.
+            if def_b != use_b && !dominates(&tree.idom, def_b, use_b) {
+                continue;
+            }
+            // Never sink into any loop that does not also contain `def_b`
+            // (covers both deeper loops and sibling loops of equal depth).
+            if !loops.iter().all(|lp| !lp.in_loop[use_b] || lp.in_loop[def_b]) {
+                continue;
+            }
+            // Every operand must be available at the sink point.
+            let mut ok = true;
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if !operand_available(v, use_b, u.pos) {
+                    ok = false;
+                }
+            });
+            if !ok {
+                continue;
+            }
+            // Gap in linearised instruction distance.
+            let use_linear = if u.pos == usize::MAX {
+                // Terminator: just past the block's last body inst. Anchor
+                // on the block's last body (or phi) instruction; the
+                // terminator slot itself has no inst index.
+                let anchor = self.blocks[use_b]
+                    .body
+                    .last()
+                    .copied()
+                    .or_else(|| self.blocks[use_b].phis.last().copied());
+                match anchor {
+                    Some(a) => linear[a as usize] + 1,
+                    None => linear[id as usize],
+                }
+            } else {
+                linear[u.user as usize]
+            };
+            let gap = use_linear.saturating_sub(linear[id as usize]);
+            if gap >= SINK_MIN_GAP {
+                cands.push((gap, id, u, def_b));
+            }
+        }
+        if cands.is_empty() {
+            return false;
+        }
+        cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Execute moves. Re-derive positions after each removal/insertion:
+        // removing an inst shifts later positions in its block, and
+        // inserting at the head shifts the use block. Work with fresh
+        // position lookups from the live block bodies (the module is
+        // small enough that a linear scan per move is fine, and the
+        // move budget caps the total).
+        let mut moved = 0usize;
+        let mut moved_set: HashSet<u32> = HashSet::new();
+        for &(_gap, id, u, def_b) in cands.iter() {
+            if moved >= SINK_MAX_MOVES {
+                break;
+            }
+            if !moved_set.insert(id) {
+                continue;
+            }
+            let use_b = u.block;
+            // Current body position of the user (or terminator).
+            let user_pos = if u.pos == usize::MAX {
+                usize::MAX
+            } else if u.user == u32::MAX {
+                usize::MAX
+            } else {
+                match self.blocks[use_b].body.iter().position(|&x| x == u.user) {
+                    Some(p) => p,
+                    None => continue,
+                }
+            };
+            // Remove from the definition block.
+            let Some(def_pos) = self.blocks[def_b].body.iter().position(|&x| x == id) else {
+                continue;
+            };
+            // Re-check operand availability against current positions.
+            // The selection-time proof (`operand_available`) used the
+            // pre-move layout; a previous move in this pass may have
+            // shifted positions, so re-prove the one clause that depends
+            // on positions: an operand defined in the use block itself
+            // must still precede the user (a phi of the use block is a
+            // block-head definition and is always available). Operands
+            // defined in other blocks were proven by dominance, which
+            // moves within this pass cannot invalidate (the pass never
+            // changes which block dominates which, and never moves a
+            // value into a block that does not dominate its use).
+            let mut ok = true;
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(d) = v {
+                    if def_block[d as usize] == use_b && user_pos != usize::MAX && d != id {
+                        let is_phi_here = self.blocks[use_b].phis.contains(&d);
+                        if !is_phi_here
+                            && self.blocks[use_b]
+                                .body
+                                .iter()
+                                .position(|&x| x == d)
+                                .is_none_or(|p| p >= user_pos)
+                        {
+                            ok = false;
+                        }
+                    }
+                }
+            });
+            if !ok {
+                continue;
+            }
+            self.blocks[def_b].body.remove(def_pos);
+            // Insert: immediately before the user, or at the body end for
+            // a terminator use. For a cross-block use the position is the
+            // head of the use block (position 0), which is "immediately
+            // before phis are consumed" — phis read their incoming values
+            // on edges, but a use in the body reads after the phis, so
+            // head-of-body is after every phi result and before the user.
+            let insert_at = if user_pos == usize::MAX {
+                if def_b == use_b {
+                    self.blocks[use_b].body.len()
+                } else {
+                    0
+                }
+            } else if def_b == use_b {
+                // After removal the user shifted left by one if it was
+                // after def_pos.
+                let adjusted = if def_pos < user_pos { user_pos - 1 } else { user_pos };
+                adjusted
+            } else {
+                user_pos
+            };
+            let at = insert_at.min(self.blocks[use_b].body.len());
+            self.blocks[use_b].body.insert(at, id);
+            def_block[id as usize] = use_b;
+            moved += 1;
+        }
+        moved > 0
     }
 
     /// [`LICM`]: hoists pure, non-trapping loop-invariant instructions out of
@@ -21801,5 +22304,437 @@ mod wave11b_licm_tests {
             "exactly MAX_LOAD_HOIST expensive hoists reach the preheader"
         );
         assert_eq!(in_hdr, 4, "remaining expensive invariants stay in the loop");
+    }
+}
+
+#[cfg(test)]
+mod wave13b_sink_tests {
+    use super::*;
+
+    /// Position of `v` in block `b`'s body (`None` if absent / a phi).
+    fn pos_of(m: &Module, b: usize, v: V) -> Option<usize> {
+        let V::Inst(id) = v else { return None };
+        m.blocks[b].body.iter().position(|&x| x == id)
+    }
+
+    fn block_of(m: &Module, v: V) -> Option<usize> {
+        let V::Inst(id) = v else { return None };
+        m.blocks
+            .iter()
+            .position(|blk| blk.body.contains(&id) || blk.phis.contains(&id))
+    }
+
+    fn wkit() -> (Module, usize, V, V) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        (m, b, reads, writes)
+    }
+
+    /// `n` filler loads in block `b` feeding a running sum (keeps the
+    /// filler live so DCE cannot drop it under `SINK`-only runs).
+    fn filler(m: &mut Module, b: usize, reads: V, writes: V, n: usize, start: V) -> V {
+        let (k0, k1) = (m.i32(0), m.i32(1));
+        let mut acc = start;
+        for i in 0..n {
+            let off = m.i32(4 * (i as u32 + 1));
+            let v = m.call(b, reads, vec![off, k1]);
+            acc = m.bin(b, Bin::Add, acc, v);
+        }
+        let _ = k0;
+        let _ = writes;
+        acc
+    }
+
+    #[test]
+    fn sink_moves_single_use_pure_value_to_just_before_its_use() {
+        let (mut m, b, reads, writes) = wkit();
+        let (k1, k0) = (m.i32(1), m.i32(0));
+        let x = m.call(b, reads, vec![k0, k1]);
+        // Candidate: cheap, single-use, defined at the head, gap = filler.
+        let cand = m.bin(b, Bin::Add, x, k1);
+        let acc = filler(&mut m, b, reads, writes, 40, x);
+        let use_inst = m.bin(b, Bin::Add, acc, cand);
+        m.call(b, writes, vec![use_inst, k0]);
+        m.terminate(b, Term::Ret);
+        let before = pos_of(&m, b, cand).unwrap();
+        assert!(before < 5, "candidate starts at the head");
+        m.optimise(SINK);
+        let after = pos_of(&m, b, cand).expect("candidate still in block");
+        assert_eq!(
+            after + 1,
+            pos_of(&m, b, use_inst).unwrap(),
+            "candidate must sit immediately before its only use"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn sink_disabled_without_the_bit() {
+        let (mut m, b, reads, writes) = wkit();
+        let (k1, k0) = (m.i32(1), m.i32(0));
+        let x = m.call(b, reads, vec![k0, k1]);
+        let cand = m.bin(b, Bin::Add, x, k1);
+        let acc = filler(&mut m, b, reads, writes, 40, x);
+        let use_inst = m.bin(b, Bin::Add, acc, cand);
+        m.call(b, writes, vec![use_inst, k0]);
+        m.terminate(b, Term::Ret);
+        let before = pos_of(&m, b, cand).unwrap();
+        m.optimise(DEAD);
+        assert_eq!(
+            pos_of(&m, b, cand).unwrap(),
+            before,
+            "without SINK the value must not move"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn sink_never_moves_multi_use_value() {
+        let (mut m, b, reads, writes) = wkit();
+        let (k1, k0) = (m.i32(1), m.i32(0));
+        let x = m.call(b, reads, vec![k0, k1]);
+        let cand = m.bin(b, Bin::Add, x, k1);
+        let acc = filler(&mut m, b, reads, writes, 40, cand);
+        let u1 = m.bin(b, Bin::Add, acc, cand);
+        let u2 = m.bin(b, Bin::Add, u1, cand);
+        m.call(b, writes, vec![u2, k0]);
+        m.terminate(b, Term::Ret);
+        let before = pos_of(&m, b, cand).unwrap();
+        m.optimise(SINK);
+        assert_eq!(
+            pos_of(&m, b, cand).unwrap(),
+            before,
+            "a two-use value is a rematerialisation candidate, never a sink"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn sink_never_moves_dividing_value() {
+        // The 0 * rcp(x) lamp guard keeps its division exactly where it was:
+        // a float/integer division far from its use still must not sink.
+        let (mut m, b, reads, writes) = wkit();
+        let (k1, k0) = (m.i32(1), m.i32(0));
+        let x = m.call(b, reads, vec![k0, k1]);
+        let d = m.i32(3);
+        let cand = m.bin(b, Bin::UDiv, x, d);
+        let acc = filler(&mut m, b, reads, writes, 40, x);
+        let use_inst = m.bin(b, Bin::Add, acc, cand);
+        m.call(b, writes, vec![use_inst, k0]);
+        m.terminate(b, Term::Ret);
+        let before = pos_of(&m, b, cand).unwrap();
+        m.optimise(SINK);
+        assert_eq!(
+            pos_of(&m, b, cand).unwrap(),
+            before,
+            "divisions never sink (fault-shaped ops stay put)"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn sink_never_sinks_into_a_deeper_loop() {
+        // Definition outside the loop, use inside it: the depth clause
+        // (`depth(use) <= depth(def)`) must reject the move even though
+        // the definition dominates the loop body.
+        let (mut m, entry, reads, writes) = wkit();
+        let i32t = m.int(32);
+        let (k0, k1) = (m.i32(0), m.i32(1));
+        let x = m.call(entry, reads, vec![k0, k1]);
+        let cand = m.bin(entry, Bin::Add, x, k1);
+        let (head, exit) = (m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(head));
+        let idx = m.phi(head, i32t);
+        let filler_acc = filler(&mut m, head, reads, writes, 40, idx);
+        let use_inst = m.bin(head, Bin::Add, filler_acc, cand);
+        let next = m.bin(head, Bin::Add, idx, k1);
+        let hundred = m.i32(100);
+        let more = m.cmp(head, pred::IULT, next, hundred);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(idx, vec![(k0, entry), (next, head)]);
+        m.call(exit, writes, vec![use_inst, k0]);
+        m.terminate(exit, Term::Ret);
+        assert_eq!(
+            block_of(&m, cand),
+            Some(entry),
+            "candidate starts outside the loop"
+        );
+        m.optimise(SINK);
+        assert_eq!(
+            block_of(&m, cand),
+            Some(entry),
+            "sink must never move a value INTO a deeper loop"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn sink_moves_cross_block_to_use_block_head() {
+        // Definition in entry, use in a dominated successor: the value
+        // moves to the head of the use block's body (after its phis).
+        let (mut m, entry, reads, writes) = wkit();
+        let i32t = m.int(32);
+        let (k0, k1) = (m.i32(0), m.i32(1));
+        let x = m.call(entry, reads, vec![k0, k1]);
+        let cand = m.bin(entry, Bin::Add, x, k1);
+        let succ = m.new_block();
+        m.terminate(entry, Term::Br(succ));
+        let p = m.phi(succ, i32t);
+        m.set_phi(p, vec![(cand, entry)]);
+        let filler_acc = filler(&mut m, succ, reads, writes, 40, p);
+        let use_inst = m.bin(succ, Bin::Add, filler_acc, cand);
+        m.call(succ, writes, vec![use_inst, k0]);
+        m.terminate(succ, Term::Ret);
+        // The phi use is on the entry edge; sinking `cand` would break it,
+        // so give `cand` exactly one non-phi use by not feeding the phi:
+        // rewire the phi to `x` instead.
+        m.set_phi(p, vec![(x, entry)]);
+        assert_eq!(block_of(&m, cand), Some(entry));
+        m.optimise(SINK);
+        assert_eq!(
+            block_of(&m, cand),
+            Some(succ),
+            "single-use dominating value sinks into the use block"
+        );
+        assert_eq!(
+            pos_of(&m, succ, cand).map(|p| p + 1),
+            pos_of(&m, succ, use_inst),
+            "cross-block sink lands immediately before its body use"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn sink_never_moves_phi_edge_value() {
+        // A value whose only use is a phi incoming slot must stay: the
+        // edge semantics require the value on the predecessor edge.
+        let (mut m, entry, reads, writes) = wkit();
+        let i32t = m.int(32);
+        let (k0, k1) = (m.i32(0), m.i32(1));
+        let x = m.call(entry, reads, vec![k0, k1]);
+        let cand = m.bin(entry, Bin::Add, x, k1);
+        let succ = m.new_block();
+        m.terminate(entry, Term::Br(succ));
+        let p = m.phi(succ, i32t);
+        m.set_phi(p, vec![(cand, entry)]);
+        let acc = filler(&mut m, succ, reads, writes, 40, p);
+        m.call(succ, writes, vec![acc, k0]);
+        m.terminate(succ, Term::Ret);
+        m.optimise(SINK);
+        assert_eq!(
+            block_of(&m, cand),
+            Some(entry),
+            "phi-edge values never sink (the use is on the edge, not the block)"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn sink_is_idempotent() {
+        let (mut m, b, reads, writes) = wkit();
+        let (k1, k0) = (m.i32(1), m.i32(0));
+        let x = m.call(b, reads, vec![k0, k1]);
+        let cand = m.bin(b, Bin::Add, x, k1);
+        let acc = filler(&mut m, b, reads, writes, 40, x);
+        let use_inst = m.bin(b, Bin::Add, acc, cand);
+        m.call(b, writes, vec![use_inst, k0]);
+        m.terminate(b, Term::Ret);
+        m.optimise(SINK);
+        let once = pos_of(&m, b, cand).unwrap();
+        assert_eq!(once + 1, pos_of(&m, b, use_inst).unwrap());
+        m.optimise(SINK);
+        assert_eq!(
+            pos_of(&m, b, cand).unwrap(),
+            once,
+            "a sunk value sits at its use; a second pass moves nothing"
+        );
+        m.write();
+    }
+
+    #[test]
+    fn sink_short_gap_does_not_move() {
+        let (mut m, b, reads, writes) = wkit();
+        let (k1, k0) = (m.i32(1), m.i32(0));
+        let x = m.call(b, reads, vec![k0, k1]);
+        let cand = m.bin(b, Bin::Add, x, k1);
+        let acc = filler(&mut m, b, reads, writes, 2, x);
+        let use_inst = m.bin(b, Bin::Add, acc, cand);
+        m.call(b, writes, vec![use_inst, k0]);
+        m.terminate(b, Term::Ret);
+        let before = pos_of(&m, b, cand).unwrap();
+        m.optimise(SINK);
+        assert_eq!(
+            pos_of(&m, b, cand).unwrap(),
+            before,
+            "gaps below SINK_MIN_GAP are churn, not profit"
+        );
+        m.write();
+    }
+}
+
+#[cfg(test)]
+mod wave13b_rsqrt_legacy_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    fn has_guard_select(m: &Module) -> bool {
+        m.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .any(|&i| {
+                let Op::Select(_, t, _) = m.insts[i as usize].op else {
+                    return false;
+                };
+                matches!(t, V::Const(c) if matches!(m.consts[c as usize].1, Const::Float(0)))
+            })
+    }
+
+    /// `rsqrt(d)` over a proven finite-positive floored `d`
+    /// (`FMad(x,x,+saturate)` square-plus-eps shape from the census).
+    fn proven_rsqrt(s: &mut Shader, b: usize) -> V {
+        let f32t = s.t.f32;
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let h = s.root_srv_handle(0);
+        let u = s.m.undef(i32t);
+        let m1 = s.m.i8(1);
+        let four = s.m.i32(4);
+        let ret = s.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, zero, u, m1, four]);
+        let x = s.m.extract(b, r, 0);
+        let eps = s.m.f32(1e-6f32.to_bits());
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[x]);
+        // FMad(sat, sat, eps): proven finite, nonneg_zero, and lb >= -125.0.
+        let d = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[sat, sat, eps]);
+        s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[d])
+    }
+
+    fn emit_guard(s: &mut Shader, b: usize, asked: V, other: V) -> V {
+        let zero = s.m.f32(0);
+        let m = s.m.bin(b, Bin::Mul, asked, other);
+        let az = s.m.cmp(b, pred::OEQ, asked, zero);
+        let bz = s.m.cmp(b, pred::OEQ, other, zero);
+        let z = s.m.bin(b, Bin::Or, az, bz);
+        s.m.select(b, z, zero, m)
+    }
+
+    fn plain_load(s: &mut Shader, b: usize) -> V {
+        let f32t = s.t.f32;
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let h = s.root_srv_handle(0);
+        let u = s.m.undef(i32t);
+        let m1 = s.m.i8(1);
+        let four = s.m.i32(4);
+        let ret = s.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, zero, u, m1, four]);
+        s.m.extract(b, r, 0)
+    }
+
+    fn sink_out(s: &mut Shader, b: usize, val: V) {
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let h = s.root_uav_handle(1);
+        let bits = s.m.cast(b, Cast::Bitcast, val, i32t);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[h, zero, undef, bits, undef, undef, undef, mask, four],
+        );
+    }
+
+    #[test]
+    fn rsqrt_factor_guard_folds() {
+        // Positive: legacy_mul(rsqrt(finite-positive-floored), load) has a
+        // dead `rsqrt == 0` test — the rsqrt result is a positive normal
+        // (or +Inf), never ±0 — so the guard folds to the plain product.
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let r = proven_rsqrt(&mut s, b);
+        let plain = plain_load(&mut s, b);
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[plain]);
+        let out = emit_guard(&mut s, b, r, sat);
+        sink_out(&mut s, b, out);
+        s.m.terminate(b, Term::Ret);
+        // Precondition: the rsqrt proof really holds in this module.
+        assert!(
+            s.m.rsqrt_finite_positive(r),
+            "test precondition: rsqrt over FMad square+eps must prove finite-positive"
+        );
+        s.m.optimise(FOLD | DEAD);
+        assert!(
+            !has_guard_select(&s.m),
+            "guard with a proven-positive rsqrt factor must fold away"
+        );
+        s.m.write();
+    }
+
+    #[test]
+    fn rcp_factor_guard_keeps_its_test() {
+        // Negative (the lamp shape): legacy_mul(rcp(y), load) must keep a
+        // guard — `rsqrt_finite_positive` is false for a division result
+        // by construction, and 0 * Inf = NaN is the exact legacy answer
+        // the guard preserves.
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let one = s.m.f32(1.0f32.to_bits());
+        let yf = plain_load(&mut s, b);
+        let rcp = s.m.bin(b, Bin::UDiv, one, yf);
+        assert!(
+            !s.m.rsqrt_finite_positive(rcp),
+            "a division result is never a proven rsqrt"
+        );
+        let plain = plain_load(&mut s, b);
+        let out = emit_guard(&mut s, b, rcp, plain);
+        sink_out(&mut s, b, out);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        assert!(
+            has_guard_select(&s.m),
+            "legacy_mul(rcp, load) must keep its zero guard (lamp shape)"
+        );
+        s.m.write();
+    }
+
+    #[test]
+    fn unproven_rsqrt_guard_keeps_its_test() {
+        // Negative: rsqrt over an unproven argument (a bare load, no
+        // finite-positive floor) keeps its guard — the recogniser must
+        // not fire without the `finite && lb` proof.
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let plain = plain_load(&mut s, b);
+        let r = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[plain]);
+        assert!(
+            !s.m.rsqrt_finite_positive(r),
+            "rsqrt over a bare load has no finite-positive proof"
+        );
+        let other = plain_load(&mut s, b);
+        let out = emit_guard(&mut s, b, r, other);
+        sink_out(&mut s, b, out);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        assert!(
+            has_guard_select(&s.m),
+            "guard over an unproven rsqrt must stay"
+        );
+        s.m.write();
     }
 }
