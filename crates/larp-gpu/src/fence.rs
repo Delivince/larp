@@ -514,6 +514,7 @@ fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) -> 
     let mut inline = [0usize; 8];
     let mut inline_len = 0usize;
     let mut overflow: Vec<usize> = Vec::new();
+    let effective;
     {
         let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
         let prev = fence.value.load(Ordering::Relaxed);
@@ -550,7 +551,7 @@ fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) -> 
         // queues must not move the completed value backwards after waiters
         // fired. The deliberate single-fence rewind above (value < prev with
         // drain) still lowers the value: `clear_rewind` is Some exactly then.
-        let effective = if clear_rewind.is_some() {
+        effective = if clear_rewind.is_some() {
             fence.value.store(value, Ordering::Release);
             value
         } else {
