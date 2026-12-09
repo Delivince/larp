@@ -35,6 +35,12 @@ mod halves;
 mod perm;
 #[path = "lower/fp16.rs"]
 mod fp16;
+/// Guard `select` elision on VGPR writes no inactive lane can read (`keep_old::free_writes`).
+#[path = "lower/keep_old.rs"]
+mod keep_old;
+/// Half-wave LDS barrier coalescing in `split_lds` lowering (`lds_batch::one_half`).
+#[path = "lower/lds_batch.rs"]
+pub(crate) mod lds_batch;
 
 type Why = &'static str;
 
@@ -739,6 +745,12 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// Guarded VGPR writes whose old value no lane can observe (`keep_old::free_writes`).
+    keep_free: HashSet<Value>,
+    /// LDS accesses only one 32-lane half of the console wave makes (`lds_batch::one_half`),
+    /// and the last such synchronized access `(block, inst, half)` in the current block.
+    one_half: HashMap<(usize, usize), u8>,
+    lds_batch: Option<(usize, usize, u8)>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -3626,6 +3638,12 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            keep_free: keep_old::free_writes(p, x.st),
+            one_half: match &x.native.io {
+                StageIo::Cs(cs) => lds_batch::one_half(p, x.st, cs.threads),
+                _ => HashMap::new(),
+            },
+            lds_batch: None,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -4352,6 +4370,7 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.lds_batch = None;
             self.page_cache.clear();
             self.page_cache_guarded.clear();
             let preds: Vec<usize> = p.blocks[b]
@@ -7119,8 +7138,9 @@ impl<'a> Lower<'a> {
         if free && matches!(reg, Reg::V(_)) {
             self.free.insert(new, x);
         }
+        let keep = !self.keep_free.contains(&new) || self.gone(self.cur_ir).ok().flatten().is_some();
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
+            (Some(g), Reg::V(_)) if keep => {
                 let old = self.kept(inst, reg, false);
                 self.s.m.select(self.cur, g, x, old)
             }
@@ -7227,8 +7247,13 @@ impl<'a> Lower<'a> {
                     let x = self.as_int(f);
                     self.free.insert(new, x);
                 }
-                let old = self.kept(inst, reg, true);
-                let picked = self.s.m.select(self.cur, g, f, old);
+                let keep = !self.keep_free.contains(&new) || self.gone(self.cur_ir).ok().flatten().is_some();
+                let picked = if keep {
+                    let old = self.kept(inst, reg, true);
+                    self.s.m.select(self.cur, g, f, old)
+                } else {
+                    f
+                };
                 let x = self.as_int(picked);
                 self.free_on = free;
                 self.vals.insert(new, Val::I32(x));
@@ -8460,15 +8485,32 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        let lds_access = matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop");
+        let half = if lds_access { self.one_half.get(&(b, i)).copied() } else { None };
+        let batched = live.is_none() && half.is_some_and(|h| matches!(self.lds_batch, Some((pb, pi, ph)) if pb == b && pi < i && ph == h));
+        if !lds_access
+            && matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } | Fields::Ds { .. })
+        {
+            self.lds_batch = None;
+        }
         let mut lds_barrier = self.split_lds
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && lds_access
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+        let mut met = false;
         if lds_barrier {
-            // (not before a read where no write lies since they met, `lds_left_out`)
-            let left = self.lds_left.reads.contains(&(b, i));
+            // (not before a read where no write lies since they met, `lds_left_out`,
+            // or a follow-up access from the same wave half in `lds_batch`)
+            let left = self.lds_left.reads.contains(&(b, i)) || batched;
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
+            met = true;
+        }
+        if lds_access {
+            self.lds_batch = match half {
+                Some(h) if met => Some((b, i, h)),
+                _ => None,
+            };
         }
         if live.is_none() || lds_barrier {
             self.close_span();
@@ -8510,6 +8552,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.lds_batch = None;
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).

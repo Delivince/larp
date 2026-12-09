@@ -79,6 +79,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/independent_loop_tests.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/fp16.rs"),
+        include_str!("emit/lower/keep_old.rs"),
+        include_str!("emit/lower/lds_batch.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
