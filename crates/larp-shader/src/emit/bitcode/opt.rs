@@ -942,7 +942,7 @@ impl Module {
         // whether the last CFG change has been followed by DCE so the
         // final DCE below can be skipped when already clean (and, unlike
         // the pre-#3758 loop, always runs after the last CFG change).
-        let effects = (passes
+        let mut effects = (passes
             & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | LICM | BARRIERS | HOIST | DEAD)
             != 0)
             .then(|| self.effects());
@@ -960,7 +960,7 @@ impl Module {
                     changed |= self.hoist_handles();
                 }
                 if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | BARRIERS) != 0 {
-                    changed |= self.merge(passes, effects.as_deref().expect("effects computed"));
+                    if effects.as_ref().is_some_and(|e| e.len() != self.funcs.len()) { effects = Some(self.effects()); } changed |= self.merge(passes, effects.as_deref().expect("effects computed"));
                 }
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
@@ -988,7 +988,7 @@ impl Module {
                         // Drop dead ALU and unread phis first so dead diamonds
                         // become empty trampolines for `simplify_cfg`.
                         reached = Some(
-                            self.drop_dead_insts(effects.as_deref().expect("effects computed")),
+                            { if effects.as_ref().is_some_and(|e| e.len() != self.funcs.len()) { effects = Some(self.effects()); } self.drop_dead_insts(effects.as_deref().expect("effects computed")) },
                         );
                         dead_clean = true;
                     }
@@ -1023,7 +1023,7 @@ impl Module {
                 }
             }
             if passes & LOADS != 0 && crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_VEC_LOADS) && self.vectorize_raw_loads() {
-                self.merge(passes, effects.as_deref().expect("effects computed"));
+                if effects.as_ref().is_some_and(|e| e.len() != self.funcs.len()) { effects = Some(self.effects()); } self.merge(passes, effects.as_deref().expect("effects computed"));
                 dead_clean = false;
                 if passes & FOLD != 0 {
                     self.prune();
@@ -1035,7 +1035,7 @@ impl Module {
         }
         if passes & DEAD != 0 {
             if !dead_clean {
-                let eff = effects.as_deref().expect("effects computed");
+                if effects.as_ref().is_some_and(|e| e.len() != self.funcs.len()) { effects = Some(self.effects()); } let eff = effects.as_deref().expect("effects computed");
                 self.drop_dead_insts(eff);
             }
             self.drop_unused_functions();
@@ -9409,7 +9409,8 @@ impl Module {
                     true
                 }
                 Op::Call(f, args) => {
-                    let name = self.funcs[*f as usize].name.as_str();
+                    let Some(func) = self.funcs.get(*f as usize) else { return false; };
+                    let name = func.name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
                     if short.starts_with("groupId.")
                         || short.starts_with("waveReadLaneFirst.")
