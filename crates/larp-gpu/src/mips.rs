@@ -1114,6 +1114,7 @@ pub fn landed(into: Destination, ok: bool) {
             }
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            precreate(&hosted, &d);
             (id, d, shape, new, origin)
         }
     };
@@ -1157,6 +1158,39 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// The host texture of `hosted`, which `d` queues an upload into, made now,
+/// on the thread that detiled it with no lock held, rather than by the
+/// drain that uploads it (`crate::host` `mips_send`, inside the
+/// submission). The texture is made once whoever asks (it starts in the
+/// copy-destination state either way, and the drain moves it by
+/// [`Hosted::ready`], not by who made it); one whose handle is released
+/// before the drain goes as any texture does ([`Hosted`]'s drop). Off with
+/// `LARP_MIPS_PRECREATE=0`. On this branch the earlier speculative
+/// [`Hosted::try_precreate`] in `landed`'s `Work::Change` is kept: it does
+/// not cache a transient failure, this authoritative call does.
+fn precreate(hosted: &Hosted, d: &Detiled) {
+    if d.upload.is_some() && precreate_on() {
+        let _ = hosted.texture(crate::texevents::Maker::Detile);
+    }
+}
+
+/// `LARP_MIPS_PRECREATE`: whether [`precreate`] makes textures (default on).
+fn precreate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_precreate(std::env::var("LARP_MIPS_PRECREATE").ok().as_deref());
+        if !on {
+            tracing::info!("mips: the handles' textures are made by the drain (LARP_MIPS_PRECREATE=0)");
+        }
+        on
+    })
+}
+
+/// On unless set to `0`, `off`, `false` or `no` (any case, spaces around).
+fn parse_precreate(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1803,7 +1837,17 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, parse_kept_cap, parse_precreate};
+
+    #[test]
+    fn precreate_is_on_unless_switched_off() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("anything")] {
+            assert!(parse_precreate(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", " False", "no"] {
+            assert!(!parse_precreate(Some(off)), "{off:?}");
+        }
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -2096,6 +2140,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // set, from the bytes where the layout puts them.
                 let mips = shape.layout().desc.mips;
                 let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+                precreate(hosted, &d);
                 let layout = shape.layout();
                 let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
                 let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2338,6 +2383,7 @@ fn run_detile(job: &Job) {
         return;
     }
     let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None, LOADED_BYTES, false);
+    precreate(&job.hosted, &d);
     let layout = job.shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
     let missing = (job.mips * slices) as usize - d.done.len().min((job.mips * slices) as usize);
