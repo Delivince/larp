@@ -111,6 +111,7 @@ pub mod rootsize;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+pub mod shaderbench;
 pub mod shader_replace;
 pub mod shader_warm;
 pub mod sharpen;
