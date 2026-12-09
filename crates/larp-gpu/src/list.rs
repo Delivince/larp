@@ -1901,6 +1901,7 @@ extern "system" fn resolve(
             });
             return;
         }
+        list.mark_graphics();
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -1991,6 +1992,7 @@ extern "system" fn clear_rtv(
         });
         return;
     }
+    list.mark_graphics();
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
@@ -2050,6 +2052,7 @@ extern "system" fn clear_dsv(
         });
         return;
     }
+    list.mark_graphics();
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
@@ -2147,6 +2150,11 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        // Occlusion queries (0, 1) are graphics commands (query.rs drops
+        // them on compute lists); a timestamp is not.
+        if kind <= crate::query::BINARY_OCCLUSION {
+            host.mark_graphics();
+        }
         crate::query::begin(host, heap, kind, index);
     }
 }
@@ -2154,6 +2162,9 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
+        if kind <= crate::query::BINARY_OCCLUSION {
+            host.mark_graphics();
+        }
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -2526,7 +2537,10 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| {
+            list.mark_graphics();
+            s.set_targets(list, &handles, depth)
+        });
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2538,6 +2552,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
+            list.mark_graphics();
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
@@ -2560,7 +2575,10 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            list.mark_graphics();
+            s.dispatch_mesh(list, x)
+        });
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2579,7 +2597,10 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            list.mark_graphics();
+            s.dispatch_mesh(list, x)
+        });
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2592,6 +2613,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
+            list.mark_graphics();
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }

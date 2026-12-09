@@ -73,6 +73,10 @@ use windows::Win32::Graphics::Direct3D12::{
 pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
+/// The third host queue (`LARP_PURE_ASYNC_COMPUTE=1`): a hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue that takes only submissions
+/// whose lists hold no graphics command at all (Wave 6C, `opts`).
+pub(crate) const PURE: usize = 2;
 
 /// The type of host queue [`COMPUTE`]. By default a second direct queue takes
 /// the host lists as they are made (all direct) and every resource state the
@@ -108,6 +112,32 @@ fn parse_async_compute_queue(value: Option<&str>) -> bool {
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "on" | "true" | "yes"
         )
+    })
+}
+
+/// `LARP_PURE_ASYNC_COMPUTE=1`: opt-in third hardware
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue for submissions that are
+/// provably free of graphics commands (every run holds no draw, mesh
+/// dispatch, clear, resolve, occlusion query or render-target set, and
+/// every run's list was made as a compute list). Default off: the
+/// contents of a title list are known only once it was recorded, and a
+/// graphics command on a compute list faults the device
+/// (`0x887A0001`), as submission 402286 showed for the older
+/// `LARP_ASYNC_COMPUTE_QUEUE` routing on the title queue's kind alone.
+fn parse_pure_async_compute(value: Option<&str>) -> bool {
+    parse_async_compute_queue(value)
+}
+
+pub(crate) fn pure_async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pure_async_compute(std::env::var("LARP_PURE_ASYNC_COMPUTE").ok().as_deref());
+        if on {
+            tracing::info!(
+                "host queues: pure async compute enabled (LARP_PURE_ASYNC_COMPUTE=1, third D3D12_COMMAND_LIST_TYPE_COMPUTE queue for graphics-free submissions)"
+            );
+        }
+        on
     })
 }
 
@@ -155,7 +185,11 @@ pub(crate) const fn other(queue: usize) -> usize {
 
 /// A host queue's name for the log.
 pub(crate) fn name(queue: usize) -> &'static str {
-    if queue == COMPUTE { "compute" } else { "graphics" }
+    match queue {
+        COMPUTE => "compute",
+        PURE => "pure",
+        _ => "graphics",
+    }
 }
 
 /// Why a host queue was told to wait for the other ([`waited`]): a value
@@ -500,7 +534,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_async_compute_queue, parse_one_queue};
+    use super::{parse_async_compute_queue, parse_one_queue, parse_pure_async_compute};
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -519,6 +553,17 @@ mod tests {
         }
         for on in ["1", " 1 ", "on", "TRUE", "yes"] {
             assert!(parse_async_compute_queue(Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn pure_async_compute_flag_is_opt_in() {
+        assert!(!parse_pure_async_compute(None));
+        for off in ["", "0", "off", "false", "no"] {
+            assert!(!parse_pure_async_compute(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "TRUE", "yes"] {
+            assert!(parse_pure_async_compute(Some(on)), "{on:?}");
         }
     }
 }
