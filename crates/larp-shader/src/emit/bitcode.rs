@@ -1874,11 +1874,18 @@ impl Module {
                     Op::Cmp(p, a, b) => {
                         let (lhs, rhs) = (eval_u32(m, *a), eval_u32(m, *b));
                         let ok = match *p {
+                            pred::EQ => lhs == rhs,
                             pred::IULT => lhs < rhs,
+                            pred::IULE => lhs <= rhs,
+                            pred::SLE => (lhs as i32) <= (rhs as i32),
                             pred::OLE => f32::from_bits(lhs) <= f32::from_bits(rhs),
+                            pred::ORD => !f32::from_bits(lhs).is_nan() && !f32::from_bits(rhs).is_nan(),
                             other => panic!("eval_i1: unexpected predicate {other}"),
                         };
                         u32::from(ok)
+                    }
+                    Op::Select(cond, t, f) => {
+                        if (eval_u32(m, *cond) & 1) != 0 { eval_u32(m, *t) } else { eval_u32(m, *f) }
                     }
                     Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.binary.f32" => {
                         assert_eq!(m.int_value(args[0]), Some(35), "eval_i1: unexpected binary opcode");
@@ -2007,13 +2014,20 @@ impl Module {
                         let (lhs, rhs) = (resolve(&env, *a), resolve(&env, *b));
                         let ok = match *p {
                             pred::IULT => lhs < rhs,
+                            pred::IULE => lhs <= rhs,
                             pred::SLT => (lhs as i32) < (rhs as i32),
+                            pred::SLE => (lhs as i32) <= (rhs as i32),
                             pred::EQ => lhs == rhs,
                             pred::NE => lhs != rhs,
                             pred::OLE => f32::from_bits(lhs) <= f32::from_bits(rhs),
+                            pred::ORD => !f32::from_bits(lhs).is_nan() && !f32::from_bits(rhs).is_nan(),
                             other => panic!("exec_ray_query_cfg: unexpected predicate {other}"),
                         };
                         Some(u32::from(ok))
+                    }
+                    Op::Select(cond, t, f) => {
+                        let pick = if (resolve(&env, *cond) & 1) != 0 { *t } else { *f };
+                        Some(resolve(&env, pick))
                     }
                     Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
                         "dx.op.createHandleFromBinding" | "dx.op.annotateHandle" => Some(0),
