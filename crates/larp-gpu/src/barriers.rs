@@ -378,9 +378,37 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// The non-copy side of [`around`]: [`transition_side`]'s narrowed
+/// sync/access for `layout`, except where a narrowed side cannot stand
+/// in an `around` pair. DEPTH_STENCIL_WRITE and DEPTH_STENCIL_READ keep
+/// the old full `(SYNC_ALL, ACCESS_COMMON)` pair: on real hardware the
+/// narrowed pair fails `Close()` (`0x80070057`, probed on RTX 5090) when
+/// the other side is a copy access, and `record_textures`' COMPUTE
+/// sanitizer maps the depth layouts to COMMON while the narrowed access
+/// would be stranded. The narrowing is only kept where the pair is
+/// legal as recorded on DIRECT and after the COMPUTE sanitize.
+fn around_side(layout: u32) -> (u32, u32) {
+    match layout {
+        LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ => (SYNC_ALL, ACCESS_COMMON),
+        _ => transition_side(layout),
+    }
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+///
+/// The non-copy side carries the narrowed sync/access that
+/// [`around_side`] gives `layout` (the same table the legacy title
+/// transitions record with): a texture left in RENDER_TARGET is waited on
+/// as `RENDER_TARGET`/`ACCESS_RENDER_TARGET`, not the full `ALL`/`COMMON`
+/// flush the old shape paid for behind every copyback and object send.
+/// `transition_side` falls back to `(SYNC_ALL, ACCESS_COMMON)` for COMMON,
+/// DISPLAYED, GENERIC_READ, DIRECT_GENERIC_READ and every unknown layout,
+/// and to `(SYNC_NONE, ACCESS_NO_ACCESS)` for UNDEFINED — exactly the pair
+/// this used before for those layouts. Depth layouts keep the old pair
+/// (see [`around_side`]). On COMPUTE lists
+/// [`record_textures`] sanitizes the DIRECT-only shading bits away.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
     let (to, used) = match access {
@@ -389,8 +417,9 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    // UNDEFINED holds no access, and is left and entered with no sync;
+    // that is `transition_side`'s UNDEFINED arm.
+    let (sync, held) = around_side(layout);
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -3102,6 +3131,122 @@ mod tests {
                 unsafe { l7.Barrier(&[group]) };
             });
             assert!(closed.is_ok(), "narrowed transition {from}->{to} must close on DIRECT: {:?}", closed.err());
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+    }
+
+    /// The narrowed `around()` pair (the copyback/object-send bracket
+    /// behind and ahead of the lists) must `Close()` on real hardware on
+    /// both list types: raw on DIRECT (where `record_textures` passes it
+    /// through), and through `record_textures`' COMPUTE sanitize on
+    /// COMPUTE (which remaps the DIRECT-only shading bits). The pair is
+    /// recorded exactly as `copyback`/`object_send` record it: there,
+    /// then (a copy-free) back shape, one list per pair access.
+    #[test]
+    fn around_pairs_narrow_and_close_on_hardware_direct_and_compute() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let Some(device) = hardware_device() else { return };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut value = 0u64;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut tex_opt: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex_opt,
+            )
+        }
+        .expect("tex");
+        let tex = tex_opt.expect("tex present");
+
+        // The narrowing itself: known layouts take `transition_side`'s
+        // sync/access on the held side; COMMON/GENERIC_READ/DISPLAYED and
+        // unknown layouts keep the old (ALL, COMMON), UNDEFINED keeps
+        // (NONE, NO_ACCESS). The copy side is untouched.
+        let known: [(u32, u32, u32); 6] = [
+            (LAYOUT_RENDER_TARGET, SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+            (LAYOUT_UNORDERED_ACCESS, SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS),
+            (LAYOUT_COPY_DEST, SYNC_COPY, ACCESS_COPY_DEST),
+            (LAYOUT_RESOLVE_DEST, SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+            (LAYOUT_RESOLVE_SOURCE, SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+            (LAYOUT_SHADING_RATE_SOURCE, SYNC_ALL_SHADING, ACCESS_SHADING_RATE_SOURCE),
+        ];
+        for (layout, sync, access) in known {
+            let p = around(&tex, WHOLE, layout, ACCESS_COPY_SOURCE);
+            assert_eq!(p[0].sync, [sync, SYNC_COPY], "layout {layout} there-sync");
+            assert_eq!(p[0].access, [access, ACCESS_COPY_SOURCE], "layout {layout} there-access");
+            assert_eq!(p[1].sync, [SYNC_COPY, sync], "layout {layout} back-sync");
+            assert_eq!(p[1].access, [ACCESS_COPY_SOURCE, access], "layout {layout} back-access");
+            assert_eq!(p[0].layout, [layout, LAYOUT_COPY_SOURCE]);
+            assert_eq!(p[1].layout, [LAYOUT_COPY_SOURCE, layout]);
+        }
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DISPLAYED, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DEPTH_STENCIL_READ, 999] {
+            let p = around(&tex, WHOLE, layout, ACCESS_COPY_SOURCE);
+            assert_eq!(p[0].sync, [SYNC_ALL, SYNC_COPY], "fallback layout {layout} there-sync");
+            assert_eq!(p[0].access, [ACCESS_COMMON, ACCESS_COPY_SOURCE], "fallback layout {layout} there-access");
+            assert_eq!(p[1].sync, [SYNC_COPY, SYNC_ALL], "fallback layout {layout} back-sync");
+            assert_eq!(p[1].access, [ACCESS_COPY_SOURCE, ACCESS_COMMON], "fallback layout {layout} back-access");
+        }
+        let p = around(&tex, WHOLE, LAYOUT_UNDEFINED, ACCESS_COPY_DEST);
+        assert_eq!(p[0].sync, [SYNC_NONE, SYNC_COPY]);
+        assert_eq!(p[0].access, [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]);
+        assert_eq!(p[1].sync, [SYNC_COPY, SYNC_NONE]);
+        assert_eq!(p[1].access, [ACCESS_COPY_DEST, ACCESS_NO_ACCESS]);
+
+        let held: [u32; 9] = [
+            LAYOUT_COMMON,
+            LAYOUT_GENERIC_READ,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_UNDEFINED,
+        ];
+        for list_type in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() })
+            }
+            .expect("queue");
+            for access in [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE] {
+                for layout in held {
+                    if layout == LAYOUT_COPY_SOURCE && access == ACCESS_COPY_SOURCE {
+                        continue; // `bracket` never brackets a layout that holds the access.
+                    }
+                    let pair = around(&tex, WHOLE, layout, access);
+                    let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                        let list: ID3D12GraphicsCommandList = l7.cast().unwrap();
+                        record_textures(&list, &pair);
+                    });
+                    assert!(
+                        closed.is_ok(),
+                        "around({}, access {access:#x}) must close on {:?}: {:?}",
+                        layout,
+                        list_type,
+                        closed.err()
+                    );
+                }
+            }
         }
         assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
     }
