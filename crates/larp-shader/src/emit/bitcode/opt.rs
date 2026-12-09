@@ -3175,7 +3175,8 @@ impl Module {
                 if finite_proven(V::Inst(idx as u32)) {
                     false
                 } else {
-                    src(*x) || !finite_proven(*x)
+                    let px = self.float_nonneg_info_cached(*x, 24, memo, visiting);
+                    src(*x) || !(px.no_nan && px.bound.is_some_and(|b| b <= 65504.0))
                 }
             }
             Op::Cast(_, x) => {
