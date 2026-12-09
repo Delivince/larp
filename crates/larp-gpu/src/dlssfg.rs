@@ -1389,6 +1389,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// A picture recorded into the swap chain's buffer whose `Present`
+    /// the title's thread left to [`pacer`] ([`Owed`]; `LARP_PACER_PRESENTS`).
+    owed: Owed,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1421,6 +1424,156 @@ fn wake_pacer() {
 }
 
 static WAITING: Condvar = Condvar::new();
+
+/// A present the title's thread owes: it records a picture's copy into the
+/// swap chain's current buffer and sends it, and leaves the swap chain's
+/// `Present`, which blocks while the swap chain holds its most frames, to
+/// [`pacer`]. The title's thread then goes on to its next frame's work at
+/// once, and the card is not left without it while that thread waits on
+/// the swap chain (measured on a 6 GB laptop card with frame generation
+/// on: the title's present 21.6 ms a frame, fps mean 22.5 -> 27.3; the
+/// upstream commit this rebases is larpcity/larp#4495 `d3f4f397`).
+/// A console engine's render thread hands its frame to a present thread
+/// so. Only on the graphics-queue path (`on_queue` none): with the
+/// present queue the pacer already presents in steady state, and the
+/// turn/staged machinery there stays as it is.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Owed {
+    /// Nothing owed.
+    None,
+    /// A picture is in the swap chain's current buffer, not yet presented:
+    /// whoever holds the lock may present it (in order, before any other
+    /// picture goes into a buffer). Carries the staged pair
+    /// ([`Presenting::show_from`]) the present still owes a copy for.
+    Recorded(Option<(ID3D12Resource, ID3D12Resource)>),
+    /// [`pacer`] presents it, with the lock let go: nothing else goes into
+    /// a buffer until it is done ([`settled`]).
+    Presenting,
+}
+
+/// Whether the pacer presents the title's frames for it
+/// (`LARP_PACER_PRESENTS`, opt-in: `1`/`on`/`true`/`yes`, anything else
+/// off; read here rather than in `perf_flags` so this change shares no
+/// lines with the heapfeed/shadow wave). Default off: the title's thread
+/// presents as before.
+pub(crate) fn pacer_presents() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PACER_PRESENTS")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
+thread_local! {
+    /// This thread is [`pacer`] (set at its start).
+    static PACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What a picture just recorded into the swap chain's buffer leaves owed:
+/// on the graphics-queue path with the opt-in on, [`pacer`] presents its
+/// own at once and the title's thread leaves its picture for the pacer;
+/// everywhere else the recorder presents now.
+fn owed_after_recording(pacing: bool, on_queue: bool, opted_in: bool, staged: Option<(ID3D12Resource, ID3D12Resource)>) -> Owed {
+    if pacing || on_queue || !opted_in {
+        Owed::None
+    } else {
+        Owed::Recorded(staged)
+    }
+}
+
+#[cfg(test)]
+fn owed_kind(owed: &Owed) -> &'static str {
+    match owed {
+        Owed::None => "none",
+        Owed::Recorded(_) => "recorded",
+        Owed::Presenting => "presenting",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_title_thread_leaves_its_present_owed() {
+    // Title thread, graphics path, opt-in on: owed to the pacer.
+    assert_eq!(owed_kind(&owed_after_recording(false, false, true, None)), "recorded");
+    // Opt-in off: the title's thread presents as before.
+    assert_eq!(owed_kind(&owed_after_recording(false, false, false, None)), "none");
+    // The pacer presents its own at once.
+    assert_eq!(owed_kind(&owed_after_recording(true, false, true, None)), "none");
+    // On the present queue the present stays synchronous, opt-in or not.
+    assert_eq!(owed_kind(&owed_after_recording(false, true, true, None)), "none");
+}
+
+#[cfg(test)]
+#[test]
+fn pacer_presents_parsing() {
+    fn on(v: Option<&str>) -> bool {
+        v.map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .unwrap_or(false)
+    }
+    assert!(!on(None));
+    for v in ["1", "on", "ON", " true ", "yes", "YES"] {
+        assert!(on(Some(v)), "{v:?}");
+    }
+    for v in ["0", "off", "no", "2", "", "pacer"] {
+        assert!(!on(Some(v)), "{v:?}");
+    }
+}
+
+/// Told when an owed present ([`Owed`]) is done.
+static OWED: Condvar = Condvar::new();
+
+/// The lock of [`PRESENTING`] once nothing is owed ([`Owed`]): an owed
+/// picture not yet taken by [`pacer`] is presented here, on the caller's
+/// thread, and one the pacer presents is waited for.
+fn settled(mut presenting: MutexGuard<'static, Option<Presenting>>) -> MutexGuard<'static, Option<Presenting>> {
+    loop {
+        match presenting.as_ref().map(|p| owed_kind(&p.owed)) {
+            Some("recorded") => {
+                let taken = presenting.as_mut().map(|p| std::mem::replace(&mut p.owed, Owed::Presenting));
+                if let Some(Owed::Recorded(staged)) = taken
+                    && let Some(p) = presenting.as_mut()
+                {
+                    present_to(&p.swap_chain, crate::host::host(), staged.as_ref());
+                    p.owed = Owed::None;
+                }
+            }
+            Some("presenting") => {
+                presenting = OWED.wait(presenting).unwrap_or_else(|e| e.into_inner());
+            }
+            _ => return presenting,
+        }
+    }
+}
+
+/// Presents our picture in `swap_chain`'s current buffer: the turn and
+/// the copy into the buffer first ([`Presenting::present`]'s steps), then
+/// the swap chain's `Present`. Counted by the thread that does: the
+/// title's or the pacer's. With no host (the run is ending) the turn and
+/// its copy are skipped and the present is made plain.
+fn present_to(swap_chain: &IDXGISwapChain3, host: Option<&Host>, staged: Option<(&ID3D12Resource, &ID3D12Resource)>) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    let turn = host.and_then(|host| {
+        crate::present_queue::get().map(|own| {
+            let turn = own.present();
+            match staged {
+                Some((buffer, staging)) => {
+                    turn.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
+                }
+                None => {
+                    turn.behind(host.graphics_queue());
+                }
+            }
+            turn
+        })
+    });
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    if let Some(turn) = turn {
+        turn.presented();
+    }
+    PRESENTED.fetch_add(1, Relaxed);
+}
 
 impl Drop for Presenting {
     fn drop(&mut self) {
@@ -1468,6 +1621,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            owed: Owed::None,
         })
     }
 
@@ -1605,6 +1759,15 @@ impl Presenting {
     /// fence's value behind the list that made them, and their set), on
     /// the present queue.
     fn show_from(&mut self, host: &Host, pictures: &Arc<Pictures>, shown: Shown, on_queue: Option<(u64, usize)>) {
+        // A picture owed and not yet taken by the pacer goes first, in
+        // order: the buffer this one goes into is the one after it.
+        // (The pacer presents what it owes with the lock let go, and the
+        // lock's holders here have waited for that: [`settled`].)
+        debug_assert_ne!(owed_kind(&self.owed), "presenting");
+        if matches!(self.owed, Owed::Recorded(_)) {
+            let Owed::Recorded(staged) = std::mem::replace(&mut self.owed, Owed::None) else { unreachable!() };
+            present_to(&self.swap_chain, Some(host), staged.as_ref());
+        }
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1698,7 +1861,18 @@ impl Presenting {
             }
         }
         if ran {
-            self.present(host, staged.as_ref().map(|staging| (&buffer, staging)));
+            let staged_pair = staged.as_ref().map(|staging| (buffer.clone(), staging.clone()));
+            self.owed = owed_after_recording(
+                PACING.with(std::cell::Cell::get),
+                self.on_queue.is_some(),
+                pacer_presents(),
+                staged_pair,
+            );
+            if self.owed == Owed::None {
+                self.present(host, staged.as_ref().map(|staging| (&buffer, staging)));
+            } else {
+                WAITING.notify_one();
+            }
         }
     }
 
@@ -1808,6 +1982,12 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
+                    // Presented here: the caller may present a frame of
+                    // its own next, as it is ([`present`]'s steps aside).
+                    if matches!(self.owed, Owed::Recorded(_)) {
+                        let Owed::Recorded(staged) = std::mem::replace(&mut self.owed, Owed::None) else { unreachable!() };
+                        present_to(&self.swap_chain, Some(host), staged.as_ref());
+                    }
                 }
             }
         }
@@ -2116,9 +2296,30 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
+        if refused_at_any_size(result) {
+            give_up(
+                Generator::Dlss,
+                format_args!("NGX would not make the feature ({})", result_text(result)),
+                || {
+                    to_try(
+                        Generator::Dlss,
+                        crate::dlss::model_folder().is_some(),
+                        dlssg_version,
+                    )
+                },
+            );
+        }
         return None;
     }
     Some(NgxFeature { handle: handle as usize, params: params as usize })
+}
+
+/// Whether NGX's `result` for making the frame generation feature says this
+/// system cannot run it at any size or format (`FeatureNotSupported`,
+/// `FeatureNotFound`): then it is given up for the run, where other refusals
+/// are kept for the pictures they were for, as other ones may be made.
+fn refused_at_any_size(result: u32) -> bool {
+    matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -2306,8 +2507,27 @@ fn to_try(
 #[cfg(test)]
 mod give_up_tests {
     use super::{
-        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up, to_try,
+        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
+        refused_at_any_size, result_text, to_try,
     };
+
+    #[test]
+    fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
+        for (result, name) in [
+            (0xBAD0_0001, "FeatureNotSupported"),
+            (0xBAD0_0004, "FeatureNotFound"),
+        ] {
+            assert!(refused_at_any_size(result), "{name}");
+            assert!(
+                result_text(result).contains(&format!("({name}: ")),
+                "{name}"
+            );
+        }
+        // A success, and refusals of a picture's size, format or memory.
+        for result in [0x1, 0xBAD0_0000, 0xBAD0_0005, 0xBAD0_000D, 0xBAD0_000E] {
+            assert!(!refused_at_any_size(result), "{}", result_text(result));
+        }
+    }
 
     #[test]
     fn a_generator_is_given_up_at_the_eighth_failure_in_a_row() {
@@ -2502,7 +2722,9 @@ pub(crate) fn present(
         // Off, and nothing of ours is left.
         return false;
     }
-    let mut presenting = held(&PRESENTING);
+    // Nothing owed from the last frame first ([`Owed`]): the pacer has
+    // presented it by now unless the swap chain holds it back.
+    let mut presenting = settled(held(&PRESENTING));
     let _zone = larp_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
@@ -2886,7 +3108,7 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = settled(held(&PRESENTING));
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -2927,12 +3149,30 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
+    PACING.with(|p| p.set(true));
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let fence_event = unsafe { CreateEventW(None, false, false, None) }.ok();
     let wake_event = pacer_wake_event();
     let mut presenting = held(&PRESENTING);
     loop {
+        // What the title's thread owes first: presented with the lock let
+        // go, so that thread can make its next frame's pictures meanwhile;
+        // no picture goes into a buffer until it is done ([`settled`]).
+        if let Some(p) = presenting.as_mut()
+            && matches!(p.owed, Owed::Recorded(_))
+        {
+            let Owed::Recorded(staged) = std::mem::replace(&mut p.owed, Owed::Presenting) else { unreachable!() };
+            let swap_chain = p.swap_chain.clone();
+            drop(presenting);
+            present_to(&swap_chain, Some(host), staged.as_ref());
+            presenting = held(&PRESENTING);
+            if let Some(p) = presenting.as_mut() {
+                p.owed = Owed::None;
+            }
+            OWED.notify_all();
+            continue;
+        }
         if let Some(p) = presenting.as_mut() {
             p.land();
         }
