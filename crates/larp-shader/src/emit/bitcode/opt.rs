@@ -2988,6 +2988,259 @@ impl Module {
         }
     }
 
+    /// `may_be_nonfinite` taint for the safe-fast legacy-mul fold
+    /// (`LARP_SHADER_SAFE_FAST_LEGACY_MUL=1`, Wave 7A): `true` when `v` may
+    /// carry `±Inf`/`NaN` produced inside the shader. Game data from
+    /// buffers/textures/cbuffers almost never carries `Inf`/`NaN` bits; the
+    /// values that create non-finite results in RDNA2 lighting shaders (the
+    /// `87df9971` lamp-fade shape `v_mul_legacy(0, v_rcp(x))`) are divisions
+    /// and transcendentals and arithmetic on them. A value is tainted when:
+    /// - it is a non-finite float constant (`Inf`/`NaN`);
+    /// - it is an `i32 -> f32` bitcast whose bits are not proven finite by
+    ///   [`Self::float_bits_info_cached`] (raw bits can smuggle `Inf`/`NaN`),
+    ///   or an `FpExt`/`FpTrunc` without a finite proof on the source;
+    /// - it is an `FDiv` (`Bin::UDiv` on floats), or a `Log`/`Exp`/`Rsqrt`/
+    ///   `Sqrt`/`Frc`/sin/cos/round unary without a Wave 6A finite proof
+    ///   ([`FloatNonNeg::finite`]), or any other float `Call` that is not a
+    ///   known load/sample/extract result and has no finite proof;
+    /// - any operand of `FAdd`/`FSub`/`FMul`/`FMad`, `Select`, `Phi`,
+    ///   `FRem`-class (`Bin::URem` on floats), `FNeg`-class casts, or
+    ///   `FAbs` is tainted. Propagation stops where either the result is
+    ///   proven finite ([`FloatNonNeg::finite`]), or a sanitizer applies:
+    ///   `Saturate` (maps `NaN` to `+0.0`, clamps to `[0,1]`) always
+    ///   sanitizes, and `FMin`/`FMax` against a finite non-`NaN` constant
+    ///   sanitizes only when the result is proven finite (an extreme
+    ///   `±Inf` operand still wins `maxNum`/`minNum`, so a bare clamp
+    ///   against a constant does not by itself stop an `Inf`).
+    /// Raw loads (`Op::Load`, `rawBufferLoad`/`texture*` results via
+    /// `Extract`), `UiToFp`/`SiToFp`, and finite constants are untainted by
+    /// assumption (the switch's contract). The least fixed point over the
+    /// whole module is computed by [`Self::may_be_nonfinite_taint`];
+    /// `memo`/`visiting` are the caller's Wave 6A caches, reused here for
+    /// the finite proofs so the answer agrees with the exact folds.
+    fn value_may_be_nonfinite(&self, v: V, taint: &[bool]) -> bool {
+        if let V::Const(c) = v {
+            return matches!(self.consts[c as usize].1, Const::Float(bits) if !f32::from_bits(bits).is_finite());
+        }
+        let V::Inst(i) = v else { return false };
+        let idx = i as usize;
+        if !matches!(self.types[self.insts[idx].ty.0 as usize], TypeDef::Float) {
+            return false;
+        }
+        taint[idx]
+    }
+
+    /// One-step taint source/propagation for instruction `idx` (see
+    /// [`Self::value_may_be_nonfinite`]). `src` reads an operand's current
+    /// taint; `finite_proven` wraps [`Self::float_nonneg_info_cached`].
+    /// Returns `true` only from a non-finite source or a tainted operand
+    /// that no finite proof or sanitizer stops.
+    fn inst_may_be_nonfinite_step(
+        &self,
+        idx: usize,
+        taint: &[bool],
+        memo: &mut Vec<Option<FloatNonNeg>>,
+        visiting: &mut Vec<bool>,
+    ) -> bool {
+        let src = |x: V| self.value_may_be_nonfinite(x, taint);
+        let mut finite_proven = |x: V| -> bool {
+            self.float_nonneg_info_cached(x, 24, memo, visiting).finite()
+        };
+        match &self.insts[idx].op {
+            // Integer->float conversions are always finite (Wave 6A bound).
+            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => false,
+            // Raw bits can smuggle Inf/NaN in; a proven-finite bit pattern
+            // (sign-clear/abs chain over a finite constant) stays clean.
+            Op::Cast(Cast::Bitcast, x) => {
+                if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Float) {
+                    src(*x)
+                } else if finite_proven(V::Inst(idx as u32)) {
+                    false
+                } else {
+                    // i32 -> f32 bitcast of unknown bits: taint source. A
+                    // constant's bits are exact (finite_proven above covers
+                    // them through float_nonneg_info_cached's bitcast arm).
+                    true
+                }
+            }
+            // Widening/narrowing preserves non-finiteness; a finite proof
+            // on the result (finite source) keeps it clean.
+            Op::Cast(Cast::FpExt | Cast::FpTrunc, x) => {
+                if finite_proven(V::Inst(idx as u32)) {
+                    false
+                } else {
+                    src(*x) || !finite_proven(*x)
+                }
+            }
+            Op::Cast(_, x) => src(*x),
+            // Loads and load/sample extracts carry game data, untainted by
+            // the switch's contract (see the fn doc on the taint entry).
+            Op::Load(_) => false,
+            Op::Extract(x, _) => {
+                let V::Inst(xi) = x else { return false };
+                match &self.insts[*xi as usize].op {
+                    Op::Call(f, _) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let is_load = name.starts_with("dx.op.rawBufferLoad.")
+                            || name.starts_with("dx.op.textureLoad.")
+                            || name.starts_with("dx.op.bufferLoad.")
+                            || name.starts_with("dx.op.sample.")
+                            || name.starts_with("dx.op.sampleCmp");
+                        if is_load {
+                            false
+                        } else {
+                            src(*x)
+                        }
+                    }
+                    _ => src(*x),
+                }
+            }
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
+                if finite_proven(V::Inst(idx as u32)) {
+                    false
+                } else {
+                    src(*a) || src(*b)
+                }
+            }
+            // FDiv (UDiv on floats): tainted unless Wave 6A proves the
+            // quotient finite (divisor normal constant, or finite divisor
+            // with a magnitude floor). FRem (URem on floats) cannot create
+            // Inf from finite operands but propagates NaN/Inf operands.
+            Op::Bin(Bin::UDiv, _, _) => !finite_proven(V::Inst(idx as u32)),
+            Op::Bin(Bin::URem, a, b) => {
+                if finite_proven(V::Inst(idx as u32)) {
+                    false
+                } else {
+                    src(*a) || src(*b)
+                }
+            }
+            Op::Bin(_, a, b) => src(*a) || src(*b),
+            Op::Select(_, a, b) => {
+                if finite_proven(V::Inst(idx as u32)) {
+                    false
+                } else {
+                    src(*a) || src(*b)
+                }
+            }
+            Op::Phi(incoming) => {
+                if finite_proven(V::Inst(idx as u32)) {
+                    false
+                } else {
+                    incoming.iter().any(|&(val, _)| src(val))
+                }
+            }
+            Op::Call(f, args) => {
+                if args.len() < 2 {
+                    return false;
+                }
+                let name = self.funcs[*f as usize].name.as_str();
+                let code = self.int_k(args[0]).map(|(_, c)| c);
+                // Sanitizer: Saturate maps NaN -> +0.0 and clamps to [0,1];
+                // its result is always finite (Wave 6A bound) regardless.
+                if name == "dx.op.unary.f32" && code == Some(7) {
+                    return false;
+                }
+                // FAbs propagates (Inf stays Inf, NaN stays NaN).
+                if name == "dx.op.unary.f32" && code == Some(6) {
+                    return finite_proven(V::Inst(idx as u32)) == false && src(args[1]);
+                }
+                // Loads/samples carry game data: clean by contract.
+                if name.starts_with("dx.op.rawBufferLoad.")
+                    || name.starts_with("dx.op.textureLoad.")
+                    || name.starts_with("dx.op.bufferLoad.")
+                    || name.starts_with("dx.op.sample.")
+                    || name.starts_with("dx.op.sampleCmp")
+                {
+                    return false;
+                }
+                // FMin/FMax against a finite non-NaN constant: sanitizes
+                // NaN but not an Inf extreme, so it stops taint only with a
+                // finite proof on the result (nested clamp / both finite).
+                if (name == "dx.op.binary.f32" && matches!(code, Some(35 | 36)))
+                    && args.len() >= 3
+                {
+                    let other_finite_const = [args[1], args[2]]
+                        .iter()
+                        .any(|&o| self.float_k(o).is_some_and(|k| k.is_finite()));
+                    if other_finite_const && finite_proven(V::Inst(idx as u32)) {
+                        return false;
+                    }
+                    return src(args[1]) || src(args[2]);
+                }
+                // FMad(a, b, c): propagates like FAdd/FMul.
+                if name == "dx.op.tertiary.f32" && code == Some(46) && args.len() >= 4 {
+                    if finite_proven(V::Inst(idx as u32)) {
+                        return false;
+                    }
+                    return src(args[1]) || src(args[2]) || src(args[3]);
+                }
+                // Transcendentals and divisions that can create Inf/NaN:
+                // tainted unless Wave 6A proves the result finite. Log(23),
+                // Exp(21), Rsqrt(25), Sqrt(24), Frc(22), Sin/Cos(12/13),
+                // Round(26..=29), and Legendre-style binary ops all land
+                // here; only a finite proof cleans them.
+                let is_math = matches!(
+                    (name, code),
+                    ("dx.op.unary.f32", Some(6 | 7 | 12 | 13 | 21..=29))
+                        | ("dx.op.binary.f32", Some(35 | 36 | 37..=45))
+                        | ("dx.op.tertiary.f32", Some(46))
+                );
+                if is_math {
+                    if finite_proven(V::Inst(idx as u32)) {
+                        return false;
+                    }
+                    return args[1..].iter().any(|&a| src(a)) || !finite_proven(V::Inst(idx as u32));
+                }
+                // legacyF16ToF32 widens a half Inf/NaN faithfully: clean
+                // only with a finite proof on the result.
+                if name == "dx.op.legacyF16ToF32" {
+                    return !finite_proven(V::Inst(idx as u32));
+                }
+                // Any other call returning a float without a finite proof:
+                // conservatively tainted unless every float operand is
+                // clean and the call is a known pure elementwise op. The
+                // load/sample prefixes above already returned clean, so
+                // reaching here means an unknown producer: taint it.
+                if matches!(self.types[self.insts[idx].ty.0 as usize], TypeDef::Float)
+                    && !finite_proven(V::Inst(idx as u32))
+                {
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Least fixed point of [`Self::inst_may_be_nonfinite_step`] over every
+    /// instruction, indexed like `insts`. Monotone (`false -> true` only),
+    /// so iteration from all-clean reaches the least fixed point; phi loops
+    /// settle because a cycle with no taint source never turns true.
+    fn may_be_nonfinite_taint(
+        &self,
+        memo: &mut Vec<Option<FloatNonNeg>>,
+        visiting: &mut Vec<bool>,
+    ) -> Vec<bool> {
+        let n = self.insts.len();
+        let mut taint = vec![false; n];
+        loop {
+            let mut changed = false;
+            for blk in &self.blocks {
+                for &i in blk.phis.iter().chain(&blk.body) {
+                    let idx = i as usize;
+                    if !taint[idx] && self.inst_may_be_nonfinite_step(idx, &taint, memo, visiting) {
+                        taint[idx] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        taint
+    }
+
     /// Folds a `v_mul_legacy_f32` zero-guard `select(z, +0.0, fmul(a, b))` to
     /// plain `fmul(a, b)` when every possible runtime input yields the exact
     /// same 32-bit IEEE-754 bit pattern under both FTZ=0 and FTZ=1 (including
@@ -3227,6 +3480,17 @@ impl Module {
         let mut repl: Vec<Option<V>> = vec![None; n];
         let mut reduced: Vec<(u32, V)> = Vec::new();
         const DEPTH: u32 = 24;
+        // Wave 7A safe-fast (`LARP_SHADER_SAFE_FAST_LEGACY_MUL=1`): fold a
+        // guard whose two factors are both `may_be_nonfinite`-taint-free
+        // (see `value_may_be_nonfinite`). Computed once here because every
+        // candidate reads it; off, this stays empty and the Wave 6A rules
+        // below are the whole story (byte-identical to before).
+        let safe_fast = crate::emit::safe_fast_legacy_mul();
+        let taint: Vec<bool> = if safe_fast {
+            self.may_be_nonfinite_taint(&mut memo, &mut visiting)
+        } else {
+            Vec::new()
+        };
 
         for (i, a, b, ca, cb, f) in candidates {
             if a == b {
@@ -3269,6 +3533,17 @@ impl Module {
                     // without unobserved -- see oracle test.
                     if exact || (pb.finite() && self.sign_of_zero_unobserved(i, &uses)) {
                         repl[i as usize] = Some(f);
+                    } else if safe_fast
+                        && !self.value_may_be_nonfinite(a, &taint)
+                        && !self.value_may_be_nonfinite(b, &taint)
+                    {
+                        // Wave 7A safe-fast single-factor: neither factor
+                        // can be Inf/NaN-injected inside the shader, so
+                        // `0 * Inf` cannot arise (asked side `a`, free
+                        // side `b`; both must be clean). The residual
+                        // `-0.0` vs `+0.0` sign difference is the switch's
+                        // accepted contract (own cache key, opt-in).
+                        repl[i as usize] = Some(f);
                     }
                 }
                 Some(c_b) => {
@@ -3290,6 +3565,21 @@ impl Module {
                     let unobs =
                         (pa.finite() || pb.finite()) && self.sign_of_zero_unobserved(i, &uses);
                     if unobs && pa.finite() && pb.finite() {
+                        repl[i as usize] = Some(f);
+                        continue;
+                    }
+                    // Wave 7A safe-fast two-factor: both factors
+                    // taint-free => fold outright. With exactly one
+                    // tainted factor the guard stays whole: dropping the
+                    // clean side's `== 0` test would lose the `+0.0`
+                    // answer for `tainted_inf * clean_zero` (NaN below),
+                    // and dropping the tainted side's test needs its
+                    // `nonzero` proof, which the 2->1 rules below already
+                    // apply soundly. No extra 2->1 is claimed here.
+                    if safe_fast
+                        && !self.value_may_be_nonfinite(a, &taint)
+                        && !self.value_may_be_nonfinite(b, &taint)
+                    {
                         repl[i as usize] = Some(f);
                         continue;
                     }
@@ -16915,6 +17205,154 @@ mod legacy_mul_fold_tests {
                 "FMax(sat_x, sat_x) must fold while FMax(unknown, unknown) stays"
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod safe_fast_legacy_mul_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    struct SafeFastGuard {
+        prev: Option<bool>,
+    }
+
+    impl SafeFastGuard {
+        fn set(on: bool) -> Self {
+            Self { prev: crate::emit::TEST_SAFE_FAST_LEGACY_MUL.replace(Some(on)) }
+        }
+    }
+
+    impl Drop for SafeFastGuard {
+        fn drop(&mut self) {
+            crate::emit::TEST_SAFE_FAST_LEGACY_MUL.set(self.prev);
+        }
+    }
+
+    fn emit_legacy_mul(s: &mut Shader, b: usize, a: V, b_val: V) -> V {
+        let zero = s.m.f32(0);
+        let m = s.m.bin(b, Bin::Mul, a, b_val);
+        let az = s.m.cmp(b, pred::OEQ, a, zero);
+        let bz = s.m.cmp(b, pred::OEQ, b_val, zero);
+        let z = s.m.bin(b, Bin::Or, az, bz);
+        s.m.select(b, z, zero, m)
+    }
+
+    fn count_selects(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count()
+    }
+
+    fn sink_f32(s: &mut Shader, b: usize, val: V) {
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let h = s.root_uav_handle(1);
+        let bits = s.m.cast(b, Cast::Bitcast, val, i32t);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[h, zero, undef, bits, undef, undef, undef, mask, four],
+        );
+    }
+
+    /// One raw `f32` buffer load (no bitcast): the uninfected raw operand.
+    fn load_f32(s: &mut Shader, b: usize, off_lane: u32) -> V {
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        let zero = s.m.i32(0);
+        let _ = off_lane;
+        let h = s.root_srv_handle(0);
+        let u = s.m.undef(i32t);
+        let m1 = s.m.i8(1);
+        let four = s.m.i32(4);
+        let ret = s.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, zero, u, m1, four]);
+        s.m.extract(b, r, 0)
+    }
+
+    /// One raw `i32` buffer load bitcast to `f32`: the tainted operand.
+    fn load_bitcast_f32(s: &mut Shader, b: usize) -> V {
+        let f32t = s.t.f32;
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let h = s.root_srv_handle(0);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(3);
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h, zero, undef, mask, four]);
+        let xi = s.m.extract(b, r, 0);
+        s.m.cast(b, Cast::Bitcast, xi, f32t)
+    }
+
+    fn run(kind: u8, safe_fast: bool) -> usize {
+        let _g = SafeFastGuard::set(safe_fast);
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let one = s.m.f32(1.0f32.to_bits());
+        let la = load_f32(&mut s, b, 0);
+        let lb = load_f32(&mut s, b, 1);
+        let yf = load_f32(&mut s, b, 2);
+        let bc = load_bitcast_f32(&mut s, b);
+        let rcp_y = s.m.bin(b, Bin::UDiv, one, yf);
+        let out = match kind {
+            // 0: legacy_mul(load, rcp(y)) -- tainted: guard must stay even safe-fast.
+            0 => emit_legacy_mul(&mut s, b, la, rcp_y),
+            // 1: legacy_mul(load, rcp(y) + 1.0) -- taint propagates through FAdd.
+            1 => {
+                let shifted = s.m.bin(b, Bin::Add, rcp_y, one);
+                emit_legacy_mul(&mut s, b, la, shifted)
+            }
+            // 2: legacy_mul(load, bitcast(raw)) -- tainted: guard must stay.
+            2 => emit_legacy_mul(&mut s, b, la, bc),
+            // 3: legacy_mul(load_a, load_b) -- raw loads: folds only safe-fast.
+            3 => emit_legacy_mul(&mut s, b, la, lb),
+            // 4: legacy_mul(load_a + c, saturate(rcp(y))) -- saturate sanitizes.
+            4 => {
+                let shifted_a = s.m.bin(b, Bin::Add, la, one);
+                let sat_rcp = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[rcp_y]);
+                emit_legacy_mul(&mut s, b, shifted_a, sat_rcp)
+            }
+            // 5: legacy_mul(saturate(rcp(y)), load_b) -- mirrored sanitize.
+            5 => {
+                let sat_rcp = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[rcp_y]);
+                emit_legacy_mul(&mut s, b, sat_rcp, lb)
+            }
+            // 6: legacy_mul(rcp(y), load_a) -- tainted on the asked side.
+            6 => emit_legacy_mul(&mut s, b, rcp_y, la),
+            // 7: two-factor guard stays 2->1-reducible by Wave 6A when the
+            // tainted side is nonzero-proven via saturate... (sanitize + folds fully)
+            _ => emit_legacy_mul(&mut s, b, la, lb),
+        };
+        sink_f32(&mut s, b, out);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        count_selects(&s.m)
+    }
+
+    #[test]
+    fn safe_fast_keeps_rcp_tainted_guards_and_folds_raw_loads() {
+        // Tainted shapes keep their guard under SAFE_FAST (the 87df9971 lamp pattern).
+        assert_eq!(run(0, true), 1, "legacy_mul(load, rcp) must keep guard (safe-fast)");
+        assert_eq!(run(1, true), 1, "legacy_mul(load, rcp+1) must keep guard (safe-fast)");
+        assert_eq!(run(2, true), 1, "legacy_mul(load, bitcast) must keep guard (safe-fast)");
+        assert_eq!(run(6, true), 1, "legacy_mul(rcp, load) must keep guard (safe-fast)");
+        // Raw loads and saturated-rcp fold only under SAFE_FAST.
+        assert_eq!(run(3, true), 0, "legacy_mul(load, load) must fold (safe-fast)");
+        assert_eq!(run(4, true), 0, "legacy_mul(load+c, saturate(rcp)) must fold (safe-fast)");
+        assert_eq!(run(5, true), 0, "legacy_mul(saturate(rcp), load) must fold (safe-fast)");
+        assert_eq!(run(3, false), 1, "legacy_mul(load, load) must keep guard (safe-fast off)");
+        assert_eq!(run(4, false), 1, "legacy_mul(load+c, saturate(rcp)) keeps guard with safe-fast off (sign observed)");
     }
 }
 

@@ -606,9 +606,11 @@ mod tests {
         unsafe { rb.Map(0, None, Some(&mut mapped)).expect("map read-back") };
 
         let fast = std::env::var_os("LARP_SHADER_FAST_LEGACY_MUL").is_some_and(|v| v == "1");
+        let safe_fast = std::env::var_os("LARP_SHADER_SAFE_FAST_LEGACY_MUL").is_some_and(|v| v == "1");
         eprintln!(
-            "BENCHOUT header freq_hz={freq} fast_legacy_mul={} shaders={} warmup={WARMUP} measured={measured_n} grid_heavy=256x64x1",
+            "BENCHOUT header freq_hz={freq} fast_legacy_mul={} safe_fast_legacy_mul={} shaders={} warmup={WARMUP} measured={measured_n} grid_heavy=256x64x1",
             if fast { 1 } else { 0 },
+            if safe_fast { 1 } else { 0 },
             entries.len()
         );
         // Wave 6E: sample board power (nvidia-smi) around each shader's

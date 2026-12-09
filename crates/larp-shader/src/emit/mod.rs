@@ -292,6 +292,7 @@ pub fn shader_opt() -> u32 {
 thread_local! {
     pub(crate) static TEST_OPT_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static TEST_FAST_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_SAFE_FAST_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Layer A DXIL optimizations (`LARP_SHADER_OPT_V2=0` disables; enabled by default).
@@ -346,6 +347,25 @@ pub(crate) fn fast_legacy_mul() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_SHADER_FAST_LEGACY_MUL").is_some_and(|v| v == "1"))
+}
+
+/// Opt-in safe-fast `v_mul_legacy_f32` guard folding (`LARP_SHADER_SAFE_FAST_LEGACY_MUL=1`):
+/// in `bitcode::opt::Module::simplify_legacy_mul`, a zero guard whose two
+/// factors both prove `may_be_nonfinite`-free (no `Inf`/`NaN` source in
+/// their producer chains: no unproven `FDiv`/`Rcp`, `Rsqrt`, `Log`, `Exp`,
+/// raw `bitcast`, or non-finite constant) folds to the plain IEEE product.
+/// A guard with any tainted factor keeps its exact legacy form, so the
+/// `0 × Inf` lamp-fade shape (`v_mul_legacy(0, v_rcp(x))`) is preserved.
+/// Part of the translation: the switch is in `crate::SWITCHES`, so the
+/// shader cache keys on it. Off by default; with it off the guard folding
+/// is byte-identical to the Wave 6A rules.
+pub(crate) fn safe_fast_legacy_mul() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SAFE_FAST_LEGACY_MUL.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SHADER_SAFE_FAST_LEGACY_MUL").is_some_and(|v| v == "1"))
 }
 
 /// `LARP_SHADER_OPT`'s value; every default pass when it is unset or
