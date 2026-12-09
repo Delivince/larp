@@ -9291,7 +9291,10 @@ impl<'a> Lower<'a> {
             let mut raw = Vec::new();
             if super::opt_v2_bit(super::OPT_V2_LOWER_VEC_LOADS) {
                 let small = !self.through_tables(src, false);
-                for x in self.load_raw_dwords(h, addr, count, shift.map(|s| (s, small))) {
+                // Wave 6D: a `view_shift` result is proved `<= M` by how
+                // `listed_shift`/`shift_at` build it (see
+                // [`Self::shifted_bounded_proven`]).
+                for x in self.load_raw_dwords_proven(h, addr, count, shift.map(|s| (s, small)), true) {
                     raw.push((x, zero));
                 }
             } else {
@@ -9358,8 +9361,10 @@ impl<'a> Lower<'a> {
             let shift = self.view_shift(src)?;
             if super::opt_v2_bit(super::OPT_V2_LOWER_VEC_LOADS) {
                 let small = !self.through_tables(src, false);
+                // Wave 6D: proved shift (see the `load_raw_dwords_proven`
+                // call above).
                 for (k, x) in self
-                    .load_raw_dwords(h, addr, count, shift.map(|s| (s, small)))
+                    .load_raw_dwords_proven(h, addr, count, shift.map(|s| (s, small)), true)
                     .into_iter()
                     .enumerate()
                 {
@@ -10738,11 +10743,22 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
         let a = self.s.m.bin(c, Bin::And, a, whole);
-        let byte = self.s.m.bin(c, Bin::Add, at, a);
+        // Wave 6D (Patch B): `at` is a `table_constants` base — 0, or an
+        // in-heap offset `< CONSTANTS_REACH = 0x7fff_0000` ([`Self::in_heap`]
+        // select; see `const_placed_span_safe`) — so `at <= M` here by
+        // construction and the coordinate can take the saturating form
+        // `UMin(a, M - at) + at` ([`Self::constants_bounded`]), whose
+        // result is `<= M` and needs no second clamp in `op_inner`.
+        // Bit-exact against the former `UMin(at + a, M)` whenever
+        // `at + a` does not wrap `u32` (the only divergence is the wrap
+        // band, where the saturating form stays past every host buffer
+        // instead of landing back at a low in-buffer byte — the same
+        // strengthening Wave 5A made for `shifted_bounded`).
+        let byte = self.constants_bounded(at, a);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8((1u8 << n) - 1);
         let align = self.s.m.i32(4);
-        self.s.op(
+        self.s.op_unclamped(
             c,
             "rawBufferLoad.f32",
             Attr::ReadOnly,
@@ -10752,10 +10768,46 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// The raw byte offset `at + a` clamped to `M = 0x7fff_ffc0` in
+    /// saturating form (Wave 6D, Patch B): `UMin(a, M - at) + at`, for a
+    /// `table_constants` base `at` proved `<= M` by construction (0, or an
+    /// in-heap offset below `CONSTANTS_REACH`; the `Direct` root-SRV case
+    /// returns the constant 0). The result is `<= M` for every `a`, so a
+    /// raw access at it needs no second clamp in `op_inner` — the caller
+    /// issues it `op_unclamped`. Bit-exact against `UMin(at + a, M)` (with
+    /// wrapping `u32` addition) for every `a` with `at + a < 2^32`; in
+    /// the wrap band it saturates at `M` where the plain sum would wrap
+    /// to a low byte (pinned by
+    /// `constants_bounded_matches_clamped_add_for_all_edges`).
+    /// Generalises `constants_row`'s row bound: there `a` was the constant
+    /// `row << 4 <= 0xffc0`, small enough that `at + a <= M` outright.
+    fn constants_bounded(&mut self, at: V, a: V) -> V {
+        let c = self.cur;
+        let last = self.s.m.i32(0x7fff_ffc0);
+        let i32t = self.s.t.i32;
+        let bound = self.s.m.bin(c, Bin::Sub, last, at);
+        let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, bound]);
+        self.s.m.bin(c, Bin::Add, clamped, at)
+    }
+
     /// Loads `count` consecutive dwords from raw buffer `h` starting at `base`
     /// (with optional view `shift` applied per chunk via [`Self::shifted_raw`])
     /// using up-to-4-dword `rawBufferLoad.f32` calls.
     fn load_raw_dwords(&mut self, h: V, base: V, count: u32, shift: Option<(V, bool)>) -> Vec<V> {
+        self.load_raw_dwords_proven(h, base, count, shift, false)
+    }
+
+    /// [`Self::load_raw_dwords`] with the caller's `shift <= M` proof for
+    /// the non-small path (Wave 6D, Patch A; see
+    /// [`Self::shifted_bounded_proven`]).
+    fn load_raw_dwords_proven(
+        &mut self,
+        h: V,
+        base: V,
+        count: u32,
+        shift: Option<(V, bool)>,
+        proved: bool,
+    ) -> Vec<V> {
         let c = self.cur;
         let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
@@ -10769,7 +10821,7 @@ impl<'a> Lower<'a> {
             };
             let mut bounded = false;
             if let Some((sh, small)) = shift {
-                a = self.shifted_raw(a, sh, small);
+                a = self.shifted_raw_proven(a, sh, small, proved);
                 // The non-small path ([`Self::shifted_bounded`]) bounds `a`
                 // to `<= 0x7fff_ffc0` by construction; the small path keeps
                 // the clamped access as a backstop.
@@ -11109,10 +11161,42 @@ impl<'a> Lower<'a> {
     /// construction for every input, so a raw access at it needs no
     /// second clamp in `op_inner`.
     fn shifted_bounded(&mut self, off: V, shift: V) -> V {
+        self.shifted_capped(off, shift, false)
+    }
+
+    /// [`Self::shifted_bounded`] when the caller has already proved
+    /// `shift <= 0x7fff_ffc0` from how `shift` was built (Wave 6D):
+    /// `UMin(off, M - shift) + shift`, without the saturating
+    /// `UMin(shift, M)` the general form needs for arbitrary shifts.
+    /// Bit-exact against [`Self::shifted_bounded`] (and against the former
+    /// double clamp `UMin(UMin(off, M) + shift, M)`) for every `off` and
+    /// every proved `shift <= M`: the capped sum `min(off, M) + shift`
+    /// never wraps `u32` there, and both forms split at `M - shift`.
+    /// The `<= M` proof is the caller's to carry (see
+    /// [`Self::listed_shift`]: the packed arm is `<= 12` by construction
+    /// and the heap arm is an in-heap offset below `CONSTANTS_REACH` by
+    /// the host contract Wave 5A already relies on; a `shift_at` load is
+    /// `0 | 4 | 8 | 12` per `SLOT_SHIFTS`). Never call this with an
+    /// unproved shift: past `M`, `M - shift` wraps and the sum can land
+    /// back inside a buffer (the test
+    /// `shifted_proven_matches_double_clamp_for_all_edges` pins the
+    /// in-contract identity; the general form saturates instead).
+    fn shifted_bounded_proven(&mut self, off: V, shift: V) -> V {
+        self.shifted_capped(off, shift, true)
+    }
+
+    /// `UMin(off, M - sc) + sc` with `sc = UMin(shift, M)`, or with
+    /// `sc = shift` itself when `proved` says `shift <= M` already
+    /// ([`Self::shifted_bounded_proven`]).
+    fn shifted_capped(&mut self, off: V, shift: V, proved: bool) -> V {
         let c = self.cur;
         let last = self.s.m.i32(0x7fff_ffc0);
         let i32t = self.s.t.i32;
-        let sc = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, last]);
+        let sc = if proved {
+            shift
+        } else {
+            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, last])
+        };
         let bound = self.s.m.bin(c, Bin::Sub, last, sc);
         let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, bound]);
         self.s.m.bin(c, Bin::Add, clamped, sc)
@@ -11135,6 +11219,16 @@ impl<'a> Lower<'a> {
     /// with `nuw nsw`. Otherwise `shift` may include a heap offset (`through_tables`),
     /// so `clamped` uses `0x7FFF_FFC0` and plain `Add`.
     fn shifted_raw(&mut self, off: V, shift: V, small_shift: bool) -> V {
+        self.shifted_raw_proven(off, shift, small_shift, false)
+    }
+
+    /// [`Self::shifted_raw`] with the caller's `shift <= M` proof threaded
+    /// through (Wave 6D, Patch A): on the non-small path the proved shift
+    /// skips the saturating `UMin(shift, M)` ([`Self::shifted_bounded_proven`]);
+    /// every other path is unchanged, including the `OPT_V2_LOWER_SHIFTED_RAW`
+    /// off fallback to [`Self::shifted`] (which still caps an unproved shift
+    /// and folds a proved one away in `opt.rs` exactly as before).
+    fn shifted_raw_proven(&mut self, off: V, shift: V, small_shift: bool, proved: bool) -> V {
         if !super::opt_v2_bit(super::OPT_V2_LOWER_SHIFTED_RAW) {
             return self.shifted(off, shift);
         }
@@ -11159,7 +11253,17 @@ impl<'a> Lower<'a> {
             // by construction, bit-exact against the former double
             // clamp, so the access clamp is the identity. Callers on
             // this path issue the access unclamped ([`Self::s_op_raw`]).
-            self.shifted_bounded(off, shift)
+            // Wave 6D: when the caller proved `shift <= M` from how the
+            // shift was built ([`Self::listed_shift`]), the saturating
+            // `UMin(shift, M)` is the identity and is skipped
+            // ([`Self::shifted_bounded_proven`]); `opt.rs` could never
+            // fold it because `int_info` joins the select arms to
+            // `u32::MAX`.
+            if proved {
+                self.shifted_bounded_proven(off, shift)
+            } else {
+                self.shifted_bounded(off, shift)
+            }
         }
     }
 
@@ -15621,7 +15725,25 @@ impl<'a> Lower<'a> {
                     {
                         let whole = self.s.m.i32(!3);
                         let a = self.s.m.bin(c, Bin::And, byte, whole);
-                        let addr = self.s.m.bin(c, Bin::Add, at, a);
+                        // Wave 6D (Patch B): `at` is a table-constants base
+                        // (`<= M` by construction, see
+                        // [`Self::constants_bounded`]), so the saturating
+                        // coordinate is already `<= M` and the chunk loads
+                        // need no clamp. `load_raw_dwords` keeps its
+                        // clamped `op` for the `+ 4k` chunk offsets past
+                        // the first chunk, which `opt.rs` folds away
+                        // exactly when `byte` was proved in span
+                        // (`const_placed_span_safe` above): the bound
+                        // `M - at` already accounts for the whole span
+                        // width only through `a`; later chunks add at
+                        // most `4 * (count - 1) <= 12` past `addr`, and the
+                        // span proof capped `byte`'s end at
+                        // `0x7fff_ffc0 - at`, so chunk coordinates stay
+                        // `<= M` under that proof — the clamped access on
+                        // later chunks is the identity there and is
+                        // folded; without the proof this path is not
+                        // taken at all.
+                        let addr = self.constants_bounded(at, a);
                         for (k, x) in self.load_raw_dwords(h, addr, count, None).into_iter().enumerate() {
                             self.write(inst, Reg::V(reg + k as u8), x, guard);
                         }
@@ -15690,7 +15812,11 @@ impl<'a> Lower<'a> {
             && let Some(shift) = self.view_shift(src)?
         {
             let small = !self.through_tables(src, false);
-            off = self.shifted_raw(off, shift, small);
+            // Wave 6D: a `view_shift` result is proved `<= M` by how
+            // `listed_shift`/`shift_at` build it (see
+            // [`Self::shifted_bounded_proven`]); on the small path the
+            // proof is unused (the fixed `M - 12` form stands).
+            off = self.shifted_raw_proven(off, shift, small, true);
             off_bounded = !small;
         }
         if let Some((bits, signed)) = narrow {
@@ -17444,6 +17570,78 @@ mod rcp_tests {
         assert_eq!(bounded(0x7fff_ffb8, 4), 0x7fff_ffbc);
         assert_eq!(bounded(0x7fff_ffc0, 0), 0x7fff_ffc0);
         assert_eq!(bounded(0xffff_ffff, 12), M);
+    }
+
+    /// Wave 6D (Patch A): the proved form `UMin(off, M - s) + s`
+    /// ([`Lower::shifted_bounded_proven`]) is bit-exact against both the
+    /// Wave 5A capped form and the former double clamp for every offset
+    /// and every proved `s <= M` (packed shifts `<= 12`, `SLOT_SHIFTS`
+    /// values, in-heap offsets below `CONSTANTS_REACH`). The capped sum
+    /// `min(off, M) + s <= 2M < 2^32` never wraps in that domain, so the
+    /// two forms meet at `M - s` everywhere; outside it (`s > M`) the
+    /// proved form is undefined behaviour by contract and must never be
+    /// emitted — the general form ([`Lower::shifted_bounded`]) saturates
+    /// there instead (asserted in
+    /// `shifted_bounded_matches_double_clamp_for_all_edges`).
+    #[test]
+    fn shifted_proven_matches_double_clamp_for_all_edges() {
+        const M: u32 = 0x7fff_ffc0;
+        let proven = |off: u32, s: u32| off.min(M - s).wrapping_add(s);
+        let double_clamp = |off: u32, s: u32| off.min(M).wrapping_add(s).min(M);
+        let offsets = [
+            0u32, 1, 4, 0xffbc, 0xffc0, 0xffc1, 0x1000, 0x7fff_0000, 0x7fff_ffb0, 0x7fff_ffb4,
+            0x7fff_ffb8, 0x7fff_ffb9, 0x7fff_ffbb, 0x7fff_ffbc, 0x7fff_ffc0, 0x7fff_ffc1,
+            0x8000_0000, 0xffff_0000, 0xffff_ff00, 0xffff_fff0, 0xffff_fffc, 0xffff_ffff,
+        ];
+        let proved_shifts = [
+            0u32, 4, 8, 12, 16, 48, 0x100, 0x1000, 0x7fff_0000, 0x1fff_fff0, 0x7fff_ffc0,
+        ];
+        for &s in &proved_shifts {
+            assert!(s <= M, "test shifts must stay in the proved domain");
+            for &off in &offsets {
+                assert_eq!(proven(off, s), double_clamp(off, s), "off={off:#010x} shift={s:#010x}");
+                assert!(proven(off, s) <= M, "must stay clamped: off={off:#010x} shift={s:#010x}");
+            }
+        }
+        // The tight band the fixed `M - 12` small form gets wrong.
+        assert_eq!(proven(0x7fff_ffb8, 4), 0x7fff_ffbc);
+        assert_eq!(proven(0x7fff_ffc0, 0), 0x7fff_ffc0);
+        assert_eq!(proven(0xffff_ffff, 12), M);
+    }
+
+    /// Wave 6D (Patch B): the saturating table-constants coordinate
+    /// `UMin(a, M - at) + at` ([`Lower::constants_bounded`]) is bit-exact
+    /// against the clamped wrapping add `UMin(at + a, M)` for every `a`
+    /// that does not wrap `u32` against a proved base `at <= M` (0, or an
+    /// in-heap offset below `CONSTANTS_REACH`), and saturates at `M` in
+    /// the wrap band where the plain sum would land back at a low byte.
+    #[test]
+    fn constants_bounded_matches_clamped_add_for_all_edges() {
+        const M: u32 = 0x7fff_ffc0;
+        let bounded = |at: u32, a: u32| at.wrapping_add(a.min(M - at));
+        let clamped_add = |at: u32, a: u32| at.wrapping_add(a).min(M);
+        let bases = [0u32, 16, 0x1000, 0x7fff_0000, 0x7fff_ffc0];
+        let offs = [
+            0u32, 1, 4, 0xffbc, 0xffc0, 0x1000, 0x7fff_0000, 0x7fff_ffb0, 0x7fff_ffbc,
+            0x7fff_ffc0, 0x7fff_ffc1, 0x8000_0000, 0xffff_ffff,
+        ];
+        for &at in &bases {
+            assert!(at <= M);
+            for &a in &offs {
+                if (at as u64) + (a as u64) < (1u64 << 32) {
+                    assert_eq!(bounded(at, a), clamped_add(at, a), "at={at:#010x} a={a:#010x}");
+                } else {
+                    // Wrap band: saturating form stays past every buffer.
+                    assert_eq!(bounded(at, a), M, "saturates: at={at:#010x} a={a:#010x}");
+                }
+                assert!(bounded(at, a) <= M, "must stay clamped: at={at:#010x} a={a:#010x}");
+            }
+        }
+        // In-contract spot checks (the `constants_row` small-`a` case and
+        // a computed offset just past the base's reach).
+        assert_eq!(bounded(0x7fff_0000, 0xffc0), 0x7fff_ffc0);
+        assert_eq!(bounded(0x7fff_0000, 0xffc4), M);
+        assert_eq!(bounded(0, 0xffff_ffff), M);
     }
 }
 
