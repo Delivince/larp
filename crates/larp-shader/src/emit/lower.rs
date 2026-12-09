@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, bin_flags, pred};
+use super::bitcode::{Attr, Bin, Cast, Rmw, Term, Ty, V, bin_flags, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -9301,20 +9301,31 @@ impl<'a> Lower<'a> {
                     let b = self.cur;
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(b, Bin::Add, addr, off);
-                    let a = match shift {
-                        Some(shift) => self.shifted(a, shift),
-                        None => a,
+                    let (a, bounded) = match shift {
+                        Some(shift) => (self.shifted(a, shift), true),
+                        None => (a, false),
                     };
                     let mask = self.s.m.i8((1u8 << n) - 1);
                     let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                    let r = self.s.op(
-                        b,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, a, u, mask, al],
-                    );
+                    let r = if bounded {
+                        // `a` is [`Self::shifted_bounded`] output: `<= M`.
+                        self.s_op_raw(
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, a, u, mask, al],
+                        )
+                    } else {
+                        self.s.op(
+                            b,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, a, u, mask, al],
+                        )
+                    };
                     for j in 0..n {
                         let x = self.s.m.extract(b, r, j);
                         let x = self.as_int(x);
@@ -9360,20 +9371,30 @@ impl<'a> Lower<'a> {
                     let n = (count - k).min(4);
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    let a = match shift {
-                        Some(shift) => self.shifted(a, shift),
-                        None => a,
+                    let (a, bounded) = match shift {
+                        Some(shift) => (self.shifted(a, shift), true),
+                        None => (a, false),
                     };
                     let mask = self.s.m.i8((1u8 << n) - 1);
                     let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                    let r = self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, a, u, mask, al],
-                    );
+                    let r = if bounded {
+                        self.s_op_raw(
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, a, u, mask, al],
+                        )
+                    } else {
+                        self.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, a, u, mask, al],
+                        )
+                    };
                     for j in 0..n {
                         let x = self.s.m.extract(c, r, j);
                         let x = self.as_int(x);
@@ -9833,21 +9854,32 @@ impl<'a> Lower<'a> {
     // (it is for raw views and the descriptors code builds), elements of 4
     // bytes or more as dword-aligned. Normalized codes of up to 16 bits give
     // the nearest float ([`Self::norm_quotient`]), not the host's quotient.
-    fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
+    fn format_load(&mut self, h: V, off: V, format: u8, channels: u32, bounded: bool) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
             let mask = l.s.m.i8((1u8 << n) - 1);
-            let r = l.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                l.s.t.res_ret,
-                139,
-                &[h, at, u, mask, align],
-            );
+            // `at` is `off` or `off & !3`: bounded whenever `off` is.
+            let r = if bounded {
+                l.s_op_raw(
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    l.s.t.res_ret,
+                    139,
+                    &[h, at, u, mask, align],
+                )
+            } else {
+                l.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    l.s.t.res_ret,
+                    139,
+                    &[h, at, u, mask, align],
+                )
+            };
             (0..n)
                 .map(|k| {
                     let x = l.s.m.extract(c, r, k);
@@ -10735,18 +10767,33 @@ impl<'a> Lower<'a> {
                 let off = self.s.m.i32(4 * base_k);
                 self.s.m.bin(c, Bin::Add, base, off)
             };
+            let mut bounded = false;
             if let Some((sh, small)) = shift {
                 a = self.shifted_raw(a, sh, small);
+                // The non-small path ([`Self::shifted_bounded`]) bounds `a`
+                // to `<= 0x7fff_ffc0` by construction; the small path keeps
+                // the clamped access as a backstop.
+                bounded = !small;
             }
             let mask = self.s.m.i8((1u8 << chunk) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                139,
-                &[h, a, iu, mask, align],
-            );
+            let r = if bounded {
+                self.s_op_raw(
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, iu, mask, align],
+                )
+            } else {
+                self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, iu, mask, align],
+                )
+            };
             for j in 0..chunk {
                 let x = self.s.m.extract(c, r, j);
                 out.push(self.as_int(x));
@@ -11035,19 +11082,50 @@ impl<'a> Lower<'a> {
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
-    /// early, in the current block: `UMin(off, 0x7fff_ffc0) + shift`.
-    /// Because every raw-view shift is bounded by `CONSTANTS_REACH = 0x7fff_0000`
-    /// (`<= 0x8000_003f`), clamping `off` to `M = 0x7fff_ffc0` before the add
-    /// can never wrap past `u32::MAX` (even with narrow `+4` or BVH `+48`
-    /// follow-ups), and under the subsequent `UMin(..., M)` on the raw buffer
-    /// access it is bit-exact for all `2^32` offsets while avoiding `icmp + select`
-    /// (and `opt.rs` folds the inner `UMin` away whenever `max_u32(off) <= M`).
+    /// early, in the current block, already bounded to `<= M = 0x7fff_ffc0`
+    /// so the `UMin(..., M)` `op_inner` would add on the access is the
+    /// identity and the access may use [`Self::s_op_raw`] /
+    /// `op_unclamped` instead:
+    /// `UMin(off, M - min(shift, M)) + min(shift, M)`.
+    /// Bit-exact against the former `UMin(UMin(off, M) + shift, M)` chain
+    /// for every `off` and every `shift <= M` (the host contract bounds
+    /// every raw-view shift by `CONSTANTS_REACH = 0x7fff_0000`): if
+    /// `off <= M - shift` both forms give `off + shift`; otherwise both
+    /// saturate at `M`. The sum never exceeds `M`, so it never wraps
+    /// `u32` (even with narrow `+4` or BVH `+48` follow-ups on `off`
+    /// already folded in). For `shift > M` — outside the contract, where
+    /// the former chain could wrap to a low in-buffer byte — the capped
+    /// form saturates at `M`, past every host buffer. `opt.rs` folds
+    /// `UMin(shift, M)` away whenever it proves `shift <= M` (the
+    /// `SLOT_SHIFTS` / packed-shift values) and the inner `UMin` away
+    /// whenever it proves `off <= M - shift`.
     fn shifted(&mut self, off: V, shift: V) -> V {
+        self.shifted_bounded(off, shift)
+    }
+
+    /// [`Self::shifted`] with the single-clamp construction factored out
+    /// (Wave 5A): `sc = UMin(shift, M)`, `bound = M - sc` (never wraps:
+    /// `sc <= M`), `UMin(off, bound) + sc`. The result is `<= M` by
+    /// construction for every input, so a raw access at it needs no
+    /// second clamp in `op_inner`.
+    fn shifted_bounded(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
         let last = self.s.m.i32(0x7fff_ffc0);
         let i32t = self.s.t.i32;
-        let bounded = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
-        self.s.m.bin(c, Bin::Add, bounded, shift)
+        let sc = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, last]);
+        let bound = self.s.m.bin(c, Bin::Sub, last, sc);
+        let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, bound]);
+        self.s.m.bin(c, Bin::Add, clamped, sc)
+    }
+
+    /// A raw-buffer `op` (139/140/78/79) at a coordinate `at` that
+    /// [`Self::shifted_bounded`] already bounded to `<= 0x7fff_ffc0`:
+    /// issued without the second `UMin`, which would be the identity.
+    /// `at` must be that bounded value itself (or a `& !3` of it, which
+    /// stays `<= M`); a follow-up `+ 4` past the last dword is NOT
+    /// covered and keeps the clamped `op`.
+    fn s_op_raw(&mut self, name: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
+        self.s.op_unclamped(self.cur, name, attr, ret, opcode, args)
     }
 
     /// Raw-buffer shift addition when `off` will be bounded by `0x7FFF_FFC0`:
@@ -11060,18 +11138,28 @@ impl<'a> Lower<'a> {
         if !super::opt_v2_bit(super::OPT_V2_LOWER_SHIFTED_RAW) {
             return self.shifted(off, shift);
         }
-        let c = self.cur;
-        let i32t = self.s.t.i32;
         if small_shift {
+            // `shift` comes directly from `SLOT_SHIFTS` (always
+            // `0 | 4 | 8 | 12`): clamping `off` to `M - 12` keeps OOB
+            // offsets past every host buffer and lets `opt.rs` fold the
+            // access clamp (the summand maxima `M - 12` and `12` sum to
+            // `M`). Unchanged (Wave 5A): access kept clamped as a
+            // backstop for a corrupt table dword.
+            let c = self.cur;
+            let i32t = self.s.t.i32;
             let bound = self.s.m.i32(0x7FFF_FFB0);
             let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, bound]);
             self.s
                 .m
                 .bin_flags(c, Bin::Add, clamped, shift, bin_flags::OBO_NUW | bin_flags::OBO_NSW)
         } else {
-            let bound = self.s.m.i32(0x7FFF_FFC0);
-            let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, bound]);
-            self.s.m.bin(c, Bin::Add, clamped, shift)
+            // `shift` may include a heap offset (`through_tables`), whose
+            // maximum `opt.rs` cannot prove under `M`: the single-clamp
+            // form ([`Self::shifted_bounded`]) bounds the sum to `<= M`
+            // by construction, bit-exact against the former double
+            // clamp, so the access clamp is the identity. Callers on
+            // this path issue the access unclamped ([`Self::s_op_raw`]).
+            self.shifted_bounded(off, shift)
         }
     }
 
@@ -15314,9 +15402,25 @@ impl<'a> Lower<'a> {
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
     /// compare-exchange, whose `vals` are new then compare) through `h` at
     /// `coords`, in the current block: the value the memory held.
-    fn buffer_atomic(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
+    /// `bounded`: `coords[0]` (the byte for a raw view, the element
+    /// `byte / 4` for a typed one — both `<=` the bounded byte) already
+    /// sits at `<= 0x7fff_ffc0` by construction ([`Self::shifted_bounded`]),
+    /// so the access needs no second clamp in `op_inner`.
+    fn buffer_atomic(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V], bounded: bool) -> V {
         let i32t = self.s.t.i32;
-        if op == u32::MAX {
+        if bounded {
+            if op == u32::MAX {
+                let mut args = vec![h];
+                args.extend(coords);
+                args.extend([vals[1], vals[0]]);
+                self.s_op_raw("atomicCompareExchange.i32", Attr::NoUnwind, i32t, 79, &args)
+            } else {
+                let mut args = vec![h, self.s.m.i32(op)];
+                args.extend(coords);
+                args.push(vals[0]);
+                self.s_op_raw("atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+            }
+        } else if op == u32::MAX {
             let mut args = vec![h];
             args.extend(coords);
             args.extend([vals[1], vals[0]]);
@@ -15576,12 +15680,18 @@ impl<'a> Lower<'a> {
         // (`shader.rs` `SLOT_SHIFTS`). One kind of view, raw, then serves
         // every access to an untyped buffer. (An access still by index has
         // no stride the code or the host knows, and stops below.)
+        // Whether `off` was bounded to `<= 0x7fff_ffc0` by the non-small
+        // [`Self::shifted_bounded`] path: raw accesses at it then need no
+        // second clamp in `op_inner` ([`Self::s_op_raw`]). Stays false when
+        // no shift applies or on the small path (clamped backstop kept).
+        let mut off_bounded = false;
         if (!typed || format.is_some())
             && index.is_none()
             && let Some(shift) = self.view_shift(src)?
         {
             let small = !self.through_tables(src, false);
             off = self.shifted_raw(off, shift, small);
+            off_bounded = !small;
         }
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
@@ -15608,22 +15718,35 @@ impl<'a> Lower<'a> {
             if !store {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
-                let dword = |l: &mut Self, at: V| {
-                    let r = l.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        l.s.t.res_ret,
-                        139,
-                        &[h, at, iu, mask, align],
-                    );
+                // `aligned = byte & !3 <= byte = off`: bounded whenever
+                // `off` is. `next = aligned + 4` is NOT (it can sit one
+                // dword past `M`), so its load keeps the clamped `op`.
+                let dword = |l: &mut Self, at: V, bounded: bool| {
+                    let r = if bounded {
+                        l.s_op_raw(
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            l.s.t.res_ret,
+                            139,
+                            &[h, at, iu, mask, align],
+                        )
+                    } else {
+                        l.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            l.s.t.res_ret,
+                            139,
+                            &[h, at, iu, mask, align],
+                        )
+                    };
                     let f = l.s.m.extract(c, r, 0);
                     l.as_int(f)
                 };
-                let low = dword(self, aligned);
+                let low = dword(self, aligned, off_bounded);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
                 if bits == 16 {
-                    let high = dword(self, next);
+                    let high = dword(self, next, false);
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
                     x = self.s.m.bin(c, Bin::Or, x, high);
@@ -15654,8 +15777,13 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(guard);
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+                if off_bounded {
+                    // `aligned <= off <= M` by construction.
+                    self.s_op_raw("atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+                } else {
+                    self.s
+                        .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+                }
             }
             if bits == 16 {
                 let second = self.begin_guarded(Some(straddles));
@@ -15706,7 +15834,7 @@ impl<'a> Lower<'a> {
             };
             let at = self.begin_guarded(guard);
             let r = match typed_view {
-                None => self.buffer_atomic(op, h, coords, &vals),
+                None => self.buffer_atomic(op, h, coords, &vals, off_bounded),
                 Some((typed, signed, element)) => {
                     let [on_typed, on_uint, on_sint, on_raw, join] = [(); 5].map(|()| self.s.m.new_block());
                     self.s.m.terminate(self.cur, Term::CondBr(typed, on_typed, on_raw));
@@ -15718,12 +15846,12 @@ impl<'a> Lower<'a> {
                     for (block, component) in [(on_uint, 0x105), (on_sint, 0x104)] {
                         self.cur = block;
                         let th = self.handle(site, src, false, (10 | 0x1000, component))?;
-                        let r = self.buffer_atomic(op, th, [element, iu, iu], &vals);
+                        let r = self.buffer_atomic(op, th, [element, iu, iu], &vals, off_bounded);
                         ends.push((r, self.cur));
                         self.s.m.terminate(self.cur, Term::Br(join));
                     }
                     self.cur = on_raw;
-                    let r = self.buffer_atomic(op, h, coords, &vals);
+                    let r = self.buffer_atomic(op, h, coords, &vals, off_bounded);
                     ends.push((r, self.cur));
                     self.s.m.terminate(self.cur, Term::Br(join));
                     self.cur = join;
@@ -15833,7 +15961,12 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
-            self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            if off_bounded && !typed {
+                // Raw store at the bounded `off` itself: no second clamp.
+                self.s_op_raw(name, Attr::NoUnwind, void, op, &args);
+            } else {
+                self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -15845,7 +15978,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+            for (k, x) in self.format_load(h, off, f, count, off_bounded)?.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -15886,14 +16019,24 @@ impl<'a> Lower<'a> {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, off, iu, mask, align],
-                    )
+                    if off_bounded {
+                        self.s_op_raw(
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, off, iu, mask, align],
+                        )
+                    } else {
+                        self.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, off, iu, mask, align],
+                        )
+                    }
                 }
             }
         };
@@ -17238,6 +17381,69 @@ mod rcp_tests {
         }
         // Explicitly verify OOB wrap never lands at byte 0.
         assert_eq!(0xffff_fff0u32.min(M).wrapping_add(16).min(M), M);
+    }
+
+    /// Wave 5A: the single-clamp form `UMin(off, M - min(s, M)) + min(s, M)`
+    /// ([`Lower::shifted_bounded`]) is bit-exact against the former double
+    /// clamp `UMin(UMin(off, M) + s, M)` for every offset and every
+    /// `s <= M` (the host contract: raw-view shifts stay below
+    /// `CONSTANTS_REACH`, heap offsets below `M`), and never exceeds `M`
+    /// for any input — so the access clamp `op_inner` would add is the
+    /// identity and the access may go unclamped. Outside the contract
+    /// (`s > M`) it saturates at `M` instead of wrapping to a low byte.
+    #[test]
+    fn shifted_bounded_matches_double_clamp_for_all_edges() {
+        const M: u32 = 0x7fff_ffc0;
+        let bounded = |off: u32, s: u32| {
+            let sc = s.min(M);
+            off.min(M - sc).wrapping_add(sc)
+        };
+        let double_clamp = |off: u32, s: u32| off.min(M).wrapping_add(s).min(M);
+        let offsets = [
+            0u32,
+            1,
+            4,
+            0xffbc,
+            0xffc0,
+            0xffc1,
+            0x1000,
+            0x7fff_0000,
+            0x7fff_ffb0,
+            0x7fff_ffb4,
+            0x7fff_ffb8,
+            0x7fff_ffb9,
+            0x7fff_ffbb,
+            0x7fff_ffbc,
+            0x7fff_ffc0,
+            0x7fff_ffc1,
+            0x8000_0000,
+            0xffff_0000,
+            0xffff_ff00,
+            0xffff_fff0,
+            0xffff_fffc,
+            0xffff_ffff,
+        ];
+        let shifts_in_contract = [
+            0u32, 4, 8, 12, 16, 48, 0x100, 0x1000, 0x7fff_0000, 0x1fff_fff0, 0x7fff_ffc0,
+        ];
+        for &s in &shifts_in_contract {
+            for &off in &offsets {
+                assert_eq!(bounded(off, s), double_clamp(off, s), "off={off:#010x} shift={s:#010x}");
+                assert!(bounded(off, s) <= M, "must stay clamped: off={off:#010x} shift={s:#010x}");
+            }
+        }
+        // Outside the contract the capped form saturates at `M` (past
+        // every host buffer) where the former chain wrapped low.
+        for &s in &[0x7fff_ffc1u32, 0x8000_003f, 0xffff_fff0, 0xffff_ffff] {
+            for &off in &offsets {
+                assert_eq!(bounded(off, s), M, "saturates: off={off:#010x} shift={s:#010x}");
+            }
+        }
+        // The tight band the fixed `M - 12` small form gets wrong (it is
+        // only OOB-equivalent there): bit-exact here.
+        assert_eq!(bounded(0x7fff_ffb8, 4), 0x7fff_ffbc);
+        assert_eq!(bounded(0x7fff_ffc0, 0), 0x7fff_ffc0);
+        assert_eq!(bounded(0xffff_ffff, 12), M);
     }
 }
 
