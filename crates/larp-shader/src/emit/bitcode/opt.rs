@@ -4158,6 +4158,52 @@ impl Module {
                             {
                                 return Some(b);
                             }
+                            // Linear-address elision (opt_v2): `UMin(add(p, q), C)`
+                            // where both summand maxima are proven and their
+                            // checked sum fits `C` (no wrap, no saturation):
+                            // the sum never exceeds `C`, so the clamp is the
+                            // identity. The summands' maxima come from
+                            // `int_info`, which already prices an inner
+                            // `UMin(x, k1)` at `k1`, joins `select` arms, and
+                            // bounds `and`/`shl`/`mul` chains. This folds
+                            // every `op_inner` clamp whose address sum is
+                            // proven `<= C` — including the small-shift
+                            // `shifted_raw` form (`UMin(off, M - 12) + shift`,
+                            // `shift_max = 12`) followed by `UMin(..., M)`.
+                            // It does NOT fold the same-limit
+                            // `shifted()` + `op_inner` pair
+                            // `UMin(UMin(off, M) + shift, M)`: there
+                            // `M + shift_max > M` whenever `shift_max > 0`,
+                            // so the outer clamp is not the identity.
+                            // Folding that shape needs a tighter inner
+                            // clamp in `lower.rs` (`M - shift_max`), which
+                            // is a lowering change, not an `opt.rs` fold;
+                            // see `REPORT.md` §3 for the measured split.
+                            if opt_v2 {
+                                let bounded_add = |v: V| -> Option<V> {
+                                    let V::Inst(j) = v else { return None };
+                                    match &self.insts[j as usize].op {
+                                        Op::Bin(Bin::Add, ..) => Some(v),
+                                        _ => None,
+                                    }
+                                };
+                                let (var_v, lim) = match (ka, kb) {
+                                    (None, Some(y)) => (a, y),
+                                    (Some(x), None) => (b, x),
+                                    _ => (a, u32::MAX),
+                                };
+                                if lim != u32::MAX
+                                    && let Some(add_v) = bounded_add(var_v)
+                                    && let V::Inst(j) = add_v
+                                    && let Op::Bin(Bin::Add, p, q) = self.insts[j as usize].op
+                                {
+                                    let mp = self.int_info(infos, p).max;
+                                    let mq = self.int_info(infos, q).max;
+                                    if mp.checked_add(mq).is_some_and(|s| s <= lim) {
+                                        return Some(add_v);
+                                    }
+                                }
+                            }
                             // UMin(UMin(x, k1), k2) -> UMin(x, k2) when k2 < k1
                             let (var_v, lim_v, lim) = match (ka, kb) {
                                 (None, Some(y)) => (a, b, y),
@@ -5823,6 +5869,15 @@ impl Module {
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
             Op::Call(f, args) => {
+                // Host-table reads are `Pure` by `class` but `Reads` by
+                // function attribute, so test them before the `Reads`
+                // branch: the table is host-owned read-only and the index
+                // invariant is proven by `operands_invariant`, so the
+                // load may speculate out of a conditional block (see the
+                // `Pure` branch below for the full argument).
+                if self.is_host_table_read(i) {
+                    return true;
+                }
                 if effects[*f as usize] == Effect::Reads {
                     if !(loop_has_no_writes && guaranteed) {
                         return false;
@@ -5846,6 +5901,10 @@ impl Module {
                 if guaranteed {
                     return true;
                 }
+                // Host-table reads (`t252`/`t253`/`t254`/`t255`) are handled
+                // before the `Reads` branch above: `effect()` classes
+                // `rawBufferLoad` by function attribute (`Reads`), not by
+                // table, while `class` proves the host table read-only.
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
                 if Self::is_speculatable_pure_call(name) {
@@ -18453,6 +18512,163 @@ mod corpus_opt_v2_tests {
         assert_eq!(home_of(&m, hl), Some(then_b), "per-lane NU handle must stay");
     }
 
+
+
+    struct W4Guard {
+        prev: Option<bool>,
+    }
+
+    impl W4Guard {
+        fn set(v2: bool) -> Self {
+            Self {
+                prev: crate::emit::TEST_OPT_V2.replace(Some(v2)),
+            }
+        }
+    }
+
+    impl Drop for W4Guard {
+        fn drop(&mut self) {
+            crate::emit::TEST_OPT_V2.set(self.prev);
+        }
+    }
+
+    fn w4_binary_calls(m: &Module) -> Vec<u32> {
+        let mut out = Vec::new();
+        for blk in &m.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, _) = m.insts[id as usize].op
+                    && m.funcs[f as usize].name.starts_with("dx.op.binary.i32")
+                {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+    /// Wave 4B / patch 01 (GREEN): `UMin(add(p, q), C)` elides when
+    /// both summand maxima are proven and their checked sum fits `C`.
+    /// This is the linear-address case that `shifted_raw`'s small-shift
+    /// path and proven-small index sums produce: an inner clamp at
+    /// `M - 12` (so `+ shift <= M`) followed by the `op_inner` clamp
+    /// at `M` — the outer clamp is the identity. (The `shifted()` +
+    /// `op_inner` pair at the *same* limit `M`, where the shift's
+    /// maximum is `0x1FFF_FFF0`, can never satisfy `M + shift_max <= M`;
+    /// that shape is covered by the negative below and needs a
+    /// lower-side tighter inner clamp, not an `opt.rs` fold.)
+    #[test]
+    fn umin_double_clamp_elides_when_shift_fits_under_limit() {
+        let _g = W4Guard::set(true);
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let lim = s.m.i32(0x7FFF_FFC0);
+        // Inner clamp at `M - 12` (small-shift form): max = `0x7FFF_FFB4`.
+        let inner_lim = s.m.i32(0x7FFF_FFB4);
+        let clamped = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[tid, inner_lim]);
+        // `shift = and(x, 12)`: max = 12. Sum max = `0x7FFF_FFC0` == `M`.
+        let k12 = s.m.i32(12);
+        let shift = s.m.bin(b, Bin::And, tid, k12);
+        let biased = s.m.bin(b, Bin::Add, clamped, shift);
+        let outer = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[biased, lim]);
+        let sink = |s: &mut Shader, bb: usize, val: V| {
+            let zero = s.m.i32(0);
+            let h = s.root_uav_handle(9);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let four = s.m.i32(4);
+            s.op(bb, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h, zero, undef, val, undef, undef, undef, mask, four]);
+        };
+        sink(&mut s, b, outer);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+        let umins: Vec<_> = w4_binary_calls(&s.m)
+            .into_iter()
+            .filter(|&id| {
+                matches!(&s.m.insts[id as usize].op, Op::Call(_, args) if s.m.int_k(args[0]) == Some((32, 40)))
+            })
+            .collect();
+        assert_eq!(umins.len(), 1, "outer UMin must elide when clamped-max + shift-max <= limit, inner clamp stays");
+    }
+
+    /// Wave 4B / patch 01 negatives: the linear fold must not fire when
+    /// the summand maxima overflow `u32`, exceed the limit by one, are
+    /// unproven (dynamic x dynamic), or the inner clamp already sits at
+    /// the limit (same-limit double clamp). Each keeps its outer clamp.
+    #[test]
+    fn umin_linear_elision_rejects_overflow_over_limit_and_unknown() {
+        let _g = W4Guard::set(true);
+        let sink = |s: &mut Shader, bb: usize, val: V| {
+            let zero = s.m.i32(0);
+            let h = s.root_uav_handle(9);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let four = s.m.i32(4);
+            s.op(bb, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h, zero, undef, val, undef, undef, undef, mask, four]);
+        };
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let four = s.m.i32(4);
+        let x = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let y = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[one]);
+        let lim = s.m.i32(0x7FFF_FFC0);
+        // (a) Overflow: (x & 0x8000_0000) + (y & 0x8000_0000) wraps u32.
+        let k12v = s.m.i32(12);
+        let sign = s.m.i32(0x8000_0000);
+        let a1 = s.m.bin(b, Bin::And, x, sign);
+        let a2 = s.m.bin(b, Bin::And, y, sign);
+        let wrap = s.m.bin(b, Bin::Add, a1, a2);
+        let keep_wrap = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[wrap, lim]);
+        // (b) One over: UMin(x, M) + 1 has max M + 1 > M.
+        let clamped = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[x, lim]);
+        let over = s.m.bin(b, Bin::Add, clamped, one);
+        let keep_over = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[over, lim]);
+        // (c) Unknown summands: x + y has no proven maximum.
+        let unk = s.m.bin(b, Bin::Add, x, y);
+        let keep_unk = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[unk, lim]);
+        // (d) Shifted overflow: (x << 4) + 16 can wrap bit 31.
+        let shl = s.m.bin(b, Bin::Shl, x, four);
+        let k16 = s.m.i32(16);
+        let sh_sum = s.m.bin(b, Bin::Add, shl, k16);
+        let keep_shl = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[sh_sum, lim]);
+        // (e) Same-limit double clamp: `UMin(UMin(x, M) + shift, M)` with
+        // `shift_max = 0x1FFF_FFF0`. `M + shift_max > M`, so the outer
+        // clamp is NOT the identity and must stay (the real
+        // `shifted()` + `op_inner` shape; eliding it needs a tighter
+        // inner clamp in `lower.rs`, which this `opt.rs` fold cannot do).
+        let mask = s.m.i32(0x1FFF_FFFF);
+        let lim2 = s.m.i32(0x7FFF_FFC0);
+        let clamped_m = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[x, lim2]);
+        let clean = s.m.bin(b, Bin::And, x, mask);
+        let heap_off = s.m.bin(b, Bin::Shl, clean, four);
+        let small12 = s.m.bin(b, Bin::And, x, k12v);
+        let cond = s.m.cmp(b, pred::NE, x, zero);
+        let shift_sel = s.m.select(b, cond, heap_off, small12);
+        let biased_m = s.m.bin(b, Bin::Add, clamped_m, shift_sel);
+        let keep_double = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[biased_m, lim2]);
+        sink(&mut s, b, keep_wrap);
+        sink(&mut s, b, keep_over);
+        sink(&mut s, b, keep_unk);
+        sink(&mut s, b, keep_shl);
+        sink(&mut s, b, keep_double);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(ALL);
+        let umins: Vec<_> = w4_binary_calls(&s.m)
+            .into_iter()
+            .filter(|&id| {
+                matches!(&s.m.insts[id as usize].op, Op::Call(_, args) if s.m.int_k(args[0]) == Some((32, 40)))
+            })
+            .collect();
+        // Inner `clamped` (b) + all four guarded outer clamps survive.
+        // Survivors: (a) outer, (b) inner + outer, (c) outer, (d) outer,
+        // (e) inner + outer = 6. (`keep_over`'s outer shares its sum with
+        // the inner clamp's output, so no seventh distinct clamp exists.)
+        assert_eq!(umins.len(), 6, "overflow / over-limit / unknown / shl-wrap / same-limit-double clamps must all stay");
+    }
     /// P2/P3 interaction negatives: a `NonUniform=true` handle with a
     /// per-lane index keeps its flag and its block under ALL passes.
     #[test]
@@ -18488,4 +18704,178 @@ mod corpus_opt_v2_tests {
             "per-lane NU handle must stay in its block"
         );
     }
+    /// Wave 4B / patch 02 (GREEN): a host-table (`SLOT_TABLES`, `t252`)
+    /// raw load in a conditional loop block hoists to the preheader
+    /// under `LICM` when its index is loop-invariant. Before this,
+    /// `can_hoist` required `guaranteed` for `Pure` calls, so the
+    /// conditional-block load stayed in the loop and re-issued every
+    /// iteration on every path that reached it.
+    #[test]
+    fn licm_hoists_host_table_load_from_conditional_block() {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let four = s.m.i32(4);
+        // Invariant byte index in entry; the table handle is the root
+        // SRV of `SLOT_TABLES` (created in entry by `root_srv_handle`).
+        let byte = s.m.i32(432);
+        let h = s.root_srv_handle(SLOT_TABLES);
+        let u = s.m.undef(s.t.i32);
+        let m1 = s.m.i8(1);
+        let al4 = s.m.i32(4);
+        // Loop guard value from entry.
+        let cond_src = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+        let head = s.m.new_block();
+        let guarded = s.m.new_block();
+        let latch = s.m.new_block();
+        let exit = s.m.new_block();
+        s.m.terminate(entry, Term::Br(head));
+        let iter = s.m.phi(head, s.t.i32);
+        let has = s.m.cmp(head, pred::NE, cond_src, zero);
+        s.m.terminate(head, Term::CondBr(has, guarded, latch));
+        // Host-table load inside the conditional block, invariant index.
+        let ld = s.op(
+            guarded,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[h, byte, u, m1, al4],
+        );
+        let f = s.m.extract(guarded, ld, 0);
+        let v = s.m.cast(guarded, Cast::Bitcast, f, s.t.i32);
+        // Sink through a phi-free use in latch so LICM (last LICM round) sees it live.
+        s.m.terminate(guarded, Term::Br(latch));
+        let hu = s.root_uav_handle(9);
+        s.op(latch, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[hu, zero, u, v, u, u, u, m1, al4]);
+        let next = s.m.bin(latch, Bin::Add, iter, one);
+        let more = s.m.cmp(latch, pred::IULT, next, four);
+        s.m.terminate(latch, Term::CondBr(more, head, exit));
+        s.m.set_phi(iter, vec![(zero, entry), (next, latch)]);
+        s.m.terminate(exit, Term::Ret);
+        s.m.optimise(LICM | FOLD | REUSE | DEAD);
+        assert!(
+            !s.m.blocks[guarded].body.iter().any(|&id| matches!(
+                &s.m.insts[id as usize].op,
+                Op::Call(f2, _) if s.m.funcs[*f2 as usize].name == "dx.op.rawBufferLoad.f32"
+            )),
+            "host-table load must leave the conditional loop block"
+        );
+        assert!(
+            s.m.blocks[entry].body.iter().any(|&id| matches!(
+                &s.m.insts[id as usize].op,
+                Op::Call(f2, _) if s.m.funcs[*f2 as usize].name == "dx.op.rawBufferLoad.f32"
+            )),
+            "host-table load must reach the preheader (entry)"
+        );
+    }
+
+    /// Wave 4B / patch 02 negative: the same conditional-block load
+    /// stays put when its byte index is the loop phi (variant), and a
+    /// non-host-table raw load (ordinary SRV slot 0) is not hoisted by
+    /// the new rule either.
+    #[test]
+    fn licm_keeps_variant_and_non_host_table_loads_in_loop() {
+        // (a) Variant index: load indexed by the loop phi must stay.
+        {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let entry = s.entry;
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let four = s.m.i32(4);
+            let h = s.root_srv_handle(SLOT_TABLES);
+            let u = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let al4 = s.m.i32(4);
+            let cond_src = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+            let head = s.m.new_block();
+            let guarded = s.m.new_block();
+            let latch = s.m.new_block();
+            let exit = s.m.new_block();
+            s.m.terminate(entry, Term::Br(head));
+            let iter = s.m.phi(head, s.t.i32);
+            let has = s.m.cmp(head, pred::NE, cond_src, zero);
+            s.m.terminate(head, Term::CondBr(has, guarded, latch));
+            let ld = s.op(
+                guarded,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, iter, u, m1, al4],
+            );
+            let fv = s.m.extract(guarded, ld, 0);
+            let vv = s.m.cast(guarded, Cast::Bitcast, fv, s.t.i32);
+            let hu = s.root_uav_handle(9);
+            s.op(guarded, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[hu, zero, u, vv, u, u, u, m1, al4]);
+            s.m.terminate(guarded, Term::Br(latch));
+            let next = s.m.bin(latch, Bin::Add, iter, one);
+            let more = s.m.cmp(latch, pred::IULT, next, four);
+            s.m.terminate(latch, Term::CondBr(more, head, exit));
+            s.m.set_phi(iter, vec![(zero, entry), (next, latch)]);
+            s.m.terminate(exit, Term::Ret);
+            s.m.optimise(LICM | FOLD | REUSE | DEAD);
+            assert!(
+                s.m.blocks[guarded].body.iter().any(|&id| matches!(
+                    &s.m.insts[id as usize].op,
+                    Op::Call(f2, _) if s.m.funcs[*f2 as usize].name == "dx.op.rawBufferLoad.f32"
+                )),
+                "variant-index host-table load must stay in the loop"
+            );
+        }
+        // (b) Ordinary SRV (slot 0, not a host table): invariant index in
+        // a conditional block must NOT hoist via the host-table rule.
+        {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let entry = s.entry;
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let four = s.m.i32(4);
+            let byte = s.m.i32(432);
+            let h = s.root_srv_handle(0);
+            let u = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let al4 = s.m.i32(4);
+            let cond_src = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+            let head = s.m.new_block();
+            let guarded = s.m.new_block();
+            let latch = s.m.new_block();
+            let exit = s.m.new_block();
+            s.m.terminate(entry, Term::Br(head));
+            let iter = s.m.phi(head, s.t.i32);
+            let has = s.m.cmp(head, pred::NE, cond_src, zero);
+            s.m.terminate(head, Term::CondBr(has, guarded, latch));
+            let ld = s.op(
+                guarded,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, byte, u, m1, al4],
+            );
+            let fv = s.m.extract(guarded, ld, 0);
+            let vv = s.m.cast(guarded, Cast::Bitcast, fv, s.t.i32);
+            let hu = s.root_uav_handle(9);
+            s.op(guarded, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[hu, zero, u, vv, u, u, u, m1, al4]);
+            s.m.terminate(guarded, Term::Br(latch));
+            let next = s.m.bin(latch, Bin::Add, iter, one);
+            let more = s.m.cmp(latch, pred::IULT, next, four);
+            s.m.terminate(latch, Term::CondBr(more, head, exit));
+            s.m.set_phi(iter, vec![(zero, entry), (next, latch)]);
+            s.m.terminate(exit, Term::Ret);
+            s.m.optimise(LICM | FOLD | REUSE | DEAD);
+            assert!(
+                s.m.blocks[guarded].body.iter().any(|&id| matches!(
+                    &s.m.insts[id as usize].op,
+                    Op::Call(f2, _) if s.m.funcs[*f2 as usize].name == "dx.op.rawBufferLoad.f32"
+                )),
+                "non-host-table load must stay in the conditional block"
+            );
+        }
+    }
+
 }
