@@ -44,12 +44,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// The hottest compute programs (`LARP_CARD_TIMES` steady, f253e63 live log).
-const DEFAULT_HASHES: [&str; 5] = [
+const DEFAULT_HASHES: [&str; 12] = [
     "915ed81ea580a276",
     "87df99711607dd60",
+    "8bbcbda6008eaa37",
     "2dc364df5d3278b8",
     "6697dff15287e544",
+    "5cf00dc39042edaf",
+    "34fb51b8a0312e82",
     "5a51983c7d66607b",
+    "a53a7977fe762268",
+    "940c2635dc1312f4",
+    "6d7fe7745ab9c6d8",
+    "55679a0547649d0b",
 ];
 
 /// Dummy buffer behind every root SRV/UAV.
@@ -253,8 +260,13 @@ fn groups_for(numthreads: Option<(u32, u32, u32)>) -> (u32, u32, u32) {
         }
     }
     match numthreads {
+        // Wave 6E: 4K-class grid. The old 32x18x1 floor (0.19 ??s) could not
+        // separate shaders; far enough above the timestamp floor that the
+        // differences are tens of microseconds, below 4K GTAVI grids so the
+        // sweep over a dozen heavy CS stays in seconds. LARP_BENCH_DISPATCH
+        // still wins.
         Some((tx, _, _)) if tx > 0 => (2048 / tx.max(1), 18, 1),
-        _ => (32, 18, 1),
+        _ => (256, 64, 1),
     }
 }
 
@@ -300,6 +312,147 @@ fn records_named(path: &Path, hashes: &[&str]) -> Vec<(String, Vec<u8>)> {
         }
     }
     out
+}
+
+// ---------- Wave 6E additions (inserted before `#[cfg(test)] mod tests`) ----------
+
+/// `nvidia-smi` on PATH (or beside the driver tools), for the power
+/// sampler in `bench_top_cs_on_5090` (Wave 6E).
+#[cfg(test)]
+fn smi_command() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("LARP_BENCH_SMI") {
+        let b = PathBuf::from(&p);
+        if b.exists() {
+            return Some(b);
+        }
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        for name in ["nvidia-smi.exe", "nvidia-smi"] {
+            let c = dir.join(name);
+            if c.exists() {
+                return Some(c);
+            }
+        }
+    }
+    for guess in [
+        "C:\\Windows\\System32\\nvidia-smi.exe",
+        "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe",
+    ] {
+        let b = PathBuf::from(guess);
+        if b.exists() {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// One board-power sample in watts (`nvidia-smi --query-gpu=power.draw`).
+/// `None` on any failure; the bench reports `na`, never dies for it.
+#[cfg(test)]
+fn sample_power_w(smi: &Path) -> Option<f64> {
+    let out = std::process::Command::new(smi)
+        .args(["--query-gpu=power.draw", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .filter_map(|l| l.trim().parse::<f64>().ok())
+        .next()
+}
+
+/// Creates a `ID3D12CommandList` of `list_type` paired with its allocator.
+/// `None` on failure so the frontend bench can skip a queue type it
+/// cannot build (e.g. no COMPUTE queue) instead of dying whole.
+#[cfg(test)]
+fn make_list(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    list_type: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE,
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator,
+    windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+)> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let alloc: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(list_type) }.ok()?;
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, list_type, &alloc, None) }.ok()?;
+    Some((alloc, list))
+}
+
+/// Timestamp heap + mapped read-back pair for `stamps` u64 stamps.
+/// Returns `(heap, resource, mapped_ptr)`. Caller unmaps + drops.
+#[cfg(test)]
+fn timestamp_rig(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    stamps: u32,
+) -> (
+    windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap,
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    *mut std::ffi::c_void,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+    let mut qheap: Option<ID3D12QueryHeap> = None;
+    unsafe {
+        device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: stamps,
+                    NodeMask: 0,
+                },
+                &mut qheap,
+            )
+            .expect("a timestamp heap");
+    }
+    let qheap = qheap.expect("a timestamp heap");
+    let readback = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let rb_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: stamps as u64 * 8,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut rb: Option<ID3D12Resource> = None;
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &readback,
+                D3D12_HEAP_FLAG_NONE,
+                &rb_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb,
+            )
+            .expect("a read-back buffer");
+    }
+    let rb = rb.expect("a read-back buffer");
+    let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+    unsafe { rb.Map(0, None, Some(&mut mapped)).expect("map read-back") };
+    (qheap, rb, mapped)
+}
+
+/// Median of wall-clock milliseconds (sorted copy; non-empty input).
+#[cfg(test)]
+fn median_ms(xs: &[f64]) -> f64 {
+    let mut s = xs.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    s[s.len() / 2]
 }
 
 #[cfg(test)]
@@ -454,10 +607,19 @@ mod tests {
 
         let fast = std::env::var_os("LARP_SHADER_FAST_LEGACY_MUL").is_some_and(|v| v == "1");
         eprintln!(
-            "BENCHOUT header freq_hz={freq} fast_legacy_mul={} shaders={} warmup={WARMUP} measured={measured_n}",
+            "BENCHOUT header freq_hz={freq} fast_legacy_mul={} shaders={} warmup={WARMUP} measured={measured_n} grid_heavy=256x64x1",
             if fast { 1 } else { 0 },
             entries.len()
         );
+        // Wave 6E: sample board power (nvidia-smi) around each shader's
+        // burst so the heavy-grid medians carry the watts that produced
+        // them. Misses are reported, never fatal.
+        let smi_path = smi_command();
+        if let Some(p) = &smi_path {
+            eprintln!("BENCHOUT power_sampler={}", p.display());
+        } else {
+            eprintln!("BENCHOUT power_sampler=none");
+        }
 
         for entry in &entries {
             let host = larp_shader::emit::host::Host {
@@ -470,6 +632,7 @@ mod tests {
                     continue;
                 }
             };
+            let power_before = smi_path.as_deref().map(sample_power_w).flatten();
             let (gx, gy, gz) = groups_for(entry.numthreads);
             let dwords = entry.host_shader.user_data_dwords().max(1) as usize;
             let constants = vec![1u32; dwords];
@@ -537,11 +700,19 @@ mod tests {
             }
             let (median, p95) = median_p95(&us);
             let removed = unsafe { device.GetDeviceRemovedReason() };
+            let power_after = smi_path.as_deref().map(sample_power_w).flatten();
+            let power_txt = match (power_before, power_after) {
+                (Some(a), Some(b)) => format!("{:.1}", (a + b) / 2.0),
+                (Some(a), None) => format!("{a:.1}"),
+                (None, Some(b)) => format!("{b:.1}"),
+                (None, None) => "na".to_owned(),
+            };
             eprintln!(
                 "BENCHOUT hash={} median_us={median:.3} p95_us={p95:.3} groups={gx},{gy},{gz} \
-                 dxil_bytes={} removed_ok={}",
+                 dxil_bytes={} power_w={} removed_ok={}",
                 entry.hash,
                 entry.host_shader.dxil.len(),
+                power_txt,
                 removed.is_ok()
             );
             // Reopen for the next shader.
@@ -654,4 +825,625 @@ mod tests {
         }
         out
     }
+    /// Wave 6E ÔÇö the D3D12 front-end + barrier cost probe on a real RTX
+    /// 5090 (Blackwell): exact GPU milliseconds for the patterns the
+    /// title spends per frame, measured with 1 GHz timestamp queries
+    /// bracketed around each recorded burst plus a CPU wall clock
+    /// around recording. No GTA VI, no translated shaders: a tiny
+    /// hand-compiled compute kernel (one read-modify-write of a dummy
+    /// UAV buffer per thread) is the payload, so the deltas between
+    /// variants are the front-end's, not the payload's.
+    ///
+    /// Variants (10 warmup + 50 measured frames each; env overrides
+    /// `LARP_BENCH6E_WARMUP` / `LARP_BENCH6E_N`):
+    /// - A lists: 7 000 tiny dispatches split over 1 / 30 / 100 / 200
+    ///   command lists in ONE `ExecuteCommandLists` batch, each list
+    ///   opening with `SetDescriptorHeaps` + `SetComputeRootSignature`
+    ///   (pool of 200 allocators/lists, reset per frame).
+    /// - B barriers: 200 tiny dispatches with, between each pair, one of
+    ///   none / enhanced global `SYNC_ALL`+`ACCESS_COMMON` (the
+    ///   `sync_wait` 0x420 shape) / legacy global `UAV_BARRIER(NULL)` /
+    ///   targeted enhanced `D3D12_BUFFER_BARRIER` on 200 distinct
+    ///   buffers and on 10 distinct buffers.
+    /// - C churn: 7 000 tiny dispatches with vs without, per dispatch,
+    ///   `SetComputeRoot32BitConstants` (16 dwords) +
+    ///   `SetComputeRootShaderResourceView` x3. CPU recording time is
+    ///   the wall clock around recording (outside the GPU bracket);
+    ///   GPU time includes the front-end work of the same calls.
+    /// - D overlap: a heavy chain (300 dispatches of 256x64, ~1 ms of
+    ///   GPU work so launch latency cannot drown it) plus 40 medium
+    ///   dispatches (256x64), serial on one DIRECT queue vs the
+    ///   medium set on a COMPUTE queue with a fence wait between
+    ///   submissions. GPU bracket is on DIRECT around both bursts;
+    ///   `overlap_ms` = serial - parallel wall time is the Async
+    ///   Compute win measured on this card.
+    ///
+    /// Output lines (grep `BENCH6E`):
+    /// `BENCH6E header freq_hz=.. adapter=..`
+    /// `BENCH6E A lists=N gpu_ms=M wall_ms=W cpu_rec_ms=C dispatches=7000`
+    /// `BENCH6E B variant=none|sync_all|legacy_uav|buf200|buf10 gpu_ms=.. wall_ms=.. barriers=200 dispatches=200`
+    /// `BENCH6E C churn=off|on gpu_ms=.. wall_ms=.. cpu_rec_ms=.. dispatches=7000`
+    /// `BENCH6E D mode=serial|parallel gpu_ms=.. wall_ms=.. then BENCH6E D overlap_ms=..`
+    /// `BENCH6E done removed_ok=..`
+    ///
+    /// ```text
+    /// cargo test -p larp-gpu --release --lib bench_frontend_and_barriers_on_5090 -- --ignored --nocapture --test-threads=1
+    /// ```
+    #[test]
+    #[ignore = "needs a real D3D12 device (RTX 5090); Wave 6E front-end/barrier probe"]
+    fn bench_frontend_and_barriers_on_5090() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        const WARMUP6E: usize = 10;
+        const MEASURED6E: usize = 50;
+        const DISPATCHES_A: u32 = 7_000;
+        const DISPATCHES_B: u32 = 200;
+        const GROUPS_SMALL: (u32, u32, u32) = (1, 1, 1);
+        const GROUPS_HEAVY: (u32, u32, u32) = (256, 64, 1);
+        const HEAVY_CHAIN: usize = 300;
+        const MED_SET: usize = 40;
+
+        let warmup = std::env::var("LARP_BENCH6E_WARMUP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(WARMUP6E);
+        let measured = std::env::var("LARP_BENCH6E_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MEASURED6E)
+            .max(1);
+        let total_frames = warmup + measured;
+
+        let dxc = std::env::var_os("LARP_BENCH_DXC")
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| {
+                [
+                    "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\dxc.exe",
+                    "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\arm64\\dxc.exe",
+                ]
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.exists())
+            })
+            .expect("dxc.exe (set LARP_BENCH_DXC)");
+        let src = "RWStructuredBuffer<uint> u;\n[numthreads(64,1,1)]\nvoid main(uint3 id: SV_DispatchThreadID) { u[id.x & 1023u] += 1u; }\n";
+        let src_path = std::env::temp_dir().join("larp6e_kernel.hlsl");
+        std::fs::write(&src_path, src).expect("kernel source");
+        let dxil_path = std::env::temp_dir().join("larp6e_kernel.dxil");
+        let dxc_out = std::process::Command::new(&dxc)
+            .args([
+                "-T", "cs_6_0", "-E", "main", "-O3",
+                src_path.to_str().expect("temp path utf8"),
+                "-Fo",
+                dxil_path.to_str().expect("temp path utf8"),
+            ])
+            .output()
+            .expect("run dxc");
+        assert!(
+            dxc_out.status.success(),
+            "dxc failed: {}",
+            String::from_utf8_lossy(&dxc_out.stderr)
+        );
+        let kernel = std::fs::read(&dxil_path).expect("kernel dxil");
+
+        let Some(device) = hardware_device() else {
+            panic!("no real D3D12 device on this machine");
+        };
+        let adapter_name = {
+            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3, IDXGIFactory6};
+            match unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+                Ok(factory) => {
+                    let mut name = String::from("unknown");
+                    let mut idx = 0u32;
+                    while let Ok(a) = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter3>(idx, windows::Win32::Graphics::Dxgi::DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) } {
+                        idx += 1;
+                        if let Ok(d) = unsafe { a.GetDesc1() } {
+                            if d.Description.iter().take_while(|&&c| c != 0).count() > 0 {
+                                name = String::from_utf16_lossy(&d.Description.iter().take_while(|&&c| c != 0).copied().collect::<Vec<_>>());
+                            }
+                            break;
+                        }
+                    }
+                    name
+                }
+                Err(_) => String::from("unknown"),
+            }
+        };
+
+        let direct_q: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: 0,
+                Flags: D3D12_COMMAND_QUEUE_FLAG_NONE, NodeMask: 0,
+            }).expect("direct queue")
+        };
+        let compute_q: Option<ID3D12CommandQueue> = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, Priority: 0,
+                Flags: D3D12_COMMAND_QUEUE_FLAG_NONE, NodeMask: 0,
+            }).ok()
+        };
+        let freq = unsafe { direct_q.GetTimestampFrequency() }.unwrap_or(1);
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let mut fence_value = 0u64;
+
+        // Kernel root signature: root0 = 16 dwords constants (the churn
+        // payload), root1 = UAV buffer, root2..4 = SRV buffers.
+        let root_sig: ID3D12RootSignature = {
+            let descs = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 16 },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 2, RegisterSpace: 0 },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: descs.len() as u32,
+                pParameters: descs.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            };
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }
+                .expect("serialize root signature");
+            let blob = blob.expect("root signature blob");
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                )
+                .to_vec()
+            };
+            unsafe { device.CreateRootSignature(0, &bytes) }.expect("create root signature")
+        };
+        let pso: ID3D12PipelineState = {
+            let pso: ID3D12PipelineState = unsafe {
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root_sig),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: kernel.as_ptr().cast(),
+                        BytecodeLength: kernel.len(),
+                    },
+                    ..Default::default()
+                })
+            }
+            .expect("compute pso");
+            pso
+        };
+
+        // Descriptor heap (Larp always sets one per list) + dummy buffers.
+        let dheap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 8,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0,
+            })
+        }
+        .expect("descriptor heap");
+        let uav_buf = dummy_buffer(&device, 16 << 20);
+        let srv_bufs: Vec<ID3D12Resource> = (0..3).map(|_| dummy_buffer(&device, 1 << 20)).collect();
+        let buf200: Vec<ID3D12Resource> = (0..200).map(|_| dummy_buffer(&device, 64 << 10)).collect();
+        let buf10: Vec<ID3D12Resource> = (0..10).map(|_| dummy_buffer(&device, 64 << 10)).collect();
+        let constants16 = [7u32; 16];
+
+        // ---- shared timing helpers (closures over the rig) ----
+        // A: 1/30/100/200 lists, 7000 dispatches total, stamps 0/1.
+        let (qheap_a, rb_a, mapped_a) = timestamp_rig(&device, 2);
+        let mut pool: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = Vec::new();
+        for _ in 0..200 {
+            pool.push(make_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("pool list"));
+        }
+        let (resolve_alloc_a, resolve_list_a) =
+            make_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("A resolve list");
+        let mut run_a = |lists_n: usize,
+                     pool: &[(ID3D12CommandAllocator, ID3D12GraphicsCommandList)]|
+         -> (f64, f64, f64) {
+            // Record into pool[0] brackets via list 0? Timestamps must
+            // bracket the whole batch: stamps at start of list 0 and end
+            // of last list. Re-record with stamps inserted.
+            let per = DISPATCHES_A / lists_n as u32;
+            let mut i = 0u32;
+            let t0 = std::time::Instant::now();
+            for li in 0..lists_n {
+                let list = &pool[li].1;
+                unsafe {
+                    if li == 0 { list.EndQuery(&qheap_a, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
+                    list.SetDescriptorHeaps(&[Some(dheap.clone())]);
+                    list.SetComputeRootSignature(&root_sig);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRootUnorderedAccessView(1, uav_buf.GetGPUVirtualAddress());
+                }
+                let n = if li + 1 == lists_n { DISPATCHES_A - i } else { per };
+                for _ in 0..n {
+                    unsafe { list.Dispatch(GROUPS_SMALL.0, GROUPS_SMALL.1, GROUPS_SMALL.2) };
+                }
+                i += n;
+                if li + 1 == lists_n {
+                    unsafe { list.EndQuery(&qheap_a, D3D12_QUERY_TYPE_TIMESTAMP, 1); }
+                }
+                unsafe { list.Close().expect("close A list") };
+            }
+            let cpu_rec = t0.elapsed().as_secs_f64() * 1000.0;
+            // Resolve in a dedicated list submitted AFTER the batch in
+            // the same ExecuteCommandLists (queue order guarantees the
+            // stamps land first). Pool lists are closed by now, so the
+            // resolve cannot ride in pool[0].
+            unsafe {
+                resolve_list_a.ResolveQueryData(&qheap_a, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rb_a, 0);
+                resolve_list_a.Close().expect("close A resolve list");
+            }
+            let t1 = std::time::Instant::now();
+            let mut cmd_lists: Vec<ID3D12CommandList> = pool[..lists_n]
+                .iter()
+                .map(|(_, l)| l.cast::<ID3D12CommandList>().expect("cast"))
+                .collect();
+            cmd_lists.push(resolve_list_a.cast::<ID3D12CommandList>().expect("cast resolve"));
+            let refs: Vec<Option<ID3D12CommandList>> = cmd_lists.iter().cloned().map(Some).collect();
+            unsafe { direct_q.ExecuteCommandLists(&refs) };
+            fence_value += 1;
+            let v = fence_value;
+            unsafe {
+                direct_q.Signal(&fence, v).expect("signal");
+                while fence.GetCompletedValue() < v { std::thread::yield_now(); }
+            }
+            let wall = t1.elapsed().as_secs_f64() * 1000.0;
+            let vals = unsafe { std::slice::from_raw_parts(mapped_a.cast::<u64>(), 2) };
+            let gpu = us_between(freq, vals[0], vals[1]) / 1000.0;
+            // Reset pool lists used this frame.
+            for li in 0..lists_n {
+                unsafe { pool[li].1.Reset(&pool[li].0, None) }.expect("reset A list");
+            }
+            unsafe { resolve_list_a.Reset(&resolve_alloc_a, None) }.expect("reset A resolve");
+            (gpu, wall, cpu_rec)
+        };
+
+        eprintln!("BENCH6E header freq_hz={freq} adapter={adapter_name} warmup={warmup} measured={measured}");
+        for &lists_n in &[1usize, 30, 100, 200] {
+            let mut gpus = Vec::new();
+            let mut walls = Vec::new();
+            let mut cpus = Vec::new();
+            for f in 0..total_frames {
+                let (g, w, c) = run_a(lists_n, &pool);
+                if f >= warmup { gpus.push(g); walls.push(w); cpus.push(c); }
+            }
+            eprintln!(
+                "BENCH6E A lists={lists_n} gpu_ms={:.4} wall_ms={:.4} cpu_rec_ms={:.4} dispatches={DISPATCHES_A}",
+                median_ms(&gpus), median_ms(&walls), median_ms(&cpus)
+            );
+        }
+        unsafe { rb_a.Unmap(0, None) };
+
+        // ---- B: barriers between 200 tiny dispatches, ONE list ----
+        let (alloc_b, list_b) = make_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("B list");
+        let stamps_b = 2u32;
+        let (qheap_b, rb_b, mapped_b) = timestamp_rig(&device, stamps_b);
+        let list7_b: ID3D12GraphicsCommandList7 = list_b.cast().expect("B list7");
+        #[derive(Clone, Copy, PartialEq)]
+        enum BVar { None_, SyncAll, LegacyUav, Buf200, Buf10, BufUav }
+        let bvars = [
+            (BVar::None_, "none"),
+            (BVar::SyncAll, "sync_all"),
+            (BVar::LegacyUav, "legacy_uav"),
+            (BVar::Buf200, "buf200"),
+            (BVar::Buf10, "buf10"),
+            (BVar::BufUav, "buf_uav"),
+        ];
+        for &(variant, name) in &bvars {
+            let mut failed = false;
+            let mut gpus = Vec::new();
+            let mut walls = Vec::new();
+            for f in 0..total_frames {
+                let t0 = std::time::Instant::now();
+                unsafe {
+                    list_b.EndQuery(&qheap_b, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    list_b.SetDescriptorHeaps(&[Some(dheap.clone())]);
+                    list_b.SetComputeRootSignature(&root_sig);
+                    list_b.SetPipelineState(&pso);
+                    list_b.SetComputeRootUnorderedAccessView(1, uav_buf.GetGPUVirtualAddress());
+                    for i in 0..DISPATCHES_B {
+                        list_b.Dispatch(GROUPS_SMALL.0, GROUPS_SMALL.1, GROUPS_SMALL.2);
+                        if i + 1 < DISPATCHES_B {
+                            match variant {
+                                BVar::None_ => {}
+                                BVar::SyncAll => {
+                                    let gb = D3D12_GLOBAL_BARRIER {
+                                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                                        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                                    };
+                                    let group = D3D12_BARRIER_GROUP {
+                                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                                        NumBarriers: 1,
+                                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &gb },
+                                    };
+                                    list7_b.Barrier(&[group]);
+                                }
+                                BVar::LegacyUav => {
+                                    let barrier = D3D12_RESOURCE_BARRIER {
+                                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                                        },
+                                    };
+                                    list_b.ResourceBarrier(&[barrier]);
+                                }
+                                BVar::Buf200 | BVar::Buf10 | BVar::BufUav => {
+                                    let (res, uav_access): (&ID3D12Resource, bool) = match variant {
+                                        BVar::Buf200 => (&buf200[i as usize % 200], false),
+                                        BVar::Buf10 => (&buf10[i as usize % 10], false),
+                                        _ => (&uav_buf, true),
+                                    };
+                                    let access = if uav_access {
+                                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                    } else {
+                                        D3D12_BARRIER_ACCESS_COMMON
+                                    };
+                                    let bb = D3D12_BUFFER_BARRIER {
+                                        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                        AccessBefore: access,
+                                        AccessAfter: access,
+                                        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                                        Offset: 0,
+                                        Size: u64::MAX,
+                                    };
+                                    let group = D3D12_BARRIER_GROUP {
+                                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                                        NumBarriers: 1,
+                                        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &bb },
+                                    };
+                                    list7_b.Barrier(&[group]);
+                                }
+                            }
+                        }
+                    }
+                    list_b.EndQuery(&qheap_b, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list_b.ResolveQueryData(&qheap_b, D3D12_QUERY_TYPE_TIMESTAMP, 0, stamps_b, &rb_b, 0);
+                    match list_b.Close() {
+                        Ok(()) => {}
+                        Err(e) => {
+                            eprintln!("BENCH6E B variant={name} stage=close-failed err={e}");
+                            let _ = list_b.Reset(&alloc_b, None);
+                            failed = true;
+                        }
+                    }
+                }
+                let _cpu = t0.elapsed();
+                if failed {
+                    // Close failed: the list was already reset in the
+                    // handler; nothing executed, nothing to sample.
+                    // Abandon this variant (reported above).
+                    break;
+                }
+                let t1 = std::time::Instant::now();
+                fence_value += 1;
+                let v = fence_value;
+                let cmd: ID3D12CommandList = list_b.cast().expect("cast B");
+                unsafe {
+                    direct_q.ExecuteCommandLists(&[Some(cmd)]);
+                    direct_q.Signal(&fence, v).expect("signal");
+                    while fence.GetCompletedValue() < v { std::thread::yield_now(); }
+                }
+                let wall = t1.elapsed().as_secs_f64() * 1000.0;
+                let vals = unsafe { std::slice::from_raw_parts(mapped_b.cast::<u64>(), stamps_b as usize) };
+                let gpu = us_between(freq, vals[0], vals[1]) / 1000.0;
+                if f >= warmup { gpus.push(gpu); walls.push(wall); }
+                unsafe { list_b.Reset(&alloc_b, None) }.expect("reset B list");
+            }
+            if gpus.is_empty() {
+                let _ = failed;
+                eprintln!("BENCH6E B variant={name} stage=no-samples");
+            } else {
+                eprintln!(
+                    "BENCH6E B variant={name} gpu_ms={:.4} wall_ms={:.4} barriers={} dispatches={DISPATCHES_B}",
+                    median_ms(&gpus), median_ms(&walls), DISPATCHES_B - 1
+                );
+            }
+        }
+        unsafe { rb_b.Unmap(0, None) };
+        let _ = (&alloc_b, &list_b);
+
+        // ---- C: root-constant churn, 7000 dispatches, ONE list ----
+        let (alloc_c, list_c) = make_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("C list");
+        let (qheap_c, rb_c, mapped_c) = timestamp_rig(&device, 2);
+        for &churn in &[false, true] {
+            let mut gpus = Vec::new();
+            let mut walls = Vec::new();
+            let mut cpus = Vec::new();
+            for f in 0..total_frames {
+                let t0 = std::time::Instant::now();
+                unsafe {
+                    list_c.EndQuery(&qheap_c, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                    list_c.SetDescriptorHeaps(&[Some(dheap.clone())]);
+                    list_c.SetComputeRootSignature(&root_sig);
+                    list_c.SetPipelineState(&pso);
+                    list_c.SetComputeRootUnorderedAccessView(1, uav_buf.GetGPUVirtualAddress());
+                    for _ in 0..DISPATCHES_A {
+                        if churn {
+                            list_c.SetComputeRoot32BitConstants(0, 16, constants16.as_ptr().cast(), 0);
+                            list_c.SetComputeRootShaderResourceView(2, srv_bufs[0].GetGPUVirtualAddress());
+                            list_c.SetComputeRootShaderResourceView(3, srv_bufs[1].GetGPUVirtualAddress());
+                            list_c.SetComputeRootShaderResourceView(4, srv_bufs[2].GetGPUVirtualAddress());
+                        }
+                        list_c.Dispatch(GROUPS_SMALL.0, GROUPS_SMALL.1, GROUPS_SMALL.2);
+                    }
+                    list_c.EndQuery(&qheap_c, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list_c.ResolveQueryData(&qheap_c, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rb_c, 0);
+                    list_c.Close().expect("close C list");
+                }
+                let cpu = t0.elapsed().as_secs_f64() * 1000.0;
+                let t1 = std::time::Instant::now();
+                fence_value += 1;
+                let v = fence_value;
+                let cmd: ID3D12CommandList = list_c.cast().expect("cast C");
+                unsafe {
+                    direct_q.ExecuteCommandLists(&[Some(cmd)]);
+                    direct_q.Signal(&fence, v).expect("signal");
+                    while fence.GetCompletedValue() < v { std::thread::yield_now(); }
+                }
+                let wall = t1.elapsed().as_secs_f64() * 1000.0;
+                let vals = unsafe { std::slice::from_raw_parts(mapped_c.cast::<u64>(), 2) };
+                let gpu = us_between(freq, vals[0], vals[1]) / 1000.0;
+                if f >= warmup { gpus.push(gpu); walls.push(wall); cpus.push(cpu); }
+                unsafe { list_c.Reset(&alloc_c, None) }.expect("reset C list");
+            }
+            eprintln!(
+                "BENCH6E C churn={} gpu_ms={:.4} wall_ms={:.4} cpu_rec_ms={:.4} dispatches={DISPATCHES_A}",
+                if churn { "on" } else { "off" },
+                median_ms(&gpus), median_ms(&walls), median_ms(&cpus)
+            );
+        }
+        unsafe { rb_c.Unmap(0, None) };
+        let _ = (&alloc_c, &list_c);
+
+        // ---- D: serial vs 2-queue overlap ----
+        if let Some(cq) = &compute_q {
+            let (alloc_d1, list_d1) = make_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("D direct list");
+            let (alloc_d2, list_d2) = make_list(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("D compute list");
+            let (qheap_d, rb_d, mapped_d) = timestamp_rig(&device, 2);
+            let record_chain = |list: &ID3D12GraphicsCommandList, groups: (u32, u32, u32), n: usize, bracket: Option<u32>| {
+                unsafe {
+                    if let Some(s) = bracket { list.EndQuery(&qheap_d, D3D12_QUERY_TYPE_TIMESTAMP, s); }
+                    list.SetDescriptorHeaps(&[Some(dheap.clone())]);
+                    list.SetComputeRootSignature(&root_sig);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRootUnorderedAccessView(1, uav_buf.GetGPUVirtualAddress());
+                    for _ in 0..n { list.Dispatch(groups.0, groups.1, groups.2); }
+                    // Stamp 1 is written by the caller (end of the whole
+                    // frame), never here: in serial mode the medium set
+                    // shares this list after the heavy chain.
+                }
+            };
+            let mut serial_gpu = Vec::new();
+            let mut serial_wall = Vec::new();
+            let mut par_gpu = Vec::new();
+            let mut par_wall = Vec::new();
+            for f in 0..total_frames {
+                // serial: heavy then medium on DIRECT, bracketed.
+                record_chain(&list_d1, GROUPS_HEAVY, HEAVY_CHAIN, Some(0));
+                record_chain(&list_d1, GROUPS_HEAVY, MED_SET, None);
+                unsafe {
+                    list_d1.EndQuery(&qheap_d, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list_d1.ResolveQueryData(&qheap_d, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rb_d, 0);
+                    list_d1.Close().expect("close D serial");
+                }
+                let t1 = std::time::Instant::now();
+                fence_value += 1;
+                let v = fence_value;
+                let cmd1: ID3D12CommandList = list_d1.cast().expect("cast D1");
+                unsafe {
+                    direct_q.ExecuteCommandLists(&[Some(cmd1)]);
+                    direct_q.Signal(&fence, v).expect("signal");
+                    while fence.GetCompletedValue() < v { std::thread::yield_now(); }
+                }
+                let swall = t1.elapsed().as_secs_f64() * 1000.0;
+                let vals = unsafe { std::slice::from_raw_parts(mapped_d.cast::<u64>(), 2) };
+                let sgpu = us_between(freq, vals[0], vals[1]) / 1000.0;
+                unsafe { list_d1.Reset(&alloc_d1, None) }.expect("reset D1");
+
+                // parallel: heavy on DIRECT (bracket start), medium on COMPUTE.
+                record_chain(&list_d1, GROUPS_HEAVY, HEAVY_CHAIN, Some(0));
+                unsafe { list_d1.Close().expect("close D heavy") };
+                record_chain(&list_d2, GROUPS_HEAVY, MED_SET, None);
+                unsafe { list_d2.Close().expect("close D med") };
+                let t2 = std::time::Instant::now();
+                fence_value += 1;
+                let pv = fence_value;
+                let cm1: ID3D12CommandList = list_d1.cast().expect("cast D1p");
+                let cm2: ID3D12CommandList = list_d2.cast().expect("cast D2p");
+                unsafe {
+                    direct_q.ExecuteCommandLists(&[Some(cm1)]);
+                    cq.ExecuteCommandLists(&[Some(cm2)]);
+                    cq.Signal(&fence, pv).expect("signal compute");
+                    direct_q.Signal(&fence, pv).expect("signal direct");
+                    while fence.GetCompletedValue() < pv { std::thread::yield_now(); }
+                }
+                let pwall = t2.elapsed().as_secs_f64() * 1000.0;
+                // GPU span: DIRECT bracket needs an end stamp after both
+                // queues drain; record it in a follow-up tiny list. The
+                // heavy list is closed, so Reset it first (its run is
+                // fence-complete). The end stamp therefore lands a
+                // submission-gap after the true parallel end; the wall
+                // overlap_ms is the primary D number.
+                unsafe { list_d1.Reset(&alloc_d1, None) }.expect("reset D1 for endstamp");
+                unsafe {
+                    list_d1.EndQuery(&qheap_d, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    list_d1.ResolveQueryData(&qheap_d, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &rb_d, 0);
+                    list_d1.Close().expect("close D endstamp");
+                }
+                fence_value += 1;
+                let ev = fence_value;
+                let cme: ID3D12CommandList = list_d1.cast().expect("cast D1e");
+                unsafe {
+                    direct_q.ExecuteCommandLists(&[Some(cme)]);
+                    direct_q.Signal(&fence, ev).expect("signal end");
+                    while fence.GetCompletedValue() < ev { std::thread::yield_now(); }
+                }
+                let pvals = unsafe { std::slice::from_raw_parts(mapped_d.cast::<u64>(), 2) };
+                let pgpu = us_between(freq, pvals[0], pvals[1]) / 1000.0;
+                unsafe { list_d1.Reset(&alloc_d1, None) }.expect("reset D1p");
+                unsafe { list_d2.Reset(&alloc_d2, None) }.expect("reset D2p");
+
+                if f >= warmup {
+                    serial_gpu.push(sgpu); serial_wall.push(swall);
+                    par_gpu.push(pgpu); par_wall.push(pwall);
+                }
+            }
+            let s_m = median_ms(&serial_wall);
+            let p_m = median_ms(&par_wall);
+            eprintln!(
+                "BENCH6E D mode=serial gpu_ms={:.4} wall_ms={:.4} heavy={HEAVY_CHAIN} med={MED_SET}",
+                median_ms(&serial_gpu), s_m
+            );
+            eprintln!(
+                "BENCH6E D mode=parallel gpu_ms={:.4} wall_ms={:.4} heavy={HEAVY_CHAIN} med={MED_SET}",
+                median_ms(&par_gpu), p_m
+            );
+            eprintln!("BENCH6E D overlap_ms={:.4}", s_m - p_m);
+            unsafe { rb_d.Unmap(0, None) };
+            let _ = (&alloc_d1, &alloc_d2, &list_d1, &list_d2);
+        } else {
+            eprintln!("BENCH6E D mode=unavailable reason=no-compute-queue");
+        }
+
+        eprintln!(
+            "BENCH6E done removed_ok={}",
+            unsafe { device.GetDeviceRemovedReason() }.is_ok()
+        );
+    }
+
 }
