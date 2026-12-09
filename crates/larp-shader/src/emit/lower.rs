@@ -6158,10 +6158,20 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    ///
+    /// With [`super::fast_legacy_mul`] (`LARP_SHADER_FAST_LEGACY_MUL=1`), every operand
+    /// pair is the plain IEEE product: no `fcmp oeq` + `or` + `select(0.0, …)` guard at
+    /// all. That differs from the legacy rule only where a factor is exactly ±0 and the
+    /// other is ±Inf or NaN (`0 × Inf` is NaN in IEEE, +0.0 in D3D9 legacy). The switch
+    /// is in `crate::SWITCHES`, so kept translations are keyed apart; off (the default)
+    /// the lowering below is byte-identical to the guarded form.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        if super::fast_legacy_mul() {
+            return self.s.m.bin(c, Bin::Mul, a, b);
         }
         if super::opt_v2_bit(super::OPT_V2_LOWER_MATH_FMAD)
             && !self.div_chain_blocks[self.cur_ir]
@@ -18838,30 +18848,60 @@ mod opt_v2_tests {
     }
 
     #[test]
-    fn opt_v2_fast_legacy_mul_keeps_zero_guard_for_dynamic_operands() {
-        // Dynamic operands loaded from root constants/buffers can hold +0.0 and +Inf
-        // even when not produced by transcendentals; dropping the zero guard turns
-        // `0.0 * Inf` from +0.0 into NaN.
+    fn fast_legacy_mul_off_keeps_zero_guard_for_dynamic_operands() {
+        // Default (fast_legacy_mul=false): dynamic operands keep the full legacy guard
+        // (`fcmp oeq` x2 + `or` + `select(0.0, …)`), so `0.0 * Inf` stays +0.0.
         let vmul_dyn = [vop2(0x07, 0, 2, 257)];
         let vmad_dyn = vop3(0x140, 0, 257, 258, 259);
 
-        let _g = OptGuard::set(true, true);
+        let _g = OptGuard::set(true, false);
         let (s_mul, _) = build_and_lower_cs(&vmul_dyn);
         assert!(
             s_mul.m.has_fcmp(),
-            "dynamic v_mul_legacy_f32 must retain zero guard even with fast_legacy_mul=true"
+            "dynamic v_mul_legacy_f32 must retain zero guard when fast_legacy_mul=false"
         );
         assert!(!s_mul.m.has_fmad());
 
         let (s_mad, _) = build_and_lower_cs(&vmad_dyn);
         assert!(
             s_mad.m.has_fcmp(),
-            "dynamic v_mad_legacy_f32 must retain zero guard even with fast_legacy_mul=true"
+            "dynamic v_mad_legacy_f32 must retain zero guard when fast_legacy_mul=false"
         );
         assert!(
             !s_mad.m.has_fmad(),
-            "dynamic v_mad_legacy_f32 must not lower to fused FMad"
+            "dynamic v_mad_legacy_f32 must not lower to fused FMad when fast_legacy_mul=false"
         );
+    }
+
+    #[test]
+    fn fast_legacy_mul_on_emits_plain_fmul_without_guard() {
+        // `LARP_SHADER_FAST_LEGACY_MUL=1`: plain IEEE fmul for every operand pair —
+        // no `fcmp oeq`, no `select(0.0, …)` guard, and no fused FMad either (the mad
+        // keeps its separate add, so rounding matches the guarded form's product).
+        let vmul_dyn = [vop2(0x07, 0, 2, 257)];
+        let vmad_dyn = vop3(0x140, 0, 257, 258, 259);
+
+        let _g = OptGuard::set(true, true);
+        let (s_mul, _) = build_and_lower_cs(&vmul_dyn);
+        assert!(
+            !s_mul.m.has_fcmp(),
+            "fast v_mul_legacy_f32 must emit no fcmp guard"
+        );
+        assert!(
+            !s_mul.m.has_fmad(),
+            "fast v_mul_legacy_f32 must emit a plain fmul, not FMad"
+        );
+
+        let (s_mad, _) = build_and_lower_cs(&vmad_dyn);
+        assert!(
+            !s_mad.m.has_fcmp(),
+            "fast v_mad_legacy_f32 must emit no fcmp guard"
+        );
+        assert!(
+            !s_mad.m.has_fmad(),
+            "fast v_mad_legacy_f32 must keep the add unfused (plain fmul + fadd)"
+        );
+        assert!(s_mad.m.has_fadd(), "fast v_mad_legacy_f32 must keep its fadd");
     }
 
     #[test]

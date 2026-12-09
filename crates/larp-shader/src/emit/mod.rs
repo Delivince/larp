@@ -335,10 +335,10 @@ pub(crate) fn opt_v2_bit(bit: u32) -> bool {
     opt_v2() && (opt_v2_mask() & bit) != 0
 }
 
-/// Opt-in IEEE `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` lowering
-/// (disabled for dynamic operands because non-transcendental inputs can still hold
-/// `+0.0` / `+Inf`; kept in `SWITCHES` for cache-key stability).
-#[allow(dead_code)]
+/// Opt-in IEEE `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` lowering:
+/// [`lower`]'s `legacy_mul` emits the plain product with no zero guard when this is on
+/// (so `0.0 × Inf` is NaN, not the legacy +0.0). Part of the translation: the switch is
+/// in `crate::SWITCHES`, so the shader cache keys on it. Off by default.
 pub(crate) fn fast_legacy_mul() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_FAST_LEGACY_MUL.get() {
