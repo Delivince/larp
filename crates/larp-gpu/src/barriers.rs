@@ -125,6 +125,20 @@ const ACCESS_RTAS_READ: u32 = 0x4000;
 const ACCESS_RTAS_WRITE: u32 = 0x8000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 
+/// Pure-read access bits: a barrier whose before AND after accesses are
+/// both non-empty subsets of these orders no writer against any reader
+/// (read-after-read). `COMMON` (0) is deliberately absent: it names "any
+/// access", writers included, so a COMMON side is never provably a read.
+/// `NO_ACCESS` is absent for the same reason (it names no access at all;
+/// a NONE sync side is already dropped by [`Read::take`]).
+const ACCESS_READONLY: u32 = ACCESS_VERTEX_BUFFER
+    | ACCESS_CONSTANT_BUFFER
+    | ACCESS_INDEX_BUFFER
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RTAS_READ;
+
 const _: () = {
     use windows::Win32::Graphics::Direct3D12::*;
     assert!(SYNC_INDEX_INPUT == D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
@@ -257,6 +271,23 @@ pub(crate) struct Texture {
 
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
+
+/// Whether texture barrier `t` is a provable no-op: same layout before
+/// and after, no discard flag (`flags & 1`), both syncs non-NONE, and both
+/// accesses non-empty pure-read subsets ([`ACCESS_READONLY`]). D3D12 needs
+/// no execution/cache ordering for read-after-read in one layout, and no
+/// layout transition occurs. Any layout change, write access, `COMMON`
+/// ("any") access, `NO_ACCESS`, or discard keeps the barrier.
+fn texture_is_read_read_noop(t: &Texture) -> bool {
+    t.layout[0] == t.layout[1]
+        && t.flags & 1 == 0
+        && t.sync[0] != SYNC_NONE
+        && t.sync[1] != SYNC_NONE
+        && t.access[0] != ACCESS_COMMON
+        && t.access[1] != ACCESS_COMMON
+        && (t.access[0] & !ACCESS_READONLY) == 0
+        && (t.access[1] & !ACCESS_READONLY) == 0
+}
 
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
@@ -712,6 +743,8 @@ fn sanitize_texture_for_compute(t: Texture) -> Texture {
 /// [`targeted_buffer_form`]. The same `D3D12_BUFFER_BARRIER` layout
 /// checks as [`wait_buffers`].
 pub(crate) fn record_buffers(list7: &ID3D12GraphicsCommandList7, entries: &[(Global, *mut std::ffi::c_void, u64, u64)]) {
+    crate::flushstat::bump(crate::flushstat::BARRIER_CALLS, 1);
+    crate::flushstat::bump(crate::flushstat::BUFFER_ENTRIES_RECORDED, entries.len() as u64);
     #[repr(C)]
     struct BufferBarrier {
         sync: [u32; 2],
@@ -855,6 +888,42 @@ impl Global {
             && access_covers(self.access[1], other.access[1])
     }
 
+    /// Whether this barrier is a pure read-after-read ordering: both
+    /// accesses are non-empty pure-read subsets ([`ACCESS_READONLY`]) and
+    /// neither sync is `NONE` (a `NONE` side orders nothing and is dropped
+    /// earlier by [`Read::take`]). Such a barrier needs no execution or
+    /// cache ordering on D3D12: the work before it only read what the work
+    /// after it reads, in (for buffers/textures) the same layout -- there
+    /// is no writer for a reader to wait for, and no layout to change.
+    /// This is the targeted-buffer case only; a GLOBAL barrier with these
+    /// accesses still orders other resources, so callers must not elide
+    /// the global form on this predicate alone (see [`Read::buffer_entry`]).
+    fn is_read_read(self) -> bool {
+        self.sync[0] != SYNC_NONE
+            && self.sync[1] != SYNC_NONE
+            && self.access[0] != ACCESS_COMMON
+            && self.access[1] != ACCESS_COMMON
+            && (self.access[0] & !ACCESS_READONLY) == 0
+            && (self.access[1] & !ACCESS_READONLY) == 0
+    }
+
+    /// Whether either access names a write (`UNORDERED_ACCESS`,
+    /// `COPY_DEST`, `RTAS_WRITE`, `RENDER_TARGET`, `DEPTH_STENCIL_WRITE`,
+    /// `RESOLVE_DEST`, `COMMON` = any access). A barrier touching a write
+    /// on either side is never elided as read-after-read.
+    fn is_write_involved(self) -> bool {
+        const WRITE: u32 = ACCESS_UNORDERED_ACCESS
+            | ACCESS_COPY_DEST
+            | ACCESS_RTAS_WRITE
+            | ACCESS_RENDER_TARGET
+            | ACCESS_DEPTH_STENCIL_WRITE
+            | ACCESS_RESOLVE_DEST;
+        self.access[0] == ACCESS_COMMON
+            || self.access[1] == ACCESS_COMMON
+            || (self.access[0] & WRITE) != 0
+            || (self.access[1] & WRITE) != 0
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn text(&self) -> String {
         format!(
@@ -984,6 +1053,10 @@ pub(crate) struct Read {
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
     says: Vec<(usize, bool)>,
+    /// Layout/touch notifications for texture barriers elided as read-after-read
+    /// no-ops: the D3D12 barrier is dropped, but `HostList::stated` must still
+    /// record the texture's layout, lifetime, and cross-queue `Touch`.
+    elided_stated: Vec<(usize, [u32; 6], u32, bool)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -1019,6 +1092,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
+    read.elided_stated.clear();
     read.twins.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
@@ -1231,14 +1305,27 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
-        self.textures.push(Texture {
+        let barrier = Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
             sub: r.sub,
             flags: r.flags,
-        });
+        };
+        // Read-after-read in one layout needs no barrier (see
+        // `texture_is_read_read_noop`): drop the D3D12 barrier here, before it
+        // joins the call, while still recording `elided_stated` so
+        // `HostList::stated` keeps the texture's lifetime, layout tracking,
+        // and cross-queue `Touch`. The twin pushes above already happened (a
+        // UAV layout is never a no-op: UNORDERED_ACCESS is a write and the
+        // layouts differ on entry/exit). `says` stays aligned with `textures`.
+        if texture_is_read_read_noop(&barrier) {
+            self.elided_stated.push((at, barrier.sub, barrier.layout[1], written_layout(r.layout[1])));
+            crate::flushstat::bump(crate::flushstat::READONLY_ELIDED, 1);
+            return;
+        }
+        self.textures.push(barrier);
         self.says.push((at, written_layout(r.layout[1])));
     }
 
@@ -1271,6 +1358,14 @@ impl Read {
     /// entry not held stays a global barrier exactly as before.
     fn buffer_entry(&mut self, g: Global, resource: usize, offset: u64, size: u64) {
         self.orders_indirect |= g.orders_indirect();
+        // Counted for the W6 diagnostics: a pure read-after-read buffer
+        // entry. It is NOT dropped here -- as a global it may still order
+        // other resources, and as a targeted buffer barrier it stays
+        // until the targeted path is proven on hardware (see REPORT.md).
+        // The count sizes the saving a future targeted elision would buy.
+        if g.is_read_read() {
+            crate::flushstat::bump(crate::flushstat::READONLY_CANDIDATE, 1);
+        }
         if g.sync[0] & SYNC_ALL != 0 || g.sync[1] & SYNC_ALL != 0 {
             crate::flushstat::bump(crate::flushstat::TITLE_BUF_SYNC_ALL, 1);
         } else {
@@ -1448,17 +1543,26 @@ pub(crate) fn scoped_copy_barriers() -> bool {
 /// `LARP_TARGETED_ENHANCED_BUFFER` (default on; `0`/`off`/`false`/`no`
 /// restores the pre-Wave-5B all-global recording in [`title_groups`]):
 /// whether a title buffer entry whose host copy is found is recorded
-/// as a targeted `D3D12_BUFFER_BARRIER` on that copy.
+/// as a targeted `D3D12_BUFFER_BARRIER` on that copy. Wave 16A fixes the
+/// parser to match this documentation: it previously required an
+/// explicit `1`, so the documented default-on never engaged unless the
+/// launcher set the variable (the live W5 line showed `targeted 0.0`
+/// with the variable unset). Unset/empty now means on; only an explicit
+/// off value (`0`/`off`/`false`/`no`) disables it.
 pub(crate) fn targeted_enhanced_buffer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_targeted_enhanced_buffer_on(std::env::var("LARP_TARGETED_ENHANCED_BUFFER").ok().as_deref()))
 }
 
 pub(crate) fn parse_targeted_enhanced_buffer_on(value: Option<&str>) -> bool {
-    matches!(
-        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "on" | "true" | "yes")
-    )
+    // Default ON (see above): unset or empty enables; an explicit off
+    // value disables; any other non-empty value enables (the historical
+    // `1`/`on`/`true`/`yes` included).
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        Some(_) => true,
+    }
 }
 
 /// Access bits a buffer barrier may name on any list. Title buffer
@@ -1514,6 +1618,23 @@ fn buffer_entry_targetable(sync: [u32; 2], access: [u32; 2]) -> bool {
     }
     if (sync[0] & SYNC_ALL != 0 && sync[0] != SYNC_ALL) || (sync[1] & SYNC_ALL != 0 && sync[1] != SYNC_ALL) {
         return false;
+    }
+    // A write access (`COPY_DEST`, `RTAS_WRITE`, `UNORDERED_ACCESS`) may
+    // not share a buffer barrier side with any other access bit (the
+    // D3D12 enhanced-barrier rule for buffer barriers; probed shapes in
+    // `Wait::buffer_for` name exactly one access a side). The title
+    // states single accesses, but widened forms (the clamp's
+    // `INDIRECT_ARGUMENT | SHADER_RESOURCE` is read+read and stands) and
+    // OR-ed pending masks can produce a write-plus-other side: refuse it
+    // targeted and keep the global fallback, which takes the pair.
+    // `Both`-role copy barriers (`COPY_SOURCE | COPY_DEST`, both copy
+    // accesses behind `SYNC_COPY`, probed legal) are not title entries
+    // and never reach this function.
+    for &a in &access {
+        let write_bits = a & (ACCESS_COPY_DEST | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS);
+        if write_bits != 0 && a.count_ones() > 1 {
+            return false;
+        }
     }
     access.iter().all(|&a| a == ACCESS_COMMON || (a & !BUFFER_ACCESS_OK) == 0)
 }
@@ -1834,6 +1955,8 @@ pub(crate) fn wait_buffers(
         }
         *slot = BufferBarrier { sync: g.sync, access: g.access, resource: raw, offset: 0, size: u64::MAX };
     }
+    crate::flushstat::bump(crate::flushstat::BARRIER_CALLS, 1);
+    crate::flushstat::bump(crate::flushstat::BUFFER_ENTRIES_RECORDED, distinct_count as u64);
     let group = D3D12_BARRIER_GROUP {
         Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: distinct_count as u32,
@@ -1872,6 +1995,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    crate::flushstat::bump(crate::flushstat::BARRIER_CALLS, 1);
     crate::flushstat::bump(crate::flushstat::BARRIERS_TOTAL, globals.len() as u64 + textures.len() as u64);
     crate::flushstat::bump(
         crate::flushstat::BARRIERS_SYNC_ALL,
@@ -1902,6 +2026,86 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// One `Barrier()` call carrying global, texture and targeted-buffer
+/// groups together ([`title_groups`]): up to three groups in one array,
+/// counted once as a call (entries by kind). The buffer entries'
+/// `D3D12_BUFFER_BARRIER` array is built here from `buffers`
+/// (`(form, raw, offset, size)`), the same shapes [`record_buffers`]
+/// records -- the caller holds the buffers (its `shadows`).
+fn record_mixed(
+    list7: &ID3D12GraphicsCommandList7,
+    globals: &[Global],
+    textures: &[Texture],
+    buffers: &[(Global, *mut std::ffi::c_void, u64, u64)],
+) {
+    crate::flushstat::bump(crate::flushstat::BARRIER_CALLS, 1);
+    crate::flushstat::bump(
+        crate::flushstat::BARRIERS_TOTAL,
+        globals.len() as u64 + textures.len() as u64 + buffers.len() as u64,
+    );
+    crate::flushstat::bump(crate::flushstat::BUFFER_ENTRIES_RECORDED, buffers.len() as u64);
+    crate::flushstat::bump(
+        crate::flushstat::BARRIERS_SYNC_ALL,
+        globals.iter().filter(|g| g.sync[0] & SYNC_ALL != 0 || g.sync[1] & SYNC_ALL != 0).count() as u64
+            + textures.iter().filter(|t| t.sync[0] & SYNC_ALL != 0 || t.sync[1] & SYNC_ALL != 0).count() as u64
+            + buffers.iter().filter(|(g, ..)| g.sync[0] & SYNC_ALL != 0 || g.sync[1] & SYNC_ALL != 0).count() as u64,
+    );
+    #[repr(C)]
+    struct BufferBarrier {
+        sync: [u32; 2],
+        access: [u32; 2],
+        resource: *mut std::ffi::c_void,
+        offset: u64,
+        size: u64,
+    }
+    const _: () = assert!(
+        std::mem::size_of::<BufferBarrier>()
+            == std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BUFFER_BARRIER>()
+    );
+    let raw: Vec<BufferBarrier> = buffers
+        .iter()
+        .map(|&(g, resource, offset, size)| BufferBarrier { sync: g.sync, access: g.access, resource, offset, size })
+        .collect();
+    let mut groups = [
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+    ];
+    let mut count = 0;
+    if !globals.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: globals.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if !textures.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: textures.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if !raw.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: raw.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: raw.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    // SAFETY: an open list; `Global`/`Texture`/`BufferBarrier` have their
+    // D3D12 counterparts' layouts (checked above and at `Global`/`Texture`),
+    // the barriers outlive the call, and the caller holds the textures and
+    // buffers they name.
+    unsafe { list7.Barrier(&groups[..count]) };
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1925,7 +2129,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers plus {} held buffer entries ({} twins given their depth textures, {} depth textures their twins)",
+                    "one Barrier call of {} global and {} texture barriers plus {} buffer barriers in the same call ({} twins given their depth textures, {} depth textures their twins)",
                     read.kept.len(),
                     read.textures.len(),
                     read.buffers.len(),
@@ -1939,6 +2143,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        }
+        for &(at, sub, layout, says) in &read.elided_stated {
+            list.stated(&read.copies[at], sub, layout, says);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -2000,9 +2207,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     *t = sanitize_texture_for_compute(*t);
                 }
             }
-            record(&list.list7, &read.kept, &read.textures);
-            if !buffer_forms.is_empty() {
-                record_buffers(&list.list7, &buffer_forms);
+            if buffer_forms.is_empty() {
+                record(&list.list7, &read.kept, &read.textures);
+            } else {
+                // One `Barrier()` call for globals + textures + targeted
+                // buffers (Wave 16A): the three groups ride a single
+                // `D3D12_BARRIER_GROUP` array instead of two calls back to
+                // back with no work between them. Entries within one call
+                // are unordered among themselves, exactly as the two calls
+                // were (nothing was recorded between them), so no ordering
+                // is lost. `record_mixed` counts the call once.
+                if !read.kept.is_empty() || !read.textures.is_empty() {
+                    crate::flushstat::bump(crate::flushstat::CALLS_COALESCED, 1);
+                }
+                record_mixed(&list.list7, &read.kept, &read.textures, &buffer_forms);
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -2013,6 +2231,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
+        read.elided_stated.clear();
         read.twins.clear();
         read.buffers.clear();
         read.shadows.clear();
@@ -2524,6 +2743,94 @@ mod coalesce_tests {
         read.host_access();
         read.coalesce_globals();
         assert_eq!(read.kept, vec![pre_widened]);
+    }
+
+    #[test]
+    fn read_read_global_is_detected_and_write_or_common_is_not() {
+        // Pure read-after-read: SRV -> SRV, VB -> SRV, copy-source reads.
+        for (a0, a1) in [
+            (ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE),
+            (super::ACCESS_VERTEX_BUFFER, ACCESS_SHADER_RESOURCE),
+            (ACCESS_COPY_SOURCE, ACCESS_INDIRECT_ARGUMENT),
+            (super::ACCESS_CONSTANT_BUFFER, super::ACCESS_INDEX_BUFFER),
+            (super::ACCESS_RTAS_READ, ACCESS_SHADER_RESOURCE),
+        ] {
+            let g = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [a0, a1] };
+            assert!(g.is_read_read(), "read-read {a0:#x}->{a1:#x} must be detected");
+            assert!(!g.is_write_involved(), "read-read {a0:#x}->{a1:#x} must not be write-involved");
+        }
+        // Any write access either side is never read-read.
+        for (a0, a1) in [
+            (ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE),
+            (ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS),
+            (ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS),
+            (ACCESS_COPY_DEST, ACCESS_COPY_SOURCE),
+            (ACCESS_COPY_SOURCE, ACCESS_COPY_DEST),
+            (super::ACCESS_RTAS_WRITE, super::ACCESS_RTAS_READ),
+            (ACCESS_SHADER_RESOURCE, super::ACCESS_RTAS_WRITE),
+        ] {
+            let g = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [a0, a1] };
+            assert!(!g.is_read_read(), "write-involved {a0:#x}->{a1:#x} must never be read-read");
+            assert!(g.is_write_involved());
+        }
+        // COMMON ("any access") either side is never provably read-only,
+        // and a NONE sync side orders nothing (dropped earlier, still not
+        // read-read here).
+        for g in [
+            Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE] },
+            Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_SHADER_RESOURCE, ACCESS_COMMON] },
+            Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Global { sync: [super::SYNC_NONE, SYNC_ALL_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] },
+            Global { sync: [SYNC_ALL_SHADING, super::SYNC_NONE], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] },
+        ] {
+            assert!(!g.is_read_read(), "COMMON/NONE barrier {g:?} must not be read-read");
+        }
+        // FULL (ALL/COMMON) is write-involved by the COMMON rule.
+        assert!(FULL.is_write_involved());
+        assert!(!FULL.is_read_read());
+    }
+
+    #[test]
+    fn texture_read_read_noop_requires_same_layout_pure_reads_no_discard() {
+        use super::{texture_is_read_read_noop, Texture, LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS};
+        let mk = |layout: [u32; 2], access: [u32; 2], sync: [u32; 2], flags: u32| Texture {
+            sync,
+            access,
+            layout,
+            resource: std::ptr::null_mut(),
+            sub: super::WHOLE,
+            flags,
+        };
+        let reads = [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE];
+        let syncs = [SYNC_ALL_SHADING, SYNC_ALL_SHADING];
+        // Same-layout read->read: elidable.
+        assert!(texture_is_read_read_noop(&mk([LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ], reads, syncs, 0)));
+        assert!(texture_is_read_read_noop(&mk([LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE], reads, syncs, 0)));
+        assert!(texture_is_read_read_noop(&mk(
+            [LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ],
+            [ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE],
+            syncs,
+            0,
+        )));
+        // Layout change: never elided, even read->read.
+        assert!(!texture_is_read_read_noop(&mk([LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE], reads, syncs, 0)));
+        assert!(!texture_is_read_read_noop(&mk([LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ], reads, syncs, 0)));
+        // Write access either side (UAV, copy-dest): never.
+        for bad in [
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+        ] {
+            assert!(!texture_is_read_read_noop(&mk([LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS], bad, syncs, 0)));
+        }
+        // COMMON ("any") and NO_ACCESS: never provably read-only.
+        assert!(!texture_is_read_read_noop(&mk([LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], syncs, 0)));
+        assert!(!texture_is_read_read_noop(&mk([LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], syncs, 0)));
+        assert!(!texture_is_read_read_noop(&mk([LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ], [super::ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE], syncs, 0)));
+        // Discard flag: the barrier discards contents -- never a no-op.
+        assert!(!texture_is_read_read_noop(&mk([LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ], reads, syncs, 1)));
+        // NONE sync side is not a proven no-op for textures here.
+        assert!(!texture_is_read_read_noop(&mk([LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ], reads, [super::SYNC_NONE, SYNC_ALL_SHADING], 0)));
     }
 }
 
@@ -3858,7 +4165,13 @@ mod tests {
         for on in ["1", "on", "true", "yes", " ON ", "True"] {
             assert!(parse_targeted_enhanced_buffer_on(Some(on)), "{on:?} must parse as on");
         }
-        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+        // Wave 16A: default ON -- unset/empty enable (the live W5 line
+        // showed the documented default never engaged); only explicit
+        // off values disable.
+        for on_by_default in [None, Some(""), Some("   ")] {
+            assert!(parse_targeted_enhanced_buffer_on(on_by_default), "{on_by_default:?} must parse as on (default)");
+        }
+        for off in [Some("0"), Some("off"), Some("false"), Some("no"), Some(" OFF ")] {
             assert!(!parse_targeted_enhanced_buffer_on(off), "{off:?} must parse as off");
         }
         // Regression guard for Wave 6E RTX 5090 finding: UAV->UAV must never target.
@@ -3898,6 +4211,14 @@ mod tests {
         // barrier Close() fails even with a legal access).
         assert!(!buffer_entry_targetable([SYNC_INDEX_INPUT, SYNC_COPY], [ACCESS_VERTEX_BUFFER, ACCESS_COPY_DEST]));
         assert!(!buffer_entry_targetable([SYNC_COPY, SYNC_INDEX_INPUT], [ACCESS_COPY_DEST, ACCESS_VERTEX_BUFFER]));
+        // Wave 16A: a write access sharing a side with any other access
+        // bit never targets (buffer-barrier write-alone rule). Read+read
+        // combinations and single writes still stand.
+        assert!(!buffer_entry_targetable([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST | ACCESS_SHADER_RESOURCE, ACCESS_COMMON]));
+        assert!(!buffer_entry_targetable([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_RTAS_WRITE | ACCESS_SHADER_RESOURCE]));
+        assert!(!buffer_entry_targetable([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE]));
+        assert!(buffer_entry_targetable([SYNC_COPY, SYNC_EXECUTE_INDIRECT], [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT]));
+        assert!(buffer_entry_targetable([SYNC_EXECUTE_INDIRECT, SYNC_ALL_SHADING], [ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]));
     }
 
     #[test]
@@ -4135,6 +4456,112 @@ mod tests {
         }
         assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
         let _ = (&heap, &buffer);
+    }
+
+    /// Wave 16A: the merged three-group `Barrier()` call (`record_mixed`:
+    /// global + texture + targeted buffer in one array) must Close() and
+    /// execute on real hardware on DIRECT and COMPUTE, like the former
+    /// two back-to-back calls did. On COMPUTE the globals/textures go
+    /// through the production sanitizers first, as `title_groups` does.
+    #[test]
+    fn mixed_barrier_call_closes_on_hardware_direct_and_compute() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let Some(device) = hardware_device() else { return };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut value = 0u64;
+
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * 1024 * 1024,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ..Default::default()
+        };
+        let mut heap_opt: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&heap_desc, &mut heap_opt) }.expect("heap");
+        let heap = heap_opt.expect("heap present");
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(&heap, 0, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }
+            .expect("placed buffer");
+        let buffer = buffer.expect("placed buffer present");
+        let raw = buffer.as_raw();
+
+        // A texture for the texture group: COMMON -> SHADER_RESOURCE
+        // (GENERIC_READ on the host), created in COMMON.
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        unsafe { device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &tex_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut texture,
+        ) }.expect("texture");
+        let texture = texture.expect("texture present");
+
+        let global = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let tex = Texture {
+            sync: [SYNC_ALL, SYNC_ALL_SHADING | SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_COMMON, LAYOUT_GENERIC_READ],
+            resource: texture.as_raw(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        let buf_form = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+
+        for list_type in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() })
+            }
+            .expect("queue");
+            let compute = list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let (mut g, mut t, mut b) = (global, tex, buf_form);
+            if compute {
+                g = sanitize_global_for_compute(g);
+                t = sanitize_texture_for_compute(t);
+                b = targeted_buffer_form(b, true, true).expect("compute targeted buffer form");
+            }
+            let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                record_mixed(l7, &[g], &[t], &[(b, raw, 0, u64::MAX)]);
+            });
+            assert!(closed.is_ok(), "mixed 3-group Barrier() on {list_type:?} must close: {:?}", closed.err());
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+        let _ = (&heap, &buffer, &texture);
     }
 
 }

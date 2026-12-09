@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
-use super::{Fallback, GraphicsState, with_rect_fallback};
+use super::{Fallback, GraphicsState, RectGsKey, insert_rect_gs, with_rect_fallback};
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -14,6 +14,21 @@ fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
     let mut graphics = GraphicsState::default();
     graphics.set_input_layout(names, fields.iter().copied());
     graphics
+}
+
+#[test]
+fn rectangle_geometry_cache_replaces_entries_and_stays_bounded() {
+    let key = |vertex: u8| RectGsKey([vertex; 32], Some([9; 32]), false);
+    let mut cache = std::collections::HashMap::<RectGsKey, std::sync::Arc<[u8]>>::new();
+    insert_rect_gs(&mut cache, key(1), std::sync::Arc::from([1, 2]), 2);
+    insert_rect_gs(&mut cache, key(2), std::sync::Arc::from([3, 4]), 2);
+    insert_rect_gs(&mut cache, key(1), std::sync::Arc::from([5, 6]), 2);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(&*cache[&key(1)], &[5, 6]);
+
+    insert_rect_gs(&mut cache, key(3), std::sync::Arc::from([7, 8]), 2);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(&*cache[&key(3)], &[7, 8]);
 }
 
 const PER_VERTEX: u32 = 0;

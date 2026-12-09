@@ -55,7 +55,28 @@ pub(crate) const TITLE_BUF_TARGETED: usize = 24;
 /// Enhanced buffer entries that fell back to a global barrier (patch 02:
 /// switch off, buffer unmapped, or refused by the safety rules).
 pub(crate) const TITLE_BUF_FALLBACK: usize = 25;
-const COUNTERS: usize = 26;
+/// `Barrier()` calls actually issued (Wave 16A): `record` +
+/// `record_mixed` + `record_buffers` + `wait_buffers`, one per call.
+/// `BARRIERS_TOTAL` counts entries, this counts calls, so
+/// entries-per-call is visible (the pipeline drain is per call).
+pub(crate) const BARRIER_CALLS: usize = 26;
+/// Targeted buffer entries recorded (Wave 16A): `record_buffers` +
+/// `record_mixed` buffer groups + `wait_buffers` entries. Previously
+/// these rode no counter, so `BARRIERS_TOTAL` understated them.
+pub(crate) const BUFFER_ENTRIES_RECORDED: usize = 27;
+/// Texture read-after-read no-ops elided in `Read::texture` (Wave 16A):
+/// same layout, pure-read accesses both sides, no discard.
+pub(crate) const READONLY_ELIDED: usize = 28;
+/// Buffer read-after-read candidates counted in `Read::buffer_entry`
+/// (Wave 16A): provably read-only, but still recorded (global ordering
+/// may matter; targeted elision awaits a hardware probe). Sizes the
+/// future saving.
+pub(crate) const READONLY_CANDIDATE: usize = 29;
+/// Title calls whose globals+textures+buffers now ride one `Barrier()`
+/// call (Wave 16A `record_mixed` merge): calls avoided by coalescing
+/// the former two back-to-back calls into one.
+pub(crate) const CALLS_COALESCED: usize = 30;
+const COUNTERS: usize = 31;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -167,6 +188,19 @@ pub(crate) fn report(frames: f64) {
         if top.is_empty() { "none".to_owned() } else { top.join(", ") },
         range as f64 / frames,
     );
+    // Wave 16A (W6): Barrier() calls vs entries, and read-only elisions.
+    // `barriers total` above counts only record()'s global+texture
+    // entries; `buffer entries` adds the targeted/wait_buffers entries
+    // it never counted, and `calls` is the drain count (one pipeline
+    // flush per call, not per entry).
+    tracing::info!(
+        "  gpu flushes per frame (W6): barrier calls {:.1} (coalesced {:.1}), buffer entries {:.1}; readonly elided {:.1} candidate {:.1}",
+        v[BARRIER_CALLS],
+        v[CALLS_COALESCED],
+        v[BUFFER_ENTRIES_RECORDED],
+        v[READONLY_ELIDED],
+        v[READONLY_CANDIDATE],
+    );
 }
 
 #[cfg(test)]
@@ -200,4 +234,4 @@ mod tests {
             [(0u32, 0u32), (1, 0), (2, 0), (3, 0), (0, 1), (0, 2), (4, 0), (8, 0)].iter().map(|&(f, c)| sync_slot(f, c)).collect();
         assert!(slots.len() > 1, "pairs all hashed to one cell: {slots:?}");
     }
-}
+}

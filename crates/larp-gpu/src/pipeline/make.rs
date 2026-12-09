@@ -2793,6 +2793,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -2824,6 +2825,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            full_hash: *blake3::hash(name.as_bytes()).as_bytes(),
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

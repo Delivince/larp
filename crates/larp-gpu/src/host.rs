@@ -1546,6 +1546,145 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Until this moment ([`now_ms`]) the host is short of memory
+/// ([`relieve`]); 0: it has not been.
+static RELIEF_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the host refused memory in the last three seconds ([`relieve`]):
+/// idle host copies of title memory then go after the shortest wait
+/// (`crate::shadow::let_go_idle`).
+pub(crate) fn relieving() -> bool {
+    let until = RELIEF_UNTIL.load(Ordering::Relaxed);
+    until != 0 && now_ms() < until
+}
+
+/// The host refused memory (`E_OUTOFMEMORY`): the command allocators kept
+/// reset for reuse go now (`crate::allocators::relieve`), and for three
+/// seconds the sweep lets idle host copies of title memory go after the
+/// shortest wait. Only what nothing holds goes, and only under locks that
+/// are taken last (the allocators' free list), so it may be called with
+/// any lock of the layer held.
+pub(crate) fn relieve() {
+    RELIEF_UNTIL.store(now_ms() + 3_000, Ordering::Relaxed);
+    let allocators = crate::allocators::relieve();
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    if TOLD.fetch_add(1, Ordering::Relaxed) < 32 {
+        tracing::warn!(
+            free_allocators = allocators,
+            "out of host memory: kept command allocators let go, idle host copies go sooner; trying again"
+        );
+    }
+}
+
+/// `E_OUTOFMEMORY`, the only refusal [`again_on_oom`] tries again.
+const OOM: windows::core::HRESULT = windows::core::HRESULT(0x8007_000E_u32 as i32);
+
+/// The waits, in milliseconds, before each new try of [`again_on_oom`]:
+/// five tries over about two seconds (the card finishing work gives memory
+/// back too).
+const OOM_WAITS_MS: [u64; 5] = [10, 50, 200, 500, 1_000];
+
+/// `make` again after [`relieve`] while the host refuses it for lack of
+/// memory (`E_OUTOFMEMORY` only: a removed device, an invalid call or any
+/// other refusal is returned at once), up to five times over about two
+/// seconds; then its last result.
+pub(crate) fn again_on_oom<T>(make: impl FnMut() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    again_on_oom_with(make, relieve, |ms| std::thread::sleep(std::time::Duration::from_millis(ms)))
+}
+
+/// [`again_on_oom`] with its relief and its wait given.
+fn again_on_oom_with<T>(
+    mut make: impl FnMut() -> windows::core::Result<T>,
+    mut relieve: impl FnMut(),
+    mut wait: impl FnMut(u64),
+) -> windows::core::Result<T> {
+    let mut result = make();
+    for ms in OOM_WAITS_MS {
+        match &result {
+            Err(e) if e.code() == OOM => {
+                relieve();
+                wait(ms);
+                result = make();
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod oom_tests {
+    use super::*;
+
+    fn refused(code: u32) -> windows::core::Error {
+        windows::core::Error::from(windows::core::HRESULT(code as i32))
+    }
+
+    #[test]
+    fn only_out_of_memory_is_tried_again() {
+        // E_INVALIDARG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG.
+        for code in [0x8007_0057_u32, 0x887A_0005, 0x887A_0006] {
+            let (mut tries, mut relieved) = (0, 0);
+            let r: windows::core::Result<()> = again_on_oom_with(
+                || {
+                    tries += 1;
+                    Err(refused(code))
+                },
+                || relieved += 1,
+                |_| {},
+            );
+            assert_eq!(r.unwrap_err().code().0 as u32, code);
+            assert_eq!((tries, relieved), (1, 0), "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn out_of_memory_is_relieved_and_tried_again_until_made() {
+        let (mut tries, mut relieved, mut waited) = (0, 0, Vec::new());
+        let r = again_on_oom_with(
+            || {
+                tries += 1;
+                if tries < 3 { Err(refused(0x8007_000E)) } else { Ok(7) }
+            },
+            || relieved += 1,
+            |ms| waited.push(ms),
+        );
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!((tries, relieved), (3, 2));
+        assert_eq!(waited, [10, 50]);
+    }
+
+    #[test]
+    fn out_of_memory_is_tried_again_five_times_at_most() {
+        let (mut tries, mut relieved, mut waited) = (0, 0, 0);
+        let r: windows::core::Result<()> = again_on_oom_with(
+            || {
+                tries += 1;
+                Err(refused(0x8007_000E))
+            },
+            || relieved += 1,
+            |ms| waited += ms,
+        );
+        assert_eq!(r.unwrap_err().code(), OOM);
+        assert_eq!((tries, relieved, waited), (6, 5, 1_760));
+    }
+
+    #[test]
+    fn a_later_other_refusal_ends_the_tries() {
+        let mut tries = 0;
+        let r: windows::core::Result<()> = again_on_oom_with(
+            || {
+                tries += 1;
+                Err(refused(if tries == 1 { 0x8007_000E } else { 0x887A_0005 }))
+            },
+            || {},
+            |_| {},
+        );
+        assert_eq!(r.unwrap_err().code().0 as u32, 0x887A_0005);
+        assert_eq!(tries, 2);
+    }
+}
+
 /// The commit headroom on the host in bytes: the memory the system could
 /// still hand out before the commit limit — RAM plus the pagefile — is
 /// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
@@ -9289,14 +9428,14 @@ impl Host {
     fn own_pair_for(&self, list_type: D3D12_COMMAND_LIST_TYPE) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
         // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
+        let made: windows::core::Result<Prelude> = again_on_oom(|| unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(list_type)?;
                 let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, list_type, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
-        };
+        });
         match made {
             Ok(pair) => Some(pair),
             Err(e) => {
@@ -9438,16 +9577,54 @@ impl Host {
     /// and the others), open on one of this thread's allocators: one whose
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
+    /// Collects leases and held shadows from every finished entry in `pool`
+    /// (`submission <= finished`) and removes at most one finished list for
+    /// immediate reuse. Draining finished `held` vectors out of `pool` avoids
+    /// pinning retired shadows until their list slot happens to be popped.
+    fn take_finished_small<Le, Li, H>(
+        pool: &mut Vec<(u64, Option<Le>, Li, Vec<H>)>,
+        finished: u64,
+    ) -> (Option<Li>, Vec<Le>, Vec<H>) {
+        let mut dropped_leases = Vec::new();
+        let mut dropped_held = Vec::new();
+        let mut reusable_idx = None;
+        for (i, (n, lease, _, held)) in pool.iter_mut().enumerate() {
+            if *n <= finished {
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
+                if !held.is_empty() {
+                    dropped_held.append(held);
+                }
+                if reusable_idx.is_none() {
+                    reusable_idx = Some(i);
+                }
+            }
+        }
+        let kept = reusable_idx.map(|i| pool.swap_remove(i).2);
+        (kept, dropped_leases, dropped_held)
+    }
+
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (kept, mut dropped_leases, dropped_held) = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            Self::take_finished_small(&mut pool, finished)
         };
+        if !dropped_held.is_empty() {
+            reap_now(0, dropped_held);
+        }
+        if !dropped_leases.is_empty() {
+            // If FREE is currently empty, reset one allocator inline so
+            // `allocators::open()` below can reuse it without creating a new
+            // D3D12 command allocator; offload the rest to `larp-reaper`.
+            if !crate::allocators::has_free(crate::allocators::DIRECT) {
+                drop(dropped_leases.pop());
+            }
+            if !dropped_leases.is_empty() {
+                reap_now(0, dropped_leases);
+            }
+        }
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::DIRECT)?,
@@ -9832,7 +10009,8 @@ impl Host {
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
-            // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
+            // (offloaded to `larp-reaper` outside COPY_LISTS so allocator.Reset()
+            // does not stall the submit thread).
             for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 if let Some(l) = lease.take() {
                     dropped_leases.push(l);
@@ -9840,7 +10018,14 @@ impl Host {
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
-        drop(dropped_leases);
+        if !dropped_leases.is_empty() {
+            if !crate::allocators::has_free(crate::allocators::COPY) {
+                drop(dropped_leases.pop());
+            }
+            if !dropped_leases.is_empty() {
+                reap_now(0, dropped_leases);
+            }
+        }
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
@@ -16795,8 +16980,9 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+/// wrote), leaving pages that are not mapped alone. Whether every byte was
+/// written: if not, a 4 KiB piece or more was not (others may have been).
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -16830,17 +17016,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
-        return;
+        return true;
     }
+    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
+                    all = false;
                     crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
                 }
             });
         }
     });
+    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -22801,6 +22990,37 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn take_finished_small_drains_all_finished_leases_and_held_while_reusing_one_list() {
+        let mut pool = vec![
+            (10u64, Some("lease-10"), "list-10", vec!["shadow-10a", "shadow-10b"]),
+            (12u64, Some("lease-12"), "list-12", vec!["shadow-12"]),
+            (15u64, Some("lease-15"), "list-15", vec!["shadow-15"]),
+        ];
+
+        // When nothing has finished yet, pool is untouched.
+        let (kept0, leases0, held0) = Host::take_finished_small(&mut pool, 9);
+        assert_eq!(kept0, None);
+        assert!(leases0.is_empty());
+        assert!(held0.is_empty());
+        assert_eq!(pool.len(), 3);
+
+        let (kept, leases, held) = Host::take_finished_small(&mut pool, 12);
+        assert_eq!(kept, Some("list-10"));
+        assert_eq!(leases, vec!["lease-10", "lease-12"]);
+        assert_eq!(held, vec!["shadow-10a", "shadow-10b", "shadow-12"]);
+
+        // Entry 12 remains in pool for future list reuse, with lease and held already drained.
+        // In-flight entry 15 is untouched.
+        assert_eq!(pool.len(), 2);
+        let e12 = pool.iter().find(|(n, ..)| *n == 12).expect("entry 12 kept for list reuse");
+        assert!(e12.1.is_none());
+        assert!(e12.3.is_empty());
+        let e15 = pool.iter().find(|(n, ..)| *n == 15).expect("in-flight entry 15 untouched");
+        assert_eq!(e15.1, Some("lease-15"));
+        assert_eq!(e15.3, vec!["shadow-15"]);
     }
 }
 

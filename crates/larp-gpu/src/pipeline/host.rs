@@ -901,14 +901,35 @@ impl HostPipeline {
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
-        // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
+        // fall back on what `draw` does for rectangles. The generated
+        // bytes depend only on the vertex/pixel hashes and the quad
+        // variant, so they are cached (replacements bypass the cache,
+        // upstream #5103); the cache clears at 4,096 entries.
+        let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES {
-            let ps = picked.get(1);
-            let vs = &picked[0].host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+            let vertex = &stages[0].0;
+            let vs = &picked[0].host;
+            let pixel = stages.get(1).map(|(shader, _, _)| shader.full_hash);
+            let replaced = picked.iter().take(2).any(|t| t.replaced);
+            let quad = stages.get(1).is_some_and(|&(_, _, q)| q);
+            let key = RectGsKey(vertex.full_hash, pixel, quad);
+            let cached = (!replaced)
+                .then(|| rect_gs_cache().read().unwrap_or_else(|error| error.into_inner()).get(&key).cloned())
+                .flatten();
+            if let Some(cached) = cached {
+                rect_gs = Some(cached);
+            } else {
+                let ps = picked.get(1);
+                match larp_shader::emit::rect_list_gs(&vs.dxil, ps.map(|t| &t.host.dxil[..])) {
+                    Ok(gs) => {
+                        let gs: Arc<[u8]> = Arc::from(gs);
+                        if !replaced {
+                            remember_rect_gs(key, gs.clone());
+                        }
+                        rect_gs = Some(gs);
+                    }
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+                }
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -945,8 +966,8 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+        let name = |gs: Option<&[u8]>| match gs {
+            Some(gs) => super::blobs::name("graphics rectangles", root_blob, &[dxil(0), dxil(1), gs], &state),
             None => super::blobs::name("graphics", root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -972,7 +993,7 @@ impl HostPipeline {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&desc, &name(rect_gs.as_deref().filter(|_| with_gs)))
             },
             super::blobs::passed_over,
             || {
@@ -1292,6 +1313,32 @@ fn mesh_pipeline(
 /// description at.
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
+}
+
+/// Generated rectangle geometry shaders, keyed by the full vertex and
+/// pixel shader hashes and the quad variant (upstream #5103). Replacement
+/// shaders bypass the cache; it clears at [`RECT_GS_CACHE_LIMIT`] entries
+/// to bound retained memory.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RectGsKey([u8; 32], Option<[u8; 32]>, bool);
+type RectGsCache = RwLock<HashMap<RectGsKey, Arc<[u8]>>>;
+const RECT_GS_CACHE_LIMIT: usize = 4096;
+
+fn rect_gs_cache() -> &'static RectGsCache {
+    static CACHE: OnceLock<RectGsCache> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn remember_rect_gs(key: RectGsKey, shader: Arc<[u8]>) {
+    let mut cache = rect_gs_cache().write().unwrap_or_else(|error| error.into_inner());
+    insert_rect_gs(&mut cache, key, shader, RECT_GS_CACHE_LIMIT);
+}
+
+fn insert_rect_gs(cache: &mut HashMap<RectGsKey, Arc<[u8]>>, key: RectGsKey, shader: Arc<[u8]>, limit: usize) {
+    if cache.len() >= limit && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, shader);
 }
 
 /// A stage's translation: its program's quad mask variant, the one that reads
@@ -2059,6 +2106,7 @@ mod direct_tests {
             Arc::new(Shader {
                 stage,
                 hash: stage.to_owned(),
+                full_hash: *blake3::hash(stage.as_bytes()).as_bytes(),
                 container: Vec::new(),
                 translated: translated(host),
                 quad: OnceLock::new(),
@@ -2113,6 +2161,7 @@ mod direct_tests {
         Arc::new(Shader {
             stage: "stage",
             hash: "stage".to_owned(),
+            full_hash: *blake3::hash(b"stage").as_bytes(),
             container: Vec::new(),
             translated: cell,
             quad: OnceLock::new(),
