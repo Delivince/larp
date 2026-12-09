@@ -785,7 +785,8 @@ impl Spans {
         self.0.range(..to).next_back().is_some_and(|(_, &end)| end > from)
     }
 
-    fn add(&mut self, mut from: u64, mut to: u64, scratch: &mut Vec<u64>) {
+    fn add(&mut self, mut from: u64, mut to: u64, scratch: &mut Vec<u64>) -> (usize, usize) {
+        let before = self.0.len();
         if let Some((&a, &b)) = self.0.range(..=from).next_back()
             && b >= from
         {
@@ -800,6 +801,7 @@ impl Spans {
             }
         }
         self.0.insert(from, to);
+        (before, self.0.len())
     }
 }
 
@@ -851,19 +853,58 @@ fn ordered_copies(items: &[(usize, u64, u64, u32)]) -> bool {
     true
 }
 
+/// Bounds the temporary copy planner's per-thread high-water memory after a
+/// burst. Items is the dominant allocation (32 bytes per copy); auxiliary
+/// vectors and the span maps use the same small retention ceiling as the
+/// other host-side scratch pools.
+const COPY_RUNS_ITEMS_KEEP_BYTES: usize = 4 << 20;
+const COPY_RUNS_SPAN_KEEP_ENTRIES: usize = 4096;
+
+fn trim_copy_runs_vec<T>(items: &mut Vec<T>, keep_bytes: usize, batch_len: usize) {
+    items.clear();
+    let keep_capacity = (keep_bytes / std::mem::size_of::<T>()).max(batch_len);
+    if items.capacity() > keep_capacity {
+        items.shrink_to(keep_capacity);
+    }
+}
+
+fn trim_copy_runs_scratch(
+    items: &mut Vec<(usize, u64, u64, u32)>,
+    state: &mut Vec<u8>,
+    cluster_spans: &mut Spans,
+    run_map: &mut FastMap<usize, GenSpans>,
+    retained_spans: &mut usize,
+    scratch: &mut Vec<u64>,
+    batch_len: usize,
+) {
+    trim_copy_runs_vec(items, COPY_RUNS_ITEMS_KEEP_BYTES, batch_len);
+    trim_copy_runs_vec(state, KEEP_BYTES, batch_len);
+    cluster_spans.0.clear();
+    trim_copy_runs_vec(scratch, KEEP_BYTES, batch_len);
+
+    // HashMap capacity excludes the BTreeMap nodes owned by each value.
+    // Keep an O(1) count of those nodes so checking the bound adds no scan
+    // over the copy planner's hot path.
+    if batch_len < COPY_RUNS_SPAN_KEEP_ENTRIES
+        && (run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES
+            || *retained_spans > COPY_RUNS_SPAN_KEEP_ENTRIES)
+    {
+        run_map.clear();
+        *retained_spans = 0;
+        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
+            run_map.shrink_to_fit();
+        }
+    }
+}
+
 fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
-    if n == 0 {
-        return Vec::new();
-    }
-    if n == 1 {
-        return vec![vec![0]];
-    }
     thread_local! {
         static COPY_RUNS_SCRATCH: std::cell::RefCell<(
             Vec<(usize, u64, u64, u32)>,
             Vec<u8>,
             Spans,
             FastMap<usize, GenSpans>,
+            usize,
             Vec<u64>,
             u32,
         )> = std::cell::RefCell::new((
@@ -871,12 +912,27 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             Vec::new(),
             Spans::default(),
             FastMap::default(),
+            0,
             Vec::new(),
             0,
         ));
     }
     COPY_RUNS_SCRATCH.with(|cell| {
-        let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
+        let (
+            items, state, cluster_spans, run_map, retained_spans, scratch, gen_ctr,
+        ) = &mut *cell.borrow_mut();
+        if n == 0 {
+            trim_copy_runs_scratch(
+                items, state, cluster_spans, run_map, retained_spans, scratch, n,
+            );
+            return Vec::new();
+        }
+        if n == 1 {
+            trim_copy_runs_scratch(
+                items, state, cluster_spans, run_map, retained_spans, scratch, n,
+            );
+            return vec![vec![0]];
+        }
         items.clear();
         if items.capacity() < n {
             items.reserve(n - items.capacity());
@@ -890,6 +946,9 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             items.push((to, at, at.saturating_add(len), i as u32));
         }
         if n >= 16 && ordered_copies(items) {
+            trim_copy_runs_scratch(
+                items, state, cluster_spans, run_map, retained_spans, scratch, n,
+            );
             return vec![(0..n).collect()];
         }
         // Sort by (buffer, start offset) so overlapping intervals on the same
@@ -984,6 +1043,9 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         }
 
         if kept_count == 0 {
+            trim_copy_runs_scratch(
+                items, state, cluster_spans, run_map, retained_spans, scratch, n,
+            );
             return Vec::new();
         }
         if !any_clustered {
@@ -993,6 +1055,9 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                     only.push(i);
                 }
             }
+            trim_copy_runs_scratch(
+                items, state, cluster_spans, run_map, retained_spans, scratch, n,
+            );
             return vec![only];
         }
 
@@ -1001,6 +1066,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
         *gen_ctr = gen_ctr.wrapping_add(1);
         if *gen_ctr == 0 {
             run_map.clear();
+            *retained_spans = 0;
             *gen_ctr = 1;
         }
         let mut cur_gen = *gen_ctr;
@@ -1028,22 +1094,22 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 *gen_ctr = gen_ctr.wrapping_add(1);
                 if *gen_ctr == 0 {
                     run_map.clear();
+                    *retained_spans = 0;
                     *gen_ctr = 1;
                 }
                 cur_gen = *gen_ctr;
             }
             let entry = run_map.entry(to).or_default();
             if entry.gen_id != cur_gen {
+                *retained_spans = (*retained_spans).saturating_sub(entry.spans.0.len());
                 entry.spans.0.clear();
                 entry.gen_id = cur_gen;
             }
-            entry.spans.add(at, end_at, scratch);
+            let (before, after) = entry.spans.add(at, end_at, scratch);
+            *retained_spans = (*retained_spans).saturating_sub(before).saturating_add(after);
             runs.last_mut().unwrap().push(i);
         }
-        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
-            run_map.clear();
-            run_map.shrink_to_fit();
-        }
+        trim_copy_runs_scratch(items, state, cluster_spans, run_map, retained_spans, scratch, n);
         runs
     })
 }
@@ -1110,6 +1176,135 @@ mod oversized_generation_tests {
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    #[test]
+    fn large_batches_keep_warm_scratch_and_span_maps() {
+        const COPIES: usize = 200_000;
+        let mut items = Vec::with_capacity(COPIES);
+        let mut state = Vec::with_capacity(COPIES);
+        let mut scratch = Vec::with_capacity(COPIES);
+        items.resize(COPIES, (0, 0, 0, 0));
+        state.resize(COPIES, 0);
+        scratch.resize(COPIES, 0);
+        let mut cluster_spans = Spans::default();
+        let mut run_map = FastMap::default();
+        let mut generation = GenSpans::default();
+        generation.spans.0.insert(0, 4);
+        run_map.insert(1usize, generation);
+        let mut retained_spans = 1usize;
+        let capacities = (items.capacity(), state.capacity(), scratch.capacity());
+
+        trim_copy_runs_scratch(
+            &mut items,
+            &mut state,
+            &mut cluster_spans,
+            &mut run_map,
+            &mut retained_spans,
+            &mut scratch,
+            COPIES,
+        );
+
+        assert_eq!((items.capacity(), state.capacity(), scratch.capacity()), capacities);
+        assert_eq!(retained_spans, 1);
+        assert_eq!(run_map.len(), 1);
+    }
+
+    #[test]
+    fn span_add_reports_before_and_after_counts_for_retention_accounting() {
+        let mut spans = Spans::default();
+        let mut scratch = Vec::new();
+
+        assert_eq!(spans.add(0, 10, &mut scratch), (0, 1));
+        assert_eq!(spans.add(20, 30, &mut scratch), (1, 2));
+        assert_eq!(spans.add(5, 25, &mut scratch), (2, 1));
+        assert_eq!(spans.add(40, 50, &mut scratch), (1, 2));
+    }
+
+    #[test]
+    fn oversized_copy_batches_release_high_water_scratch_and_nested_span_nodes() {
+        const COPIES: usize = 200_000;
+        let mut items = Vec::with_capacity(COPIES);
+        let mut state = Vec::with_capacity(COPIES);
+        let mut scratch = Vec::with_capacity(COPIES);
+        items.resize(COPIES, (0, 0, 0, 0));
+        state.resize(COPIES, 0);
+        scratch.resize(COPIES, 0);
+        let mut cluster_spans = Spans::default();
+        for i in 0..10_000u64 {
+            cluster_spans.0.insert(i * 2, i * 2 + 1);
+        }
+        let mut run_map = FastMap::default();
+        let mut generation = GenSpans::default();
+        for i in 0..10_000u64 {
+            generation.spans.0.insert(i * 2, i * 2 + 1);
+        }
+        run_map.insert(7usize, generation);
+        let mut retained_spans = 10_000usize;
+
+        let item_bytes_before = items.capacity() * std::mem::size_of::<(usize, u64, u64, u32)>();
+        let state_bytes_before = state.capacity() * std::mem::size_of::<u8>();
+        let scratch_bytes_before = scratch.capacity() * std::mem::size_of::<u64>();
+        let span_entries_before = cluster_spans.0.len()
+            + run_map.values().map(|entry| entry.spans.0.len()).sum::<usize>();
+
+        trim_copy_runs_scratch(
+            &mut items,
+            &mut state,
+            &mut cluster_spans,
+            &mut run_map,
+            &mut retained_spans,
+            &mut scratch,
+            0,
+        );
+
+        let item_bytes_after = items.capacity() * std::mem::size_of::<(usize, u64, u64, u32)>();
+        let state_bytes_after = state.capacity() * std::mem::size_of::<u8>();
+        let scratch_bytes_after = scratch.capacity() * std::mem::size_of::<u64>();
+        let span_entries_after = cluster_spans.0.len()
+            + run_map.values().map(|entry| entry.spans.0.len()).sum::<usize>();
+
+        assert!(item_bytes_after <= COPY_RUNS_ITEMS_KEEP_BYTES);
+        assert!(state_bytes_after <= KEEP_BYTES);
+        assert!(scratch_bytes_after <= KEEP_BYTES);
+        assert_eq!(span_entries_after, 0);
+        assert_eq!(retained_spans, 0);
+        assert!(item_bytes_before + state_bytes_before + scratch_bytes_before
+            > item_bytes_after + state_bytes_after + scratch_bytes_after + (3 << 20));
+        let bytes_before = item_bytes_before + state_bytes_before + scratch_bytes_before;
+        let bytes_after = item_bytes_after + state_bytes_after + scratch_bytes_after;
+        println!("synthetic copy-runs scratch A/B: {bytes_before} -> {bytes_after} bytes (-{} bytes); retained span nodes: {} -> {}",
+            bytes_before - bytes_after, span_entries_before, span_entries_after
+        );
+        assert_eq!(span_entries_before, 20_000);
+    }
+
+    #[test]
+    fn small_copy_batches_keep_warm_scratch_capacity() {
+        let mut items = Vec::with_capacity(64);
+        let mut state = Vec::with_capacity(64);
+        let mut scratch = Vec::with_capacity(64);
+        let mut cluster_spans = Spans::default();
+        let mut run_map = FastMap::default();
+        let mut generation = GenSpans::default();
+        generation.spans.0.insert(0, 4);
+        run_map.insert(1usize, generation);
+        let mut retained_spans = 1usize;
+        let capacities = (items.capacity(), state.capacity(), scratch.capacity());
+
+        trim_copy_runs_scratch(
+            &mut items,
+            &mut state,
+            &mut cluster_spans,
+            &mut run_map,
+            &mut retained_spans,
+            &mut scratch,
+            64,
+        );
+
+        assert_eq!((items.capacity(), state.capacity(), scratch.capacity()), capacities);
+        assert_eq!(run_map.values().map(|entry| entry.spans.0.len()).sum::<usize>(), 1);
+        assert_eq!(retained_spans, 1);
+    }
 
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
