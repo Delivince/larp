@@ -321,6 +321,14 @@ impl LoadedImage {
             .map(|section| section.characteristics & SCN_MEM_EXECUTE != 0)
     }
 
+    /// Whether the `len` bytes at the address `at` lie in one of the image's
+    /// code sections.
+    pub(crate) fn holds_code(&self, at: usize, len: u32) -> bool {
+        at.checked_sub(self.base())
+            .and_then(|rva| u32::try_from(rva).ok())
+            .is_some_and(|rva| self.in_code(rva, len) == Some(true))
+    }
+
     fn pointer_slot(&self, rva: u32) -> Result<*mut usize, SlotError> {
         if !rva
             .checked_add(8)
