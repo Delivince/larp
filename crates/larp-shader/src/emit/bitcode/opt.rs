@@ -3176,7 +3176,7 @@ impl Module {
                     false
                 } else {
                     let px = self.float_nonneg_info_cached(*x, 24, memo, visiting);
-                    src(*x) || !(px.no_nan && px.bound.is_some_and(|b| b <= 65504.0))
+                    src(*x) || !(px.no_nan && px.bound.is_some_and(|b| b <= 15.0))
                 }
             }
             Op::Cast(_, x) => {
