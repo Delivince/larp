@@ -123,7 +123,7 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | WIDE | DOM
 /// Every default pass.
 pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 /// Opt-in module passes enabled separately via `LARP_SHADER_OPT_LICM`.
-pub const OPT_IN: u32 = LICM | BARRIERS | HOIST | SINK;
+pub const OPT_IN: u32 = LICM | BARRIERS | HOIST;
 /// Live-range sinking ([`Module::sink_live_ranges`], Wave 13B): single-use
 /// cheap pure values whose only use is far downstream move to just before
 /// that use, shortening the live range the DXC/NV register allocator must
@@ -132,7 +132,7 @@ pub const OPT_IN: u32 = LICM | BARRIERS | HOIST | SINK;
 /// `LARP_SHADER_OPT_LICM` (bit 16384; e.g. `17152` = `768 | SINK`).
 pub const SINK: u32 = 16384;
 /// Every module pass, including opt-in passes.
-pub const ALL_MODULE: u32 = MODULE | OPT_IN;
+pub const ALL_MODULE: u32 = MODULE | OPT_IN | SINK;
 
 /// `LARP_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally (`Module::can_hoist`): 1 (the default) constant buffer rows at constant
