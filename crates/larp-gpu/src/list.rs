@@ -1821,6 +1821,15 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        if list.is_compute() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "async compute queue: a resolve recorded on a COMPUTE command list is dropped (said once)"
+                )
+            });
+            return;
+        }
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
@@ -1902,6 +1911,15 @@ extern "system" fn clear_rtv(
     });
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
+    if list.is_compute() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "async compute queue: a clear of a render target recorded on a COMPUTE command list is dropped (said once)"
+            )
+        });
+        return;
+    }
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
@@ -1951,6 +1969,15 @@ extern "system" fn clear_dsv(
     crate::passrec::clear(list, record.resource as usize, || {
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
+    if list.is_compute() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "async compute queue: a clear of a depth target recorded on a COMPUTE command list is dropped (said once)"
+            )
+        });
+        return;
+    }
     const DEPTH_WRITE: u32 = 0x10;
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
@@ -2229,6 +2256,11 @@ mod state {
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         with_state(this, |list, s| s.set_topology(list, topology));
     }
+    // The setters below follow the same rule: on a title compute list
+    // (host COMPUTE list) the graphics fixed-function setters are
+    // DIRECT-only commands, so only the layer's cached state is taken
+    // (`State::set_*` on a compute list records nothing; see
+    // `crate::draw`).
     pub(super) extern "system" fn viewports(
         this: This,
         count: u32,

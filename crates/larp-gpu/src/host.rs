@@ -3951,6 +3951,10 @@ pub(crate) struct HostList {
     notes: Mutex<Vec<Note>>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
+    /// Ring of the last recorded op tags of this recording (for the
+    /// `did not close` report; always kept, diagnostics or not, so the
+    /// line is there when the failure is). Cleared at [`HostList::clear`].
+    recent_ops: Mutex<std::collections::VecDeque<std::borrow::Cow<'static, str>>>,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -8923,6 +8927,7 @@ impl Host {
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
+                recent_ops: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -13519,8 +13524,19 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let (ops, ops_count) = {
+                let ring = self.recent_ops.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    ring.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join(" | "),
+                    ring.len(),
+                )
+            };
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid; \
+                 compute={} alloc_kind={} ops_recent={} last_ops=[{ops}]",
+                self.is_compute(),
+                self.alloc_kind,
+                ops_count
             ));
         }
         self.closed_side(LEASE_LIST);
@@ -13634,6 +13650,7 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.recent_ops.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -14011,6 +14028,17 @@ impl HostList {
         list.cast().ok()
     }
 
+    /// Keeps `tag` in the ring of this recording's last ops
+    /// ([`HostList::close`]'s `did not close` report reads it). Always
+    /// recorded, diagnostics or not; the ring holds the last 24.
+    pub(crate) fn record_op(&self, tag: impl Into<std::borrow::Cow<'static, str>>) {
+        let mut ring = self.recent_ops.lock().unwrap_or_else(|e| e.into_inner());
+        ring.push_back(tag.into());
+        while ring.len() > 24 {
+            ring.pop_front();
+        }
+    }
+
     /// Notes what the command about to be recorded does, as a marker
     /// command whose text the list keeps (diagnostics, with device-removed
     /// data on): the report pairs the breadcrumbs' marker commands with the
@@ -14029,6 +14057,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        self.record_op_tag();
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
@@ -14047,6 +14076,14 @@ impl HostList {
         }
     }
 
+    /// Tags the op `note` is about to record in the ring
+    /// ([`HostList::close`]'s report): the text's head (the op kind) when
+    /// device-removed notes are kept, else `note`.
+    #[cfg(feature = "diagnostics")]
+    fn record_op_tag(&self) {
+        self.record_op("note");
+    }
+
     /// In a build without diagnostics, with device-removed data on: notes
     /// the program the title's draw or dispatch about to be recorded runs
     /// (`what`: its kind and the pipeline's name), as [`HostList::note_op`]
@@ -14057,6 +14094,8 @@ impl HostList {
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
         if dred_on() {
             self.marker(what(), None);
+        } else {
+            self.record_op("program");
         }
     }
 
@@ -14070,6 +14109,7 @@ impl HostList {
         unsafe {
             self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
+        self.record_op(format_op_tag(&what));
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -14104,6 +14144,7 @@ impl HostList {
                 );
             }
         });
+        self.record_op("pix-set-marker");
         if let Some(mut notes) = notes {
             notes.push((text.into_owned(), None));
         }
@@ -20089,6 +20130,12 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     text
 }
 
+/// The head of a noted op's text: the op kind, for [`HostList::close`]'s
+/// `did not close` report. Bounded so a long note cannot bloat the line.
+fn format_op_tag(what: &str) -> String {
+    what.chars().take(48).collect()
+}
+
 pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -21422,6 +21469,7 @@ pub(crate) mod pix_test_support {
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
+            recent_ops: Mutex::default(),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]

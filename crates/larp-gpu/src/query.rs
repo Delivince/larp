@@ -291,6 +291,8 @@ impl Queries {
     }
 
     /// Ends the open segment, if any: its count goes to every open query.
+    /// On a COMPUTE list no segment is begun ([`Queries::begin_segment`]),
+    /// so this is a no-op there.
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
@@ -306,7 +308,25 @@ impl Queries {
     }
 
     /// Begins a segment for the open queries, if there are any.
+    ///
+    /// Occlusion `BeginQuery`/`EndQuery` are DIRECT-list commands (only
+    /// `TIMESTAMP` queries may run on COMPUTE/COPY lists); recorded on a
+    /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` list they fail `Close()` with
+    /// `E_FAIL (0x80004005)`. A title compute list's occlusion queries
+    /// therefore get no host segment here: the queries stay open in the
+    /// layer's state (their answers are the old `OLD` value, as for a
+    /// lost segment), and nothing is recorded. `ResolveQueryData` in
+    /// [`close`] is skipped the same way (nothing was begun).
     fn begin_segment(&mut self, list: &crate::host::HostList) {
+        if list.is_compute() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "async compute queue: occlusion queries on a COMPUTE command list are not begun on the host (said once)"
+                )
+            });
+            return;
+        }
         if self.open.is_empty() {
             return;
         }
@@ -587,6 +607,9 @@ pub(crate) fn close(list: &crate::host::HostList) {
             8,
         );
     });
+    if list.is_compute() {
+        return;
+    }
     let used = q.used;
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;

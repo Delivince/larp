@@ -3017,15 +3017,22 @@ impl State {
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        // `OMSetRenderTargets` is a DIRECT-list command: on a COMPUTE
+        // list it fails `Close()` (`E_FAIL`). The targets above are
+        // still noted (the draw path needs them); only the recording
+        // is skipped, and a later DIRECT list re-sets them
+        // (`set_again`, compute-guarded the other way).
+        if !list.is_compute() {
+            // SAFETY: an open list; the views were just made.
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    rtvs.len() as u32,
+                    (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+        }
         self.scratch.rtvs = rtvs;
     }
 
@@ -5473,6 +5480,10 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if list.is_compute() {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -6942,6 +6953,14 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        // A graphics execution on a COMPUTE host list: `Draw*` (and the
+        // `IASet*` its preparation records) are DIRECT-only and fail
+        // `Close()` (`E_FAIL`). The title issues these on its graphics
+        // lists; one recorded on a compute list is dropped whole.
+        if list.is_compute() {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -7250,6 +7269,10 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if list.is_compute() {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -7323,6 +7346,14 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // A graphics-kind indirect (draw/indexed/mesh) on a COMPUTE host
+        // list: its `ExecuteIndirect` signature carries graphics commands
+        // (vertex buffers, GOIs) that are DIRECT-only; dropped whole.
+        // Compute-kind indirects stay (they execute dispatches).
+        if list.is_compute() && kind != 2 {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -8197,17 +8228,34 @@ impl CastUse {
 }
 
 /// Fixed-function state, straight onto the host list.
+///
+/// Every setter here is a DIRECT-list command (`RSSet*`, `OMSet*`,
+/// `IASet*`): recorded on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list it
+/// fails `Close()` with `E_FAIL (0x80004005)`. The title may set this
+/// state on its compute lists (the layer's state mirrors it), so on a
+/// compute list the setters record nothing: the cached values are
+/// re-emitted when a DIRECT list continues the title list
+/// ([`State::replay`]/[`State::set_again`], already compute-guarded).
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    if list.is_compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if list.is_compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    if list.is_compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
@@ -8215,6 +8263,9 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
+    if list.is_compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
@@ -8224,6 +8275,9 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
+    if list.is_compute() {
+        return;
+    }
     if crate::host::host().is_some_and(|h| h.depth_bounds()) {
         // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) on a device that supports depth bounds.
         unsafe { list.list7.OMSetDepthBounds(min, max) };
@@ -8231,6 +8285,9 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 fn emit_topology(list: &HostList, topology: u32) {
+    if list.is_compute() {
+        return;
+    }
     let host = match topology {
         RECTANGLES => 4,
         TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {

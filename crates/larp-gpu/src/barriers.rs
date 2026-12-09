@@ -550,6 +550,44 @@ fn sanitize_layout_compute(layout: u32) -> u32 {
     }
 }
 
+/// A targeted buffer barrier (`wait_buffers`) made legal on a
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` list. The scoped sync
+/// (`Wait::scoped_buffer_sync`) carries `SYNC_ALL_SHADING`, which the
+/// enhanced-barrier rules allow only on DIRECT lists; it remaps to
+/// `SYNC_COMPUTE_SHADING` (what [`sanitize_global_for_compute`] does for
+/// globals). `wait_buffers` recorded the raw shape on every list, so
+/// with `LARP_SCOPED_COPY_BARRIER=1` + `LARP_ASYNC_COMPUTE_QUEUE=1` the
+/// buffer barriers on a compute list carried the DIRECT-only bit and
+/// `Close()` failed with `E_FAIL (0x80004005)` at the first gameplay
+/// frame (a title compute list doing a buffer copy). Access is kept
+/// unless the remap strands it: access pairs are left to
+/// [`sanitize_global_for_compute`]'s global rules by rebuilding through
+/// it when the sanitized pair is not buffer-taken.
+fn sanitize_buffer_for_compute(g: Global) -> Global {
+    let sync = [sanitize_sync_compute(g.sync[0]), sanitize_sync_compute(g.sync[1])];
+    let mut access = [
+        sanitize_access_compute(g.access[0], sync[0]),
+        sanitize_access_compute(g.access[1], sync[1]),
+    ];
+    for i in 0..2 {
+        if sync[i] != SYNC_NONE && access[i] == ACCESS_NO_ACCESS {
+            access[i] = ACCESS_COMMON;
+        }
+        if g.access[i] != ACCESS_COMMON && g.access[i] != ACCESS_NO_ACCESS && access[i] == ACCESS_COMMON {
+            sync[i] = SYNC_ALL;
+        }
+    }
+    let candidate = Global { sync, access };
+    // A buffer barrier takes the same access-pair rule as a global's
+    // ([`Global::global_takes`]); a pair it refuses goes through the
+    // global sanitizer, which widens to the taken COMMON form.
+    if candidate.global_takes() {
+        candidate
+    } else {
+        sanitize_global_for_compute(g)
+    }
+}
+
 fn sanitize_global_for_compute(g: Global) -> Global {
     let mut sync = [sanitize_sync_compute(g.sync[0]), sanitize_sync_compute(g.sync[1])];
     let mut access = [
@@ -1533,7 +1571,10 @@ pub(crate) fn wait_buffers(
         BufferBarrier { sync: [0; 2], access: [0; 2], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX }
     }; 4];
     for (slot, &(raw, role)) in entries[..distinct_count].iter_mut().zip(&distinct[..distinct_count]) {
-        let g = wait.buffer_for(role, scoped, raytracing);
+        let mut g = wait.buffer_for(role, scoped, raytracing);
+        if list.is_compute() {
+            g = sanitize_buffer_for_compute(g);
+        }
         *slot = BufferBarrier { sync: g.sync, access: g.access, resource: raw, offset: 0, size: u64::MAX };
     }
     let group = D3D12_BARRIER_GROUP {
@@ -3030,5 +3071,138 @@ mod tests {
         }
         assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
         let _ = tex;
+    }
+
+    /// The `E_FAIL (0x80004005)` regression (live, `LARP_ASYNC_COMPUTE_QUEUE=1`
+    /// + `LARP_SCOPED_COPY_BARRIER=1`, first gameplay frame): the scoped
+    /// `wait_buffers` shapes carry `SYNC_ALL_SHADING`, DIRECT-only, and
+    /// `wait_buffers` recorded them raw on COMPUTE lists. RED was the raw
+    /// shape on a COMPUTE list failing `Close()`; GREEN is
+    /// [`sanitize_buffer_for_compute`] closing on real hardware, for
+    /// every wait/role/scoped/raytracing combination, on both list
+    /// types (the DIRECT side must stay byte-identical: no sanitize).
+    #[test]
+    fn scoped_buffer_barriers_sanitized_close_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let Some(device) = hardware_device() else { return };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut value = 0u64;
+
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * 1024 * 1024,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ..Default::default()
+        };
+        let mut heap_opt: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&heap_desc, &mut heap_opt) }.expect("heap");
+        let heap = heap_opt.expect("heap present");
+        // ALLOW_UNORDERED_ACCESS, as the production copies are made
+        // (`Host::uav_buffer`): the barrier names such buffers.
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffers: Vec<ID3D12Resource> = Vec::new();
+        for i in 0..2u64 {
+            let mut b: Option<ID3D12Resource> = None;
+            unsafe { device.CreatePlacedResource(&heap, i * 65536, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut b) }
+                .expect("placed buffer");
+            buffers.push(b.expect("placed buffer present"));
+        }
+        let raw = [buffers[0].as_raw(), buffers[1].as_raw()];
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RawBuffer {
+            sync: [u32; 2],
+            access: [u32; 2],
+            resource: *mut std::ffi::c_void,
+            offset: u64,
+            size: u64,
+        }
+        fn buffer_group(entries: &[RawBuffer]) -> D3D12_BARRIER_GROUP {
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: entries.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: entries.as_ptr().cast() },
+            }
+        }
+        fn raw_of(g: Global, res: *mut std::ffi::c_void) -> RawBuffer {
+            RawBuffer { sync: g.sync, access: g.access, resource: res, offset: 0, size: u64::MAX }
+        }
+
+        for list_type in [D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT] {
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() })
+            }
+            .expect("queue");
+            for scoped in [true, false] {
+                for raytracing in [false, true] {
+                    for wait in [Wait::BufferCopyBefore, Wait::BufferCopyAfter, Wait::TextureCopyBefore, Wait::TextureCopyAfter] {
+                        for role in [BufferRole::Source, BufferRole::Dest, BufferRole::Both] {
+                            let raw_shape = wait.buffer_for(role, scoped, raytracing);
+                            let shape = if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                                sanitize_buffer_for_compute(raw_shape)
+                            } else {
+                                raw_shape
+                            };
+                            // No DIRECT-only sync bit may survive on COMPUTE.
+                            if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                                assert_eq!(
+                                    shape.sync[0] & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_INDEX_INPUT),
+                                    0,
+                                    "compute-sanitized {:?} {:?} scoped={} rt={} still carries a DIRECT-only sync: {:#x}",
+                                    wait, role, scoped, raytracing, shape.sync[0]
+                                );
+                                assert_eq!(
+                                    shape.sync[1] & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_INDEX_INPUT),
+                                    0,
+                                    "compute-sanitized {:?} {:?} scoped={} rt={} still carries a DIRECT-only sync (after): {:#x}",
+                                    wait, role, scoped, raytracing, shape.sync[1]
+                                );
+                            }
+                            let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                                let e = [raw_of(shape, raw[0])];
+                                unsafe { l7.Barrier(&[buffer_group(&e)]) };
+                            });
+                            assert!(
+                                closed.is_ok(),
+                                "sanitized {:?} {:?} scoped={} rt={} on {:?} must close: {:?}",
+                                wait, role, scoped, raytracing, list_type, closed.err()
+                            );
+                        }
+                    }
+                }
+            }
+            // RED witness, recorded once: the raw scoped shape on COMPUTE
+            // is the pre-fix recording. Logged, not asserted: on a driver
+            // that tolerates it the sanitized assertions above are the
+            // contract; on the RTX 5090 it is the `0x80004005` failure.
+            if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                let raw_shape = Wait::BufferCopyBefore.buffer_for(BufferRole::Source, true, true);
+                let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                    let e = [raw_of(raw_shape, raw[0])];
+                    unsafe { l7.Barrier(&[buffer_group(&e)]) };
+                });
+                eprintln!(
+                    "raw scoped BufferCopyBefore/Source (rt) on COMPUTE close: {closed:?}"
+                );
+            }
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+        let _ = (&heap, &buffers);
     }
 }
