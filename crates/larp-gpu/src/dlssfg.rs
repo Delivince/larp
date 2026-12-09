@@ -1482,7 +1482,6 @@ fn owed_after_recording(pacing: bool, on_queue: bool, opted_in: bool, staged: Op
     }
 }
 
-#[cfg(test)]
 fn owed_kind(owed: &Owed) -> &'static str {
     match owed {
         Owed::None => "none",
