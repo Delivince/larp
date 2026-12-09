@@ -1295,7 +1295,7 @@ impl Read {
                 let left = shadow.left(at);
                 if left >= len && len > 0 {
                     let raw = shadow.buffer.as_raw();
-                    self.buffers.push((g, raw, shadow.offset(at), len));
+                    self.buffers.push((g, raw, 0, u64::MAX));
                     self.shadows.push(shadow);
                     return;
                 }
@@ -1451,13 +1451,13 @@ pub(crate) fn scoped_copy_barriers() -> bool {
 /// as a targeted `D3D12_BUFFER_BARRIER` on that copy.
 pub(crate) fn targeted_enhanced_buffer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !parse_targeted_enhanced_buffer_off(std::env::var("LARP_TARGETED_ENHANCED_BUFFER").ok().as_deref()))
+    *ON.get_or_init(|| parse_targeted_enhanced_buffer_on(std::env::var("LARP_TARGETED_ENHANCED_BUFFER").ok().as_deref()))
 }
 
-pub(crate) fn parse_targeted_enhanced_buffer_off(value: Option<&str>) -> bool {
+pub(crate) fn parse_targeted_enhanced_buffer_on(value: Option<&str>) -> bool {
     matches!(
         value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -1502,6 +1502,11 @@ fn buffer_entry_targetable(sync: [u32; 2], access: [u32; 2]) -> bool {
     // barrier carrying it fails `Close()` (`0x80070057`) on DIRECT
     // even with a legal access (globally it closes, as the fallback).
     if sync[0] & SYNC_INDEX_INPUT != 0 || sync[1] & SYNC_INDEX_INPUT != 0 {
+        return false;
+    }
+    // Probed on RTX 5090 driver 621.47 (Wave 6E): UAV->UAV in a targeted
+    // D3D12_BUFFER_BARRIER fails Close() with 0x80070057. Keep it global.
+    if access[0] & ACCESS_UNORDERED_ACCESS != 0 && access[1] & ACCESS_UNORDERED_ACCESS != 0 {
         return false;
     }
     if sync[0] & SYNC_CLEAR_UAV != 0 || sync[1] & SYNC_CLEAR_UAV != 0 {
@@ -3849,13 +3854,18 @@ mod tests {
     }
 
     #[test]
-    fn targeted_enhanced_buffer_env_off_values() {
-        for off in ["0", "off", "false", "no", " OFF ", "False"] {
-            assert!(parse_targeted_enhanced_buffer_off(Some(off)), "{off:?} must parse as off");
+    fn targeted_enhanced_buffer_env_on_values() {
+        for on in ["1", "on", "true", "yes", " ON ", "True"] {
+            assert!(parse_targeted_enhanced_buffer_on(Some(on)), "{on:?} must parse as on");
         }
-        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
-            assert!(!parse_targeted_enhanced_buffer_off(on), "{on:?} must parse as on");
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!parse_targeted_enhanced_buffer_on(off), "{off:?} must parse as off");
         }
+        // Regression guard for Wave 6E RTX 5090 finding: UAV->UAV must never target.
+        assert!(!buffer_entry_targetable(
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        ));
     }
 
     #[test]
