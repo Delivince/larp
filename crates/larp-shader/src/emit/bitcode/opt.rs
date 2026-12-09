@@ -17846,9 +17846,9 @@ mod corpus_opt_v2_tests {
         let x = m.call(entry, reads, vec![k1, k1]);
         let y = m.call(entry, reads, vec![k2, k2]);
         let cond = m.cmp(entry, pred::IULT, x, y);
-        m.terminate(entry, Term::CondBr(cond, then_b, other_b));
         // Wave-uniform index: lane-first read of an entry value.
         let uidx = m.call(entry, rlf, vec![x]);
+        m.terminate(entry, Term::CondBr(cond, then_b, other_b));
         let (op_heap, op_ann, props) = (m.i32(218), m.i32(216), m.i32(1));
         let (no, yes) = (m.bool(false), m.bool(true));
         let h1 = m.call(then_b, heap, vec![op_heap, uidx, no, yes]);
@@ -17874,11 +17874,15 @@ mod corpus_opt_v2_tests {
         // The representative handle chain moves to the entry block (the
         // LCA of the two branches); the duplicate copy is replaced by
         // the representative, so exactly one handle definition remains.
-        assert_eq!(home_of(&m, h1), Some(entry), "wave-uniform NU handle must hoist to entry");
-        assert!(
-            home_of(&m, h2).is_none() || home_of(&m, h2) == Some(entry),
-            "duplicate wave-uniform NU handle must be gone or hoisted"
-        );
+        let entry_uidx_handles = m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&i| {
+                matches!(&m.insts[i as usize].op, Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" && args.get(1) == Some(&uidx))
+            })
+            .count();
+        assert_eq!(entry_uidx_handles, 1, "wave-uniform NU handle must hoist to entry");
+        assert!(home_of(&m, h1) != Some(then_b) && home_of(&m, h2) != Some(other_b), "branch copies must be eliminated");
         assert_eq!(home_of(&m, hl), Some(then_b), "per-lane NU handle must stay");
     }
 
