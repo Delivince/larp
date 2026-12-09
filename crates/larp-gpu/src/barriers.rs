@@ -572,7 +572,7 @@ fn sanitize_layout_compute(layout: u32) -> u32 {
 /// [`sanitize_global_for_compute`]'s global rules by rebuilding through
 /// it when the sanitized pair is not buffer-taken.
 fn sanitize_buffer_for_compute(g: Global) -> Global {
-    let sync = [sanitize_sync_compute(g.sync[0]), sanitize_sync_compute(g.sync[1])];
+    let mut sync = [sanitize_sync_compute(g.sync[0]), sanitize_sync_compute(g.sync[1])];
     let mut access = [
         sanitize_access_compute(g.access[0], sync[0]),
         sanitize_access_compute(g.access[1], sync[1]),
@@ -3064,7 +3064,7 @@ mod tests {
         }
         .expect("tex");
         let tex = tex_opt.expect("tex present");
-        let raw = tex.as_raw();
+        let raw = tex.as_raw() as usize;
         let pairs = [
             (LAYOUT_COMMON, LAYOUT_RENDER_TARGET),
             (LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE),

@@ -10701,7 +10701,7 @@ impl Host {
                             if let Some(before) = before {
                                 let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
                                 if (is_whole || !ranges.is_empty()) && seen.insert(before.as_raw() as usize) {
-                                    decay.push(uav_barrier_for(before));
+                                    decay.push(uav_barrier_for(&before));
                                 }
                             }
                         }
