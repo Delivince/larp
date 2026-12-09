@@ -626,19 +626,33 @@ fn emit_is_finite_f32(s: &mut Shader, block: usize, f: V) -> V {
     s.m.cmp(block, pred::IULT, abs, inf)
 }
 
-/// Emits ray-validity checks in `block`: `tmin`, `origin`, and `direction` must be
-/// finite (not NaN/Inf) and `max(tmin, 0.0) <= tmax` (accepting `tmax = +Inf` and
-/// `tmin == tmax`, rejecting `tmax = NaN` or `tmax = -Inf`), returning `(valid, clamped_tmin)`.
+/// Checks that the ray is ordered and its non-negative lower bound fits inside TMax.
+/// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
+/// even when floating-point comparisons flush subnormals. Wave 11A rebase of upstream
+/// #4550: the local tree has no `clamp_tmin` split (every caller clamps), and `tmin`
+/// itself must stay finite, so ORD checks cover both endpoints.
 fn emit_ray_valid(s: &mut Shader, block: usize, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
-    let zero = s.m.f32(0);
-    let t0 = s.op(block, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[tmin, zero]);
-    // Ordered `<=`: rejects NaN / -Inf `tmax`, while preserving `+Inf` `tmax` and `tmin == tmax`.
-    let mut valid = s.m.cmp(block, pred::OLE, t0, tmax);
+    let inf = s.m.i32(f32::INFINITY.to_bits());
+    let max_bits = s.m.cast(block, Cast::Bitcast, tmax, s.t.i32);
+    let neg_zero = s.m.i32((-0.0_f32).to_bits());
+    let max_is_neg_zero = s.m.cmp(block, pred::EQ, max_bits, neg_zero);
+    let zero = s.m.i32(0);
+    let min_bits = s.m.cast(block, Cast::Bitcast, tmin, s.t.i32);
+    let non_negative = s.m.cmp(block, pred::IULE, min_bits, inf);
+    let bits = s.m.select(block, non_negative, min_bits, zero);
+    let clamped = s.m.cast(block, Cast::Bitcast, bits, s.t.f32);
+    // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
+    let max_key = s.m.select(block, max_is_neg_zero, zero, max_bits);
+    let in_order = s.m.cmp(block, pred::SLE, bits, max_key);
+    let tmin_ord = s.m.cmp(block, pred::ORD, tmin, tmin);
+    let tmax_ord = s.m.cmp(block, pred::ORD, tmax, tmax);
+    let ordered = s.m.bin(block, Bin::And, tmin_ord, tmax_ord);
+    let mut valid = s.m.bin(block, Bin::And, ordered, in_order);
     for &v in [tmin].iter().chain(&origin).chain(&direction) {
         let finite = emit_is_finite_f32(s, block, v);
         valid = s.m.bin(block, Bin::And, valid, finite);
     }
-    (valid, t0)
+    (valid, clamped)
 }
 
 #[cfg(test)]
@@ -733,6 +747,13 @@ mod tests {
         assert!(eval_valid(1.0, 1.0, o, d));
         assert!(eval_valid(0.0, 0.0, o, d));
         assert!(eval_valid(-1.0, 0.0, o, d));
+
+        // Subnormal endpoints keep their exact bits (#4550): float comparisons flush them.
+        assert!(!eval_valid(f32::from_bits(1), 0.0, o, d));
+        assert!(eval_valid(f32::from_bits(1), f32::from_bits(1), o, d));
+        assert!(!eval_valid(f32::from_bits(2), f32::from_bits(1), o, d));
+        assert!(!eval_valid(0.0, f32::from_bits(0x8000_0001), o, d));
+        assert!(eval_valid(0.0, -0.0, o, d));
 
         assert!(!eval_valid(0.01, f32::NEG_INFINITY, o, d));
         assert!(!eval_valid(0.01, f32::NAN, o, d));

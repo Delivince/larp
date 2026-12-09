@@ -1431,6 +1431,7 @@ fn once_failed(what: &str, result: u32) {
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= 0.98 => 5,  // DLAA
+        r if r >= 0.72 => 4,  // UltraQuality (0.77)
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)
@@ -1822,6 +1823,16 @@ mod tests {
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn ultra_quality_render_scale_uses_the_ngx_ultra_quality_value() {
+        // NGX PerfQualityValue: 2 = MaxQuality, 4 = UltraQuality, 5 = DLAA.
+        assert_eq!(super::perf_quality(0.667), 2);
+        assert_eq!(super::perf_quality(0.70), 2);
+        assert_eq!(super::perf_quality(0.72), 4);
+        assert_eq!(super::perf_quality(0.77), 4);
+        assert_eq!(super::perf_quality(0.98), 5);
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {
