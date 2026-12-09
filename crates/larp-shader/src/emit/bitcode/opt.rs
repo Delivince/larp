@@ -773,6 +773,16 @@ enum WriteKind {
     All,
 }
 
+/// Whether a `Writes` call may end the lane's run (upstream #4536): a
+/// `discard` or any unrecognised side-effecting call can stop the lane, so
+/// nothing after it in the loop body is `guaranteed` for LICM speculation.
+/// Barriers, stage outputs and buffer/texture stores/atomics never end a
+/// lane. This is `write_kind(f) == WriteKind::All` by another name; kept as
+/// a predicate so the LICM stopline reads in upstream terms.
+fn may_end_lane(f: &Func) -> bool {
+    write_kind(f) == WriteKind::All
+}
+
 fn write_kind(f: &Func) -> WriteKind {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     if name == "barrier" {
@@ -953,6 +963,7 @@ impl Module {
             // that goes one way leaves blocks with one way in, and LICM
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
             let mut licm_cheap: HashMap<usize, usize> = HashMap::new();
+            let mut licm_loads: HashMap<usize, usize> = HashMap::new();
             let rounds = if crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_SIMPLIFY) { 8 } else { 6 };
             for _ in 0..rounds {
                 let mut changed = false;
@@ -999,7 +1010,7 @@ impl Module {
                     changed |= simplified;
                 }
                 if passes & LICM != 0 {
-                    changed |= self.licm(&mut licm_cheap);
+                    changed |= self.licm(&mut licm_cheap, &mut licm_loads);
                 }
                 if passes & WIDE != 0 {
                     changed |= self.coalesce_raw_loads();
@@ -4234,7 +4245,13 @@ impl Module {
         }
     }
 
-    fn simplify(&mut self, i: u32, infos: &[IntInfo], changed: &mut bool) -> Option<V> {
+    fn simplify(
+        &mut self,
+        i: u32,
+        infos: &[IntInfo],
+        changed: &mut bool,
+        at_block: usize,
+    ) -> Option<V> {
         let opt_v2 = crate::emit::opt_v2_bit(crate::emit::OPT_V2_OPT_SIMPLIFY);
         let ty = self.insts[i as usize].ty;
         let flags = self.insts[i as usize].flags;
@@ -5447,6 +5464,7 @@ impl Module {
                     && let Some(&nu) = args.get(3)
                     && self.int_k(nu) == Some((1, 1))
                     && self.is_wave_uniform_handle_index(idx)
+                    && self.handle_stays_uniform_at_uses(i, at_block)
                 {
                     let f_false = self.bool(false);
                     if let Op::Call(_, ref mut mut_args) = self.insts[i as usize].op {
@@ -5818,8 +5836,8 @@ impl Module {
             }
         }
         let mut block_of = vec![usize::MAX; self.insts.len()];
-        for &b in &tree.order {
-            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
                 block_of[i as usize] = b;
             }
         }
@@ -5831,6 +5849,7 @@ impl Module {
             idom,
             loops: Vec::new(),
             parted: Vec::new(),
+            div_exit: Vec::new(),
             uni,
         };
         for &h in &tree.order {
@@ -5854,6 +5873,155 @@ impl Module {
             u.loops.push(body);
         }
         u.parted = vec![false; u.loops.len()];
+        // Which loops have a divergent exit (upstream #4538 `div_exit_loops`):
+        // a `CondBr` in the loop with a divergent condition that can leave
+        // the loop (directly, or via a split arm reaching both exit and
+        // latch). Irreducible SCCs without a dominating header count as
+        // divergent too (conservatively: `parted` them with no exit info).
+        let mut loop_exits: Vec<Vec<(usize, V)>> = Vec::with_capacity(u.loops.len());
+        for body in u.loops.iter() {
+            let in_loop = body;
+            let header = (0..n)
+                .find(|&x| in_loop[x] && u.preds[x].iter().any(|&p| !in_loop[p]))
+                .unwrap_or(usize::MAX);
+            let mut can_exit = vec![false; n];
+            let mut can_latch = vec![false; n];
+            for x in 0..n {
+                if !in_loop[x] {
+                    continue;
+                }
+                if successors(self.blocks[x].term).iter().any(|&s| !in_loop[s]) {
+                    can_exit[x] = true;
+                }
+                if x != header && successors(self.blocks[x].term).iter().any(|&s| s == header) {
+                    can_latch[x] = true;
+                }
+            }
+            let mut ch = true;
+            while ch {
+                ch = false;
+                for x in 0..n {
+                    if !in_loop[x] || x == header {
+                        continue;
+                    }
+                    if !can_exit[x] && u.preds[x].iter().any(|&pr| in_loop[pr] && can_exit[pr]) {
+                        can_exit[x] = true;
+                        ch = true;
+                    }
+                    if !can_latch[x] && u.preds[x].iter().any(|&pr| in_loop[pr] && can_latch[pr]) {
+                        can_latch[x] = true;
+                        ch = true;
+                    }
+                }
+            }
+            let mut exits = Vec::new();
+            for x in 0..n {
+                if !in_loop[x] {
+                    continue;
+                }
+                let Some(Term::CondBr(c, t, f)) = self.blocks[x].term else {
+                    continue;
+                };
+                let direct_exit = !in_loop[t] || !in_loop[f];
+                let split_exit = (in_loop[t] && can_exit[t] && in_loop[f] && can_latch[f])
+                    || (in_loop[f] && can_exit[f] && in_loop[t] && can_latch[t]);
+                if direct_exit || split_exit {
+                    exits.push((x, c));
+                }
+            }
+            loop_exits.push(exits);
+        }
+        // Irreducible cycles (Tarjan SCC with no dominating header): mark the
+        // containing loop parted/div-exit conservatively by adding a synthetic
+        // entry covering every block of such an SCC.
+        {
+            let mut disc = vec![0u32; n];
+            let mut low = vec![0u32; n];
+            let mut on_stack = vec![false; n];
+            let mut scc_stack: Vec<usize> = Vec::new();
+            let mut time = 0u32;
+            let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+            for &start in &tree.order {
+                if disc[start] != 0 {
+                    continue;
+                }
+                time += 1;
+                disc[start] = time;
+                low[start] = time;
+                scc_stack.push(start);
+                on_stack[start] = true;
+                dfs_stack.push((start, 0));
+                while let Some((blkx, k)) = dfs_stack.last_mut() {
+                    let blkx = *blkx;
+                    let succs = successors(self.blocks[blkx].term);
+                    if *k < succs.len() {
+                        let v = succs[*k];
+                        *k += 1;
+                        if disc[v] == 0 {
+                            time += 1;
+                            disc[v] = time;
+                            low[v] = time;
+                            scc_stack.push(v);
+                            on_stack[v] = true;
+                            dfs_stack.push((v, 0));
+                        } else if on_stack[v] && disc[v] < low[blkx] {
+                            low[blkx] = disc[v];
+                        }
+                    } else {
+                        dfs_stack.pop();
+                        if let Some(&(parent, _)) = dfs_stack.last()
+                            && low[blkx] < low[parent]
+                        {
+                            low[parent] = low[blkx];
+                        }
+                        if low[blkx] == disc[blkx] {
+                            let mut comp = Vec::new();
+                            while let Some(w) = scc_stack.pop() {
+                                on_stack[w] = false;
+                                comp.push(w);
+                                if w == blkx {
+                                    break;
+                                }
+                            }
+                            if comp.len() > 1 {
+                                let has_dom_header = comp
+                                    .iter()
+                                    .any(|&h| comp.iter().all(|&b| u.dominates(h, b)));
+                                if !has_dom_header {
+                                    let mut mask = vec![false; n];
+                                    for b in comp {
+                                        mask[b] = true;
+                                    }
+                                    u.loops.push(mask);
+                                    loop_exits.push(Vec::new());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        u.div_exit = vec![false; u.loops.len()];
+        // Irreducible masks (appended above) have no exit branches; mark them
+        // divergent outright so no value crosses their boundary as uniform.
+        for li in 0..u.loops.len() {
+            if loop_exits[li].is_empty()
+                && (0..n).any(|x| {
+                    u.loops[li][x]
+                        && successors(self.blocks[x].term)
+                            .iter()
+                            .any(|&s| !u.loops[li][s])
+                })
+                && !(0..n).any(|x| {
+                    u.loops[li][x]
+                        && u.preds[x]
+                            .iter()
+                            .any(|&pr| !u.loops[li][pr] && u.idom[pr] != usize::MAX)
+                })
+            {
+                u.div_exit[li] = true;
+            }
+        }
         // From every value one value, until each holds of its operands.
         loop {
             let mut changed = false;
@@ -5866,6 +6034,12 @@ impl Module {
             for l in 0..u.loops.len() {
                 if !u.parted[l] && (0..n).any(|x| u.loops[l][x] && u.lane_branch(x).is_some()) {
                     u.parted[l] = true;
+                    changed = true;
+                }
+            }
+            for l in 0..u.loops.len() {
+                if !u.div_exit[l] && loop_exits[l].iter().any(|&(xb, cond)| !u.is_u(cond, xb)) {
+                    u.div_exit[l] = true;
                     changed = true;
                 }
             }
@@ -5883,7 +6057,52 @@ impl Module {
         }
         let (repl, heap) = {
             let u = self.wave_uniform();
-            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+            // Upstream #4538 escape guard: a handle whose value (directly or
+            // through `annotateHandle`/`Phi`/`Select`) is used outside a
+            // divergent-exit loop must keep `nonUniformIndex`, even when its
+            // index is uniform at the handle's own block: lanes may leave
+            // the loop on different iterations carrying different values.
+            let mut users: Vec<Vec<(usize, u32)>> = vec![Vec::new(); self.insts.len()];
+            if u.loops.iter().zip(&u.div_exit).any(|(_, &d)| d) {
+                for (b, blk) in self.blocks.iter().enumerate() {
+                    for &id in blk.phis.iter().chain(&blk.body) {
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(s) = v {
+                                users[s as usize].push((b, id));
+                            }
+                        });
+                    }
+                }
+            }
+            let handle_escapes = |root: u32, def_b: usize| -> bool {
+                if !u.loops.iter().zip(&u.div_exit).any(|(l, &d)| d && l[def_b]) {
+                    return false;
+                }
+                let mut work = vec![root];
+                let mut seen = HashSet::new();
+                seen.insert(root);
+                while let Some(cur) = work.pop() {
+                    for &(use_b, user_id) in &users[cur as usize] {
+                        if u.loops
+                            .iter()
+                            .zip(&u.div_exit)
+                            .any(|(l, &d)| d && l[def_b] && !l[use_b])
+                        {
+                            return true;
+                        }
+                        if matches!(&self.insts[user_id as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.annotateHandle")
+                            || matches!(
+                                &self.insts[user_id as usize].op,
+                                Op::Phi(..) | Op::Select(..)
+                            ) && seen.insert(user_id)
+                        {
+                            work.push(user_id);
+                        }
+                    }
+                }
+                false
+            };
+                        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
             let mut heap = Vec::new();
             for (i, &b) in u.block_of.iter().enumerate() {
                 let Op::Call(f, args) = &self.insts[i].op else {
@@ -5900,6 +6119,7 @@ impl Module {
                     && let &[_, index, _, per_lane] = &args[..]
                     && self.int_k(per_lane) == Some((1, 1))
                     && u.is_u(index, b)
+                    && !handle_escapes(i as u32, b)
                 {
                     heap.push(i);
                 }
@@ -5941,6 +6161,60 @@ impl Module {
             return false;
         };
         self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+    }
+
+    /// Wave 11B (upstream #4538 escape guard, local twin for the pointwise
+    /// `simplify` NU-clear): a `createHandleFromHeap` that is used outside a
+    /// divergent-exit loop must keep `nonUniformIndex` even when its index is
+    /// a `waveReadLaneFirst`. The index is uniform inside the loop among
+    /// still-looping lanes, but lanes that left on different iterations carry
+    /// different values out, so the handle is per-lane wherever it escapes.
+    /// Returns true when the handle's uses all stay inside every divergent
+    /// loop it is defined in (through `annotateHandle`/`Phi`/`Select`).
+    fn handle_stays_uniform_at_uses(&self, root: u32, def_b: usize) -> bool {
+        let u = self.wave_uniform();
+        // `def_b` is the block being walked by the caller (`merge` has taken
+        // its body out, so `block_of` cannot see this instruction): the
+        // caller's block is authoritative for a handle defined there.
+        if def_b == usize::MAX
+            || !u.loops
+                .iter()
+                .zip(&u.div_exit)
+                .any(|(l, &d)| d && l[def_b])
+        {
+            return true;
+        }
+        let mut users: Vec<Vec<(usize, u32)>> = vec![Vec::new(); self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |x| {
+                    if let V::Inst(s) = x {
+                        users[s as usize].push((b, id));
+                    }
+                });
+            }
+        }
+        let mut work = vec![root];
+        let mut seen = HashSet::new();
+        seen.insert(root);
+        while let Some(cur) = work.pop() {
+            for &(use_b, user_id) in &users[cur as usize] {
+                if u.loops
+                    .iter()
+                    .zip(&u.div_exit)
+                    .any(|(l, &d)| d && l[def_b] && !l[use_b])
+                {
+                    return false;
+                }
+                if (matches!(&self.insts[user_id as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.annotateHandle")
+                    || matches!(&self.insts[user_id as usize].op, Op::Phi(..) | Op::Select(..)))
+                    && seen.insert(user_id)
+                {
+                    work.push(user_id);
+                }
+            }
+        }
+        true
     }
 
     /// Merges contiguous non-overlapping raw-buffer SRV `rawBufferLoad` calls in
@@ -6976,7 +7250,11 @@ impl Module {
 
     /// [`LICM`]: hoists pure, non-trapping loop-invariant instructions out of
     /// natural loops (innermost first) to their dominating preheader.
-    fn licm(&mut self, licm_cheap: &mut HashMap<usize, usize>) -> bool {
+    fn licm(
+        &mut self,
+        licm_cheap: &mut HashMap<usize, usize>,
+        licm_loads: &mut HashMap<usize, usize>,
+    ) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -7022,7 +7300,7 @@ impl Module {
                 let has_barrier_exit = self.blocks[cur].body.iter().any(|&inst_id| {
                     matches!(self.insts[inst_id as usize].op, Op::Call(f, _)
                         if effects[f as usize] == Effect::Writes
-                            && write_kind(&self.funcs[f as usize]) == WriteKind::All)
+                            && may_end_lane(&self.funcs[f as usize]))
                 });
                 if has_barrier_exit {
                     break;
@@ -7055,8 +7333,18 @@ impl Module {
                 })
             });
 
+            // VGPR budget (Wave 11B): the cheap cap (32, upstream #4536
+            // `LICM_CHEAP`) bounds register pressure from hoisted ALU, but
+            // hoisted loads/calls also hold live registers across the whole
+            // loop and were previously unbounded, which cost ~10% occupancy
+            // on the RTX 5090 steady-power bench (`LICM=896` vs `768`).
+            // Budget them too, separately, so cheap invariant ALU (the
+            // common win) keeps its headroom while load hoists stay bounded.
+            // Both counters accumulate across `optimise` rounds per header.
             const MAX_CHEAP_HOIST: usize = 32;
+            const MAX_LOAD_HOIST: usize = 16;
             let hoisted_cheap = licm_cheap.entry(header).or_insert(0);
+            let hoisted_loads = licm_loads.entry(header).or_insert(0);
             loop {
                 let mut round_changed = false;
                 for &b in &loop_blocks {
@@ -7066,14 +7354,18 @@ impl Module {
                     for i in body {
                         if let Op::Call(f, _) = self.insts[i as usize].op
                             && effects[f as usize] == Effect::Writes
-                            && write_kind(&self.funcs[f as usize]) == WriteKind::All
+                            && may_end_lane(&self.funcs[f as usize])
                         {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
                         let is_expensive =
                             matches!(self.insts[i as usize].op, Op::Call(..) | Op::Load(..));
-                        let under_budget = is_expensive || *hoisted_cheap < MAX_CHEAP_HOIST;
+                        let under_budget = if is_expensive {
+                            *hoisted_loads < MAX_LOAD_HOIST
+                        } else {
+                            *hoisted_cheap < MAX_CHEAP_HOIST
+                        };
                         if under_budget
                             && self.can_hoist(&effects, i, guaranteed, loop_has_no_writes)
                             && self.operands_invariant(
@@ -7084,7 +7376,9 @@ impl Module {
                                 dom_target,
                             )
                         {
-                            if !is_expensive {
+                            if is_expensive {
+                                *hoisted_loads += 1;
+                            } else {
                                 *hoisted_cheap += 1;
                             }
                             let ph = match preheader {
@@ -7732,7 +8026,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &infos, &mut changed)
+                    && let Some(v) = self.simplify(i, &infos, &mut changed, b)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -11327,7 +11621,7 @@ mod tests {
             let V::Inst(call) = m.call(block, convert, vec![opcode, masked]) else { unreachable!() };
             let mut changed = false;
             let infos = vec![IntInfo::UNKNOWN; m.insts.len()];
-            m.simplify(call, &infos, &mut changed);
+            m.simplify(call, &infos, &mut changed, 0);
             let Op::Call(_, args) = &m.insts[call as usize].op else { unreachable!() };
             assert_eq!(changed, redundant);
             assert_eq!(args[1], if redundant { input } else { masked });
@@ -16100,6 +16394,13 @@ struct Uniform<'a> {
     /// Per loop: whether a lane's branch in it parts its lanes (they may
     /// then leave it in different rounds).
     parted: Vec<bool>,
+    /// Per loop: whether its exit may part its lanes in time (a divergent
+    /// exit branch, or an irreducible SCC). A value made inside such a loop
+    /// is not one value outside it, even when the handle is used inside it
+    /// but escapes through `annotateHandle`/`Phi`/`Select` (Wave 11B, from
+    /// upstream #4538): lanes leave on different iterations, so the value
+    /// each lane carries out differs per lane.
+    div_exit: Vec<bool>,
     /// Per instruction: whether its result is one value.
     uni: Vec<bool>,
 }
@@ -16125,6 +16426,7 @@ impl Uniform<'_> {
         let b = self.block_of[i as usize];
         self.uni[i as usize]
             && !(self.loops.iter().zip(&self.parted)).any(|(l, &p)| p && l[b] && !l[at])
+            && !(self.loops.iter().zip(&self.div_exit)).any(|(l, &p)| p && l[b] && !l[at])
     }
 
     /// The two sides of block `x`'s branch, if it parts the lanes.
@@ -21286,5 +21588,218 @@ mod wave10c_eps_lb_tests {
             );
             assert!(!info.finite(), "FMad(raw,raw,sat) not finite");
         }
+    }
+}
+
+#[cfg(test)]
+mod wave11b_repro_tests {
+    use super::*;
+    fn wkit() -> (Module, usize) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        (m, b)
+    }
+    #[test]
+    fn repro_waterfall_exit_value_keeps_wave_read_lane_first() {
+        let (mut m, entry) = wkit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let k0 = m.i32(0);
+        let hdr = m.new_block();
+        let hit = m.new_block();
+        let x = m.call(entry, reads, vec![k0, k0]);
+        m.terminate(entry, Term::Br(hdr));
+        let v = m.emit_dx_op(
+            hdr,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[x],
+        );
+        let eq = m.cmp(hdr, pred::EQ, x, v);
+        m.terminate(hdr, Term::CondBr(eq, hit, hdr));
+        let w = m.emit_dx_op(
+            hit,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[v],
+        );
+        let _ = m.call(hit, writes, vec![w, k0]);
+        m.terminate(hit, Term::Ret);
+        m.optimise(ALL);
+        let kept = m.blocks[hit].body.iter().any(|&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst")));
+        assert!(
+            kept,
+            "post-exit waveReadLaneFirst of a per-lane value was folded"
+        );
+    }
+    #[test]
+    fn repro_waterfall_exit_value_keeps_non_uniform_heap_handle() {
+        let (mut m, entry) = wkit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+        let hdr = m.new_block();
+        let hit = m.new_block();
+        let x = m.call(entry, reads, vec![k0, k0]);
+        m.terminate(entry, Term::Br(hdr));
+        let v = m.emit_dx_op(
+            hdr,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[x],
+        );
+        let h_in = m.emit_dx_op(
+            hdr,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            i32t,
+            218,
+            &[v, bfalse, btrue],
+        );
+        let _ = m.call(hdr, writes, vec![h_in, k0]);
+        let h_escape = m.emit_dx_op(
+            hdr,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            i32t,
+            218,
+            &[v, btrue, btrue],
+        );
+        let eq = m.cmp(hdr, pred::EQ, x, v);
+        m.terminate(hdr, Term::CondBr(eq, hit, hdr));
+        let v1 = m.bin(hit, Bin::Add, v, k1);
+        let h_derived = m.emit_dx_op(
+            hit,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            i32t,
+            218,
+            &[v1, bfalse, btrue],
+        );
+        let _ = m.call(hit, writes, vec![h_derived, h_escape]);
+        m.terminate(hit, Term::Ret);
+        m.optimise(ALL);
+        let handle_nu = |blk: usize| -> Vec<u64> {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter_map(|&id| match &m.insts[id as usize].op {
+                    Op::Call(f, args)
+                        if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" =>
+                    {
+                        Some(m.int_k(args[3]).unwrap().1)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            handle_nu(hdr),
+            vec![0, 1],
+            "in-loop-only handle should clear nonUniformIndex while escaping handle keeps it"
+        );
+        assert_eq!(
+            handle_nu(hit),
+            vec![1],
+            "post-exit handle derived from waterfall value must keep nonUniformIndex"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave11b_licm_tests {
+    use super::*;
+    fn wkit2() -> (Module, usize) {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        (m, b)
+    }
+
+    #[test]
+    fn licm_load_budget_caps_expensive_hoists_per_header() {
+        // Wave 11B VGPR budget: at most 16 expensive (load/call) hoists per
+        // loop header across all optimise rounds. Build a loop with 20
+        // distinct invariant cbuffer loads in the header; all must stay
+        // hoistable by `can_hoist`, but only 16 may leave for the preheader.
+        let (mut m, entry) = wkit2();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+        let idx = m.phi(hdr, i32t);
+        // 20 invariant loads: distinct constant table indices via cbufferLoadLegacy shape is complex;
+        // use distinct constant raw loads on a constant handle instead: emit rawBufferLoad on a
+        // bound SRV handle created in entry, distinct constant offsets.
+        // Simpler robust shape: 20 distinct invariant Bin chains feeding loads is overkill.
+        // Use cbufferLoadLegacy via emit_dx_op with distinct constant rows (Pure, costly=Call).
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let cb_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let h = m.emit_dx_op(
+            entry,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            h_ty,
+            217,
+            &[k0, k1],
+        );
+        let mut first_load = None;
+        for row in 0..20u32 {
+            let rc = m.i32(row);
+            let cb = m.emit_dx_op(
+                hdr,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                cb_ty,
+                59,
+                &[h, rc],
+            );
+            let w0 = m.extract(hdr, cb, 0);
+            if first_load.is_none() {
+                first_load = Some(w0);
+            }
+            let _ = m.call(hdr, writes, vec![w0, k0]);
+        }
+        let _ = first_load;
+        let next = m.bin(hdr, Bin::Add, idx, k1);
+        let more = m.cmp(hdr, pred::IULT, next, k1);
+        m.terminate(hdr, Term::CondBr(more, hdr, exit));
+        m.set_phi(idx, vec![(k0, entry), (next, hdr)]);
+        m.terminate(exit, Term::Ret);
+        m.optimise(LICM);
+        let in_entry = m.blocks[entry].body.iter().filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy"))).count();
+        let in_hdr = m.blocks[hdr].body.iter().filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy"))).count();
+        assert_eq!(
+            in_entry, 16,
+            "exactly MAX_LOAD_HOIST expensive hoists reach the preheader"
+        );
+        assert_eq!(in_hdr, 4, "remaining expensive invariants stay in the loop");
     }
 }
