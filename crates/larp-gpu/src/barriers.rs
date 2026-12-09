@@ -389,8 +389,18 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// legal as recorded on DIRECT and after the COMPUTE sanitize.
 fn around_side(layout: u32) -> (u32, u32) {
     match layout {
-        LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ => (SYNC_ALL, ACCESS_COMMON),
-        _ => transition_side(layout),
+        LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ => {
+            crate::flushstat::bump(crate::flushstat::AROUND_ALL_SIDE, 1);
+            (SYNC_ALL, ACCESS_COMMON)
+        }
+        _ => {
+            let side = transition_side(layout);
+            crate::flushstat::bump(
+                if side.0 & SYNC_ALL != 0 { crate::flushstat::AROUND_ALL_SIDE } else { crate::flushstat::AROUND_NARROW_SIDE },
+                1,
+            );
+            side
+        }
     }
 }
 
@@ -1652,6 +1662,12 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    crate::flushstat::bump(crate::flushstat::BARRIERS_TOTAL, globals.len() as u64 + textures.len() as u64);
+    crate::flushstat::bump(
+        crate::flushstat::BARRIERS_SYNC_ALL,
+        globals.iter().filter(|g| g.sync[0] & SYNC_ALL != 0 || g.sync[1] & SYNC_ALL != 0).count() as u64
+            + textures.iter().filter(|t| t.sync[0] & SYNC_ALL != 0 || t.sync[1] & SYNC_ALL != 0).count() as u64,
+    );
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1800,6 +1816,14 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
             records.extend(run.iter().map(|t| {
                 let layout = [state_layout(t.before), state_layout(t.after)];
                 let (sync, access) = transition_sync_access(layout[0], layout[1]);
+                crate::flushstat::bump(
+                    if sync[0] & SYNC_ALL != 0 || sync[1] & SYNC_ALL != 0 {
+                        crate::flushstat::TITLE_TRANS_ALL
+                    } else {
+                        crate::flushstat::TITLE_TRANS_NARROW
+                    },
+                    1,
+                );
                 TextureRecord {
                     sync,
                     access,
@@ -1849,6 +1873,14 @@ fn transition_runs<'a>(
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    crate::flushstat::bump(crate::flushstat::SYNC_WAIT_TOTAL, 1);
+    // Back-to-back FULL syncs with no work between them wait for the
+    // same earlier work twice; the second adds nothing and is skipped.
+    if list.sync_full_pending() {
+        crate::flushstat::bump(crate::flushstat::SYNC_WAIT_DEDUPED, 1);
+        return;
+    }
+    list.sync_full_recorded();
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
@@ -1862,6 +1894,7 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    crate::flushstat::bump(crate::flushstat::SYNC_WAIT_TOTAL, 1);
     record(&list.cast()?, &[FULL], &[]);
     Ok(())
 }
@@ -3348,6 +3381,94 @@ mod tests {
     /// [`sanitize_buffer_for_compute`] closing on real hardware, for
     /// every wait/role/scoped/raytracing combination, on both list
     /// types (the DIRECT side must stay byte-identical: no sanitize).
+    #[test]
+    fn sync_wait_deduped_form_closes_on_hardware_direct_and_compute() {
+        // The surviving FULL (and the list with the duplicate removed)
+        // must still Close()+execute on both list types on real hardware.
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(device) = hardware_device() else { return };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut value = 0u64;
+        for list_type in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() })
+            }
+            .expect("queue");
+            let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                let g = if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                    sanitize_global_for_compute(FULL)
+                } else {
+                    FULL
+                };
+                record(l7, &[g], &[]);
+            });
+            assert!(closed.is_ok(), "deduped FULL must close on {list_type:?}: {:?}", closed.err());
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+    }
+
+    #[test]
+    fn legacy_targeted_uav_closes_on_hardware_direct_and_compute() {
+        // `list::barrier`'s targeted form: one legacy UAV barrier naming
+        // the buffer's host copy (`host::uav_barrier_for`), recorded with
+        // `ResourceBarrier` -- must Close()+execute on both list types.
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        let Some(device) = hardware_device() else { return };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * 1024 * 1024,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ..Default::default()
+        };
+        let mut heap_opt: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&heap_desc, &mut heap_opt) }.expect("heap");
+        let heap = heap_opt.expect("heap present");
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(&heap, 0, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }
+            .expect("placed buffer");
+        let buffer = buffer.expect("placed buffer present");
+        let mut value = 0u64;
+        for list_type in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let queue: ID3D12CommandQueue = unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: list_type, ..Default::default() })
+            }
+            .expect("queue");
+            let closed = hardware_close(&device, &queue, &fence, &mut value, list_type, |l7| {
+                let graphics: &ID3D12GraphicsCommandList = l7;
+                let barrier = crate::host::uav_barrier_for(&buffer);
+                // SAFETY: an open list; the buffer outlives the call.
+                unsafe { graphics.ResourceBarrier(&[barrier]) };
+            });
+            assert!(closed.is_ok(), "targeted legacy UAV must close on {list_type:?}: {:?}", closed.err());
+        }
+        assert_eq!(unsafe { device.GetDeviceRemovedReason() }, Ok(()));
+    }
+
+    #[test]
+    fn targeted_title_uav_env_off_values() {
+        for off in ["0", "off", "false", "no", " OFF ", "False"] {
+            assert!(crate::list::parse_targeted_title_uav_off(Some(off)), "{off:?} must parse as off");
+        }
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(!crate::list::parse_targeted_title_uav_off(on), "{on:?} must parse as on");
+        }
+    }
+
     #[test]
     fn scoped_buffer_barriers_sanitized_close_on_hardware() {
         use windows::Win32::Graphics::Direct3D12::*;

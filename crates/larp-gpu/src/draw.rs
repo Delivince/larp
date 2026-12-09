@@ -2800,6 +2800,7 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 impl State {
     fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
         if self.host_roots[usize::from(compute)] != root {
+            crate::flushstat::bump(crate::flushstat::ROOTS_SET, 1);
             set();
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
@@ -3485,6 +3486,7 @@ impl State {
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
+        crate::flushstat::bump(crate::flushstat::REPLAY, 1);
         self.set_again(list);
     }
 
@@ -3505,6 +3507,7 @@ impl State {
         if list.is_compute() {
             return;
         }
+        crate::flushstat::bump(crate::flushstat::OMSET_REPLAY, 1);
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -3715,6 +3718,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
+        list.sync_worked();
         if !self.bind(list, p, false) {
             return false;
         }
@@ -3906,7 +3910,11 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
+        if self.host_heaps == self.heaps {
+            crate::flushstat::bump(crate::flushstat::HEAPS_SAME, 1);
+        }
         if self.host_heaps != self.heaps {
+            crate::flushstat::bump(crate::flushstat::HEAPS_SET, 1);
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
             for &h in &self.heaps {
@@ -3947,6 +3955,7 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         let pso_raw = p.pso.as_raw() as usize;
         if self.host_pipeline != pso_raw {
+            crate::flushstat::bump(crate::flushstat::PSO_SET, 1);
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
@@ -4989,6 +4998,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        list.sync_worked();
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;

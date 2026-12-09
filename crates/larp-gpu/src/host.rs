@@ -3930,6 +3930,13 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// A FULL (`SYNC_ALL`/`ACCESS_COMMON`) global barrier was recorded on
+    /// this list and no draw/dispatch/copy/clear/rt-build/barrier work has
+    /// been recorded since: a second consecutive FULL waits for nothing
+    /// the first did not already wait for, and is skipped
+    /// (`crate::barriers::sync_wait`). Cleared at [`HostList::clear`] and
+    /// whenever work is recorded after it ([`HostList::sync_worked`]).
+    sync_full_pending: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -8992,6 +8999,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                sync_full_pending: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -12799,9 +12807,11 @@ impl Host {
                 && repeat.syncs
                 && let Some(sync) = self.sync_list(queue, this_submission)
             {
+                crate::flushstat::bump(crate::flushstat::LISTS_SYNC, 1);
                 lists.push(Some(sync));
             }
             if let Some(prelude) = list.prelude(&mut noted) {
+                crate::flushstat::bump(crate::flushstat::LISTS_PRELUDE, 1);
                 lists.push(Some(prelude));
             }
             crate::cardzones::layers_before(i, queue);
@@ -12829,6 +12839,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::flushstat::bump(crate::flushstat::LISTS_TITLE, 1);
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -12847,6 +12858,7 @@ impl Host {
         // host texture's layouts are as the lists leave them.
         if !own {
             if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+                crate::flushstat::bump(crate::flushstat::LISTS_BEHIND, 1);
                 lists.push(Some(behind));
             }
         }
@@ -13816,6 +13828,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.sync_full_pending.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -14402,6 +14415,23 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+    }
+
+    /// Work was recorded on this list after a pending FULL sync: the next
+    /// FULL can no longer be skipped as a duplicate.
+    pub(crate) fn sync_worked(&self) {
+        self.sync_full_pending.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a FULL global barrier already stands on this list with no
+    /// work recorded after it.
+    pub(crate) fn sync_full_pending(&self) -> bool {
+        self.sync_full_pending.load(Ordering::Relaxed)
+    }
+
+    /// Records that a FULL global barrier now stands on this list.
+    pub(crate) fn sync_full_recorded(&self) {
+        self.sync_full_pending.store(true, Ordering::Relaxed);
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -17037,6 +17067,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            crate::flushstat::report(line_frames);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -21637,6 +21668,7 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            sync_full_pending: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
@@ -21740,6 +21772,19 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+
+    #[test]
+    fn sync_full_pending_lifecycle() {
+        let (host_list, _log) = mock_host_list();
+        assert!(!host_list.sync_full_pending());
+        host_list.sync_full_recorded();
+        assert!(host_list.sync_full_pending());
+        host_list.sync_worked();
+        assert!(!host_list.sync_full_pending());
+        host_list.sync_full_recorded();
+        host_list.clear();
+        assert!(!host_list.sync_full_pending());
     }
 }
 

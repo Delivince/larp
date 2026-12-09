@@ -1179,6 +1179,21 @@ fn host_barrier(
     }
 }
 
+/// `LARP_TARGETED_TITLE_UAV` (default on; `0`/`off`/`false` restores
+/// the legacy global UAV barrier in [`barrier`]): whether a title buffer
+/// barrier waits targeted at the buffer's host copy where known.
+pub(crate) fn targeted_title_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !parse_targeted_title_uav_off(std::env::var("LARP_TARGETED_TITLE_UAV").ok().as_deref()))
+}
+
+pub(crate) fn parse_targeted_title_uav_off(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 /// An unordered access barrier on every resource: earlier shader writes
 /// finish before later work reads or writes.
 const UAV_BARRIER: Barrier = Barrier {
@@ -1210,16 +1225,37 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::barriers::title_transitions(list, transitions);
             host
         });
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        // Buffers have host copies, not legacy resources the title's
+        // barrier can name: a barrier on one waits for every shader write
+        // before it. Where the buffer's host copy is known
+        // (`shadow::find`) and targeted waits are on
+        // (`targeted_title_uav`), the wait is targeted at that one buffer
+        // (`uav_barrier_for`, the prelude/copy pattern); where it is not
+        // known or targeted waits are off, the global UAV barrier waits
+        // for every shader write.
+        let targeted_on = targeted_title_uav();
+        let mut targeted: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER> = Vec::new();
+        let mut needs_global = false;
+        for b in barriers.iter().filter(|b| b.kind != 1 && !b.first.is_null()) {
+            let Some((data, bytes)) = crate::resource::buffer_bytes(b.first) else { continue };
+            match targeted_on.then(|| crate::shadow::find(data as u64, bytes)).flatten() {
+                Some(shadow) => {
+                    targeted.push(crate::host::uav_barrier_for(&shadow.buffer));
+                    list.keep(&shadow.buffer);
+                    crate::flushstat::bump(crate::flushstat::UAV_TARGETED, 1);
+                }
+                None => needs_global = true,
+            }
+        }
+        if needs_global {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            if host.iter().any(|b| b.kind == 2 && b.first.is_null()) {
+                crate::flushstat::bump(crate::flushstat::UAV_GLOBAL_LEGACY, 1);
+            }
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -1235,6 +1271,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+        }
+        if !targeted.is_empty() {
+            // SAFETY: an open list and live host buffers (kept above and
+            // by the host copy's owner).
+            unsafe { list.list.ResourceBarrier(&targeted) };
         }
     }
     0
@@ -1339,6 +1380,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             (&to.buffer, crate::barriers::BufferRole::Dest),
         ],
     );
+    list.sync_worked();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1586,6 +1628,7 @@ extern "system" fn copy_texture_region(
         }
     }
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    list.sync_worked();
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -1953,6 +1996,7 @@ extern "system" fn clear_rtv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
+        list.sync_worked();
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
 }
@@ -2012,6 +2056,7 @@ extern "system" fn clear_dsv(
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    list.sync_worked();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
