@@ -514,8 +514,11 @@ pub(crate) struct State {
     /// on which host list: a re-record whose resolved views are these on
     /// the same list emits nothing ([`State::input_buffers`]). Forgotten
     /// wherever the list's input state stops standing (clear, set_again,
-    /// the rectangle expansion, tables_done).
-    sent_vertex: (u64, Vec<(u64, u32, u32)>),
+    /// the rectangle expansion, tables_done). The vertex views live in a
+    /// fixed inline array (a pipeline reads at most 32 slots), so
+    /// re-recording them takes no heap allocation; `sent_vertex.2` is how
+    /// many leading entries are held.
+    sent_vertex: (u64, [(u64, u32, u32); 32], usize),
     sent_index: (u64, Option<(u64, u32)>),
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
@@ -560,11 +563,13 @@ type InputKey = ((u64, u64), u64, u64, u32);
 
 /// Whether the vertex views `views[..count]` are the ones `sent` holds
 /// for host list `list_id`: every view's (address, size, stride) equal.
-/// A count of none holds nothing to emit.
-fn vertex_views_same(sent: &(u64, Vec<(u64, u32, u32)>), list_id: u64, views: &[D3D12_VERTEX_BUFFER_VIEW], count: usize) -> bool {
+/// A count of none holds nothing to emit. `sent.2` is the count held in
+/// `sent.1` (a pipeline reads at most 32 slots, so it is capped there).
+fn vertex_views_same(sent: &(u64, [(u64, u32, u32); 32], usize), list_id: u64, views: &[D3D12_VERTEX_BUFFER_VIEW], count: usize) -> bool {
     sent.0 == list_id
-        && sent.1.len() == count
-        && sent.1.iter().zip(&views[..count]).all(|(&(a, s, t), v)| a == v.BufferLocation && s == v.SizeInBytes && t == v.StrideInBytes)
+        && sent.2 == count
+        && count <= 32
+        && sent.1[..count].iter().zip(&views[..count]).all(|(&(a, s, t), v)| a == v.BufferLocation && s == v.SizeInBytes && t == v.StrideInBytes)
 }
 
 /// Whether the index view is the one `sent` holds for host list `list_id`.
@@ -901,7 +906,7 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
-        self.sent_vertex = (0, Vec::new());
+        self.sent_vertex = (0, [(0, 0, 0); 32], 0);
         self.sent_index = (0, None);
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
@@ -3361,7 +3366,10 @@ mod constant_span_tests {
     fn ia_views_compare_by_list_and_every_field() {
         let view = |a: u64, s: u32, t: u32| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: a, SizeInBytes: s, StrideInBytes: t };
         let views = [view(0x1000, 256, 32), view(0x2000, 512, 16)];
-        let sent = (7u64, vec![(0x1000, 256, 32), (0x2000, 512, 16)]);
+        let mut held = [(0u64, 0u32, 0u32); 32];
+        held[0] = (0x1000, 256, 32);
+        held[1] = (0x2000, 512, 16);
+        let sent = (7u64, held, 2usize);
         assert!(vertex_views_same(&sent, 7, &views, 2));
         // Another list, another count, any field: not the same.
         assert!(!vertex_views_same(&sent, 8, &views, 2));
@@ -3374,12 +3382,42 @@ mod constant_span_tests {
         other[0].SizeInBytes = 255;
         assert!(!vertex_views_same(&sent, 7, &other, 2));
         // Nothing sent yet on list 7.
-        assert!(!vertex_views_same(&(0, Vec::new()), 7, &views, 2));
+        assert!(!vertex_views_same(&(0, [(0, 0, 0); 32], 0), 7, &views, 2));
         assert!(index_view_same(&(7, Some((0x3000, 71))), 7, 0x3000, 71));
         assert!(!index_view_same(&(7, Some((0x3000, 71))), 8, 0x3000, 71));
         assert!(!index_view_same(&(7, Some((0x3000, 71))), 7, 0x3000, 72));
         assert!(!index_view_same(&(7, Some((0x3000, 71))), 7, 0x4000, 71));
         assert!(!index_view_same(&(0, None), 7, 0x3000, 71));
+    }
+
+    /// The inline held-views record: a full 32-slot pipeline compares
+    /// whole, a count past the inline room never compares (the caller
+    /// only ever records `count <= 32`, so an over-room count is a
+    /// mismatch, not a panic), and stale entries past the held count
+    /// never count as held.
+    #[test]
+    fn ia_vertex_held_count_gates_the_compare() {
+        let view = |a: u64, s: u32, t: u32| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: a, SizeInBytes: s, StrideInBytes: t };
+        let views: Vec<_> = (0..32).map(|i| view(0x1000 + i as u64 * 0x1000, 256, 32)).collect();
+        let mut held = [(0u64, 0u32, 0u32); 32];
+        for (i, v) in views.iter().enumerate() {
+            held[i] = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+        }
+        let sent = (3u64, held, 32usize);
+        assert!(vertex_views_same(&sent, 3, &views, 32));
+        // One entry past the inline room: never the same (and no panic).
+        let mut wide = views.clone();
+        wide.push(view(0x9999, 1, 1));
+        assert!(!vertex_views_same(&sent, 3, &wide, 33));
+        // A held count smaller than the ask never matches, even when the
+        // entries themselves would.
+        let short = (3u64, held, 31usize);
+        assert!(!vertex_views_same(&short, 3, &views, 32));
+        // Entries past the held count are stale leftovers: with the held
+        // count at 2 they must not make a 32-view ask match.
+        let two = (3u64, held, 2usize);
+        assert!(!vertex_views_same(&two, 3, &views, 32));
+        assert!(vertex_views_same(&two, 3, &views, 2));
     }
 
     #[test]
@@ -3400,6 +3438,119 @@ mod constant_span_tests {
                 old[r.clone()].copy_from_slice(&new[r]);
                 assert_eq!(old, new);
             }
+        }
+    }
+
+    /// The held vertex views are forgotten wherever the input state
+    /// stops standing: a title set of vertex buffers, a clear of them,
+    /// and a whole-state clear each leave nothing held, so the next
+    /// re-record emits again instead of comparing against the old
+    /// list's views. An index-buffer set forgets only the index side.
+    #[test]
+    fn ia_vertex_record_forgotten_at_every_invalidation() {
+        let view = |a: u64, s: u32, t: u32| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: a, SizeInBytes: s, StrideInBytes: t };
+        let views = [view(0x1000, 256, 32)];
+        let mut state = State::default();
+        let hold = |state: &mut State| {
+            let mut held = [(0u64, 0u32, 0u32); 32];
+            held[0] = (0x1000, 256, 32);
+            state.sent_vertex = (9, held, 1);
+            state.sent_index = (9, Some((0x3000, 71)));
+            assert!(vertex_views_same(&state.sent_vertex, 9, &views, 1));
+        };
+        let forgotten = (0u64, [(0u64, 0u32, 0u32); 32], 0usize);
+
+        hold(&mut state);
+        state.set_vertex_buffers(0, &[]);
+        assert_eq!(state.sent_vertex, forgotten);
+        assert_eq!(state.sent_index, (9, Some((0x3000, 71))), "a vertex set leaves the index record");
+
+        hold(&mut state);
+        state.clear_vertex_buffers(0, 1);
+        assert_eq!(state.sent_vertex, forgotten);
+
+        hold(&mut state);
+        state.set_index_buffer(None);
+        assert_eq!(state.sent_index, (0, None));
+        assert!(vertex_views_same(&state.sent_vertex, 9, &views, 1), "an index set leaves the vertex record");
+
+        hold(&mut state);
+        state.clear();
+        assert_eq!(state.sent_vertex, forgotten);
+        assert_eq!(state.sent_index, (0, None));
+        assert!(!vertex_views_same(&state.sent_vertex, 9, &views, 1));
+
+        // A fresh state holds nothing either.
+        let fresh = State::default();
+        assert_eq!(fresh.sent_vertex, forgotten);
+    }
+
+    /// Recording the resolved views into the inline record (the loop
+    /// `input_buffers` runs on a re-record) then comparing finds them,
+    /// and a changed stride afterwards does not.
+    #[test]
+    fn ia_vertex_record_round_trips_through_the_inline_array() {
+        let view = |a: u64, s: u32, t: u32| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: a, SizeInBytes: s, StrideInBytes: t };
+        let views = [view(0x1000, 256, 32), view(0x2000, 512, 16), view(0x3000, 64, 8)];
+        let mut held = [(0u64, 0u32, 0u32); 32];
+        for (slot, v) in held.iter_mut().zip(&views) {
+            *slot = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+        }
+        let sent = (5u64, held, views.len());
+        assert!(vertex_views_same(&sent, 5, &views, views.len()));
+        let mut changed = views;
+        changed[2].StrideInBytes = 9;
+        assert!(!vertex_views_same(&sent, 5, &changed, views.len()));
+    }
+
+    /// Microbenchmark (ignored): the inline held-views record against
+    /// the heap `Vec` it replaced, on the shapes a pipeline reads.
+    /// `cargo test -p larp-gpu ia_vertex_record_bench --release -- --ignored --nocapture`
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn ia_vertex_record_bench() {
+        use std::time::Instant;
+        let view = |a: u64, s: u32, t: u32| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: a, SizeInBytes: s, StrideInBytes: t };
+        for &n in &[1usize, 4, 8, 32] {
+            let views: Vec<_> = (0..n).map(|i| view(0x1000 + i as u64 * 0x1000, 256, 32)).collect();
+            let vec_held: Vec<(u64, u32, u32)> =
+                views.iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)).collect();
+            let mut arr = [(0u64, 0u32, 0u32); 32];
+            for (slot, v) in arr.iter_mut().zip(&views) {
+                *slot = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+            }
+            let sent_vec = (7u64, vec_held);
+            let sent_arr = (7u64, arr, n);
+            let same_vec = |views: &[D3D12_VERTEX_BUFFER_VIEW]| {
+                sent_vec.0 == 7
+                    && sent_vec.1.len() == views.len()
+                    && sent_vec.1.iter().zip(views).all(|(&(a, s, t), v)| a == v.BufferLocation && s == v.SizeInBytes && t == v.StrideInBytes)
+            };
+            const PASSES: u32 = 200_000;
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..PASSES {
+                // Re-record with the same views: the old path collected a
+                // fresh Vec; the new path copies into the inline array.
+                let rebuilt: Vec<(u64, u32, u32)> =
+                    views.iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)).collect();
+                acc += rebuilt.len() as u64;
+                std::hint::black_box(&same_vec(&views));
+            }
+            let vec_us = t0.elapsed().as_secs_f64() * 1e6 / PASSES as f64;
+            let t1 = Instant::now();
+            for _ in 0..PASSES {
+                let mut held = [(0u64, 0u32, 0u32); 32];
+                for (slot, v) in held.iter_mut().zip(&views) {
+                    *slot = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+                }
+                acc += held.len() as u64;
+                std::hint::black_box(&vertex_views_same(&sent_arr, 7, &views, n));
+            }
+            let arr_us = t1.elapsed().as_secs_f64() * 1e6 / PASSES as f64;
+            println!(
+                "ia_vertex_record_bench n={n}: vec collect+compare {vec_us:.3} us/pass, inline copy+compare {arr_us:.3} us/pass (acc {acc})"
+            );
         }
     }
 }
@@ -3641,7 +3792,7 @@ impl State {
         direct.forget();
         *input_vertex = None;
         *input_index = None;
-        *sent_vertex = (0, Vec::new());
+        *sent_vertex = (0, [(0, 0, 0); 32], 0);
         *sent_index = (0, None);
         input_copies.reuse();
         *recycled_clean = false;
@@ -3926,7 +4077,7 @@ impl State {
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         self.input_vertex = None;
-        self.sent_vertex = (0, Vec::new());
+        self.sent_vertex = (0, [(0, 0, 0); 32], 0);
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 *slot = *v;
@@ -3936,7 +4087,7 @@ impl State {
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
         self.input_vertex = None;
-        self.sent_vertex = (0, Vec::new());
+        self.sent_vertex = (0, [(0, 0, 0); 32], 0);
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
             *slot = VertexView::default();
         }
@@ -4189,7 +4340,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
-        self.sent_vertex = (0, Vec::new());
+        self.sent_vertex = (0, [(0, 0, 0); 32], 0);
         self.sent_index = (0, None);
         if list.is_compute() {
             return;
@@ -4405,7 +4556,15 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        list.sync_worked();
+        // One `sync_full_pending` read serves this draw's FULL-sync dedupe:
+        // work stands recorded after a pending FULL, so its next FULL can
+        // no longer be skipped as a duplicate. The store is unconditional
+        // (as before); reading first only avoids the atomic store when
+        // nothing is pending, which is the steady state of a long draw
+        // run (the flag is already false after the first draw).
+        if list.sync_full_pending() {
+            list.sync_worked();
+        }
         if !self.bind(list, p, false) {
             return false;
         }
@@ -4438,11 +4597,15 @@ impl State {
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
         let index_stands = !indexed || self.input_index == Some(index_key);
-        // What stands: its copies' use noted.
-        for (index, shadow, address, len) in &self.input_copies {
-            let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
-            if stands {
-                shadow.used_by(list, *address, *len, Ask::sized(who, *len));
+        // What stands: its copies' use noted. When neither stands the
+        // loop below noted nothing for any copy (every entry's `stands`
+        // was false), so it is skipped whole on the re-record draws.
+        if vertex_stands || index_stands {
+            for (index, shadow, address, len) in &self.input_copies {
+                let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
+                if stands {
+                    shadow.used_by(list, *address, *len, Ask::sized(who, *len));
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4487,10 +4650,11 @@ impl State {
                     }
                 }
                 if count > 0 {
-                    self.sent_vertex = (
-                        list.id(),
-                        views[..count].iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)).collect(),
-                    );
+                    let mut held = [(0u64, 0u32, 0u32); 32];
+                    for (slot, view) in held.iter_mut().zip(&views[..count]) {
+                        *slot = (view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
+                    }
+                    self.sent_vertex = (list.id(), held, count.min(32));
                 }
             }
             if whole {
@@ -4604,7 +4768,14 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        // The card-times switches are read once per bind and held in
+        // locals: each is a `OnceLock` dereference, and the flush counters
+        // below each asked again (`times()` per `bump`). Both switches
+        // are constant for the run once read, so the locals answer
+        // exactly what the calls did.
+        let by_pipeline = crate::cardzones::draws_by_pipeline();
+        let times_on = crate::cardzones::times();
+        if compute || by_pipeline {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
@@ -4615,10 +4786,14 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps == self.heaps {
-            crate::flushstat::bump(crate::flushstat::HEAPS_SAME, 1);
+            if times_on {
+                crate::flushstat::bump(crate::flushstat::HEAPS_SAME, 1);
+            }
         }
         if self.host_heaps != self.heaps {
-            crate::flushstat::bump(crate::flushstat::HEAPS_SET, 1);
+            if times_on {
+                crate::flushstat::bump(crate::flushstat::HEAPS_SET, 1);
+            }
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
             for &h in &self.heaps {
@@ -4659,7 +4834,9 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         let pso_raw = p.pso.as_raw() as usize;
         if self.host_pipeline != pso_raw {
-            crate::flushstat::bump(crate::flushstat::PSO_SET, 1);
+            if times_on {
+                crate::flushstat::bump(crate::flushstat::PSO_SET, 1);
+            }
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
@@ -5719,7 +5896,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        list.sync_worked();
+        if list.sync_full_pending() {
+            list.sync_worked();
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -8084,7 +8263,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
-            self.sent_vertex = (0, Vec::new());
+            self.sent_vertex = (0, [(0, 0, 0); 32], 0);
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
