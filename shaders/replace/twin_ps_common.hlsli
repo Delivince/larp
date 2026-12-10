@@ -6,13 +6,23 @@
 //
 // Transliteration of the translator's DXIL, instruction for instruction, so
 // the result is bit-identical to the translation by construction apart from
-// the intended cleanups: every v_mul_legacy becomes the same guarded multiply
+// the intended cleanups/hardening below: every v_mul_legacy becomes the same guarded multiply
 // the translator emits (mul_leg), every saturating address add becomes the
 // same guarded add (addr_raw), every rcp_rounded becomes rcp() (the correctly
 // rounded reciprocal the translation's refinement computes; dxc rcp() is
 // correctly rounded on this target), and v_rsq_f32 becomes rsqrt. The plain
 // fdiv 1/x values (10-bit counts, tail normalizer, triple loop) stay plain
 // 1.0f/x division, exactly the translation's fdiv.
+//
+// Wave 17 (lamp-safe optimization): 6 of the 81 mul_leg guards are folded to
+// plain '*' where BOTH factors are provably finite and nonzero-or-harmless
+// (see REPORT.md table: const x const/sample/saturate/int-cast sites). Every
+// other guard stays: any factor that can be Inf/NaN (rsqrt, rcp/fdiv, log/exp,
+// unclamped asfloat(Load), unbounded interpolated input) keeps mul_leg, so
+// 0*Inf can never become NaN and fade a lamp. Adjacent same-buffer loads are
+// coalesced (Load3 prologue, Load4@32 thr hoist, Load3 fade, Load4@608) and
+// the b_800 view/w525 are hoisted and reused at the tail; addr_raw stays
+// per-load (base+offset pre-add would differ in the clamp/overflow corner).
 //
 // Interface (exact, from the "shader replacement refused" probe line under
 // both hashes and from !dx.resources / !dx.entryPoints):
@@ -216,7 +226,11 @@ PSOut main(PSIn inp)
 
     // ---- prologue ---------------------------------------------------------
     uint sh_2752; ByteAddressBuffer b_2752 = open_raw2(tA, 2752u, sh_2752); // %25+2752
-    uint w54 = rd_u(b_2752, sh_2752, spine2); // %54 (tex0 index word)
+    // Coalesced: original loads %54@spine2, %106@spine2+4, %99@spine2+8 (3x Load).
+    uint3 spine2w = b_2752.Load3(addr_raw(sh_2752, spine2));
+    uint w54 = spine2w.x;   // %54 (tex0 index word, used at line 220-ish)
+    uint n106 = spine2w.y;  // %106 (tex2 index word, used in tail)
+    uint n99 = spine2w.z;   // %99 (tex1 index word, used in tail)
     Texture2D<float4> tex0 = ResourceDescriptorHeap[min(w54, TITLE_LIMIT)]; // %58 == w54
     SamplerState smp82 = SamplerDescriptorHeap[82u];
     float4 s0v = tex0.Sample(smp82, float2(tc0x, tc0y)); // %64..%67 (dx.op.sample)
@@ -224,8 +238,6 @@ PSOut main(PSIn inp)
 
     uint sh_96; ByteAddressBuffer b_96 = open_raw2(tB, 96u, sh_96); // %11+96
     uint n92 = rd_u(b_96, sh_96, 20u);              // %92
-    uint n99 = rd_u(b_2752, sh_2752, spine2 + 8u);  // %99 (%57 = spine2+8)
-    uint n106 = rd_u(b_2752, sh_2752, spine2 + 4u); // %106 (%17 = spine2+4)
     uint mul48 = n92 * 48u;                         // %125
     uint fld36 = mul48 + 36u;                       // %128
 
@@ -375,14 +387,24 @@ PSOut main(PSIn inp)
 
     // ---- gate (%461) -------------------------------------------------------
     uint base76 = (n153 & 65535u) * 76u;                 // %470
-    uint sh_288; ByteAddressBuffer b_288 = open_raw2(tA, 288u, sh_288); // %482
-    uint gate0 = rd_u(b_288, sh_288, 40u);               // %495
-    bool gate0_bit = ((gate0 & 1u) == 1u);               // %497
     uint base72 = base76 + 72u;                          // %498
+    uint sh_800; ByteAddressBuffer b_800 = open_raw2(tA, 800u, sh_800); // %512 (hoisted; serves %525 and tail %1370)
+    uint sh_288; ByteAddressBuffer b_288 = open_raw2(tA, 288u, sh_288); // %482
+    // Coalesced: Load4@32 -> .x = thr@32 (%964, loop-invariant pure read, hoisted out of
+    // the hot loop where it was reloaded every iteration) and .z = gate0@40 (%495).
+    // Original: separate Load@40 here + Load@32 inside the loop.
+    uint4 b288w = b_288.Load4(addr_raw(sh_288, 32u));
+    uint gate0 = b288w.z;                            // %495
+    float thr = asfloat(b288w.x);                    // %964 (hoisted)
+    bool gate0_bit = ((gate0 & 1u) == 1u);           // %497
     uint gate_bits = 1065353216u;                        // %1117 (default 1.0f)
+    // %525 (gate) and %1370 (tail) are both pure reads of the same dword at base72 via
+    // the same view (the tail originally reopened the view at %1357); one unconditional
+    // hoisted load serves both. Hoisting is safe: ByteAddressBuffer loads are pure and
+    // out-of-bounds reads return 0. cnt554@base76 keeps its own addr_raw load: a
+    // pre-added base would differ from per-offset addr_raw in the clamp/overflow corner.
+    uint w525 = rd_u(b_800, sh_800, base72);         // %525 == %1370
     if (gate0_bit) {
-        uint sh_800; ByteAddressBuffer b_800 = open_raw2(tA, 800u, sh_800); // %512
-        uint w525 = rd_u(b_800, sh_800, base72);         // %525
         bool bit16 = ((w525 & 16u) != 0u);               // %526/%527
         if (!bit16) {
             // K1 constant view: %11 + K1 (320/384), open_cbv semantics (%539).
@@ -521,8 +543,7 @@ PSOut main(PSIn inp)
                         cur961 = asuint(sq);                   // %959
                         cur962 = asuint(u2);                   // %954 = bits(%953)
                     }
-                    // %960: threshold dword via b_288 at addr_raw(sh_288,32) (%582).
-                    float thr = rd_f(b_288, sh_288, 32u);      // %964
+                    // %960: threshold = hoisted thr@32 (%964; loop-invariant, see gate above).
                     float thr0 = max(thr, 0.0f);               // %966
                     uint thr0b = asuint(thr0);                 // %967
                     bool le = (asfloat(cur961) <= thr0);       // %969 ole
@@ -595,7 +616,7 @@ PSOut main(PSIn inp)
                                     float d3 = mad(dy2, dy2, d2); // %1056 = FMad(%1054,%1054,%1044)
                                     float sq = sqrt(d3);     // %1057
                                     float tt = sq - 1.5f;    // %1058 = -1.5+%1057
-                                    precise float wsel = mul_leg(tt, asfloat(0xBFE55556u)); // %1061 (guard tt==0; const nonzero)
+                                    float wsel = tt * asfloat(0xBFE55556u); // %1061 FOLD (const -1.7917 finite nonzero; tt finite from sqrt-1.5; zero-sign killed by saturate(log arg) below)
                                     // DXIL %1059 = fmul(const,%1058); %1061 = select(tt==0,0,%1059) == mul_leg here.
                                     float satv = saturate(wsel); // %1062
                                     float lgt = log(satv);       // %1063
@@ -648,7 +669,7 @@ PSOut main(PSIn inp)
     float4 cb128 = rd_f4(bC, shC, 128u);         // %1151=y,%1152=z,%1153=w
     float cb1151 = cb128.y, cb1152 = cb128.z, cb1153 = cb128.w;
     float4 cb144 = rd_f4(bC, shC, 144u);         // %1156 (load4; .z=%1434, .w=%181 path)
-    precise float f1159 = mul_leg(10.0f, tc0y);  // %1159 (guard only tc0y==0; 10.0f nonzero)
+    float f1159 = 10.0f * tc0y;  // %1159 FOLD (only consumer is (int)f1159 at %1411; +-0 -> 0 either way)
     bool f1162 = (cb1151 < 1.0f) || (cb1151 > 1.0f); // %1162
     float tA1 = mad(s1y, 2.0f, -1.0f);           // %1163 = FMad(%1133,2,-1)
     float tA0 = mad(s1x, 2.0f, -1.0f);           // %1164 = FMad(%1132,2,-1)
@@ -663,6 +684,11 @@ PSOut main(PSIn inp)
     uint shK2; ByteAddressBuffer bK2 = open_raw2(tB, LARP_TWIN_K2, shK2); // %1198
     float2 k2v = rd_f2(bK2, shK2, 68u);          // %1210,%1211 (mask3 load at +68)
     uint sh_1760; ByteAddressBuffer b_1760 = open_raw2(tA, 1760u, sh_1760); // %1223
+    // Coalesced fade loads: original Load2@1512 inside the fade branch + Load@1520 at the
+    // tail (%1487, unconditional). Load3@1512 hoisted here: .xy=fade2 (%1443,%1444), .z=f1487.
+    uint3 fadew = b_1760.Load3(addr_raw(sh_1760, 1512u));
+    float2 fade2 = asfloat(fadew.xy);              // %1443,%1444 (hoisted; used only in fade branch below)
+    uint f1487v = fadew.z;                         // %1487 (hoisted; used at tail)
     float f1235 = rd_f(b_1760, sh_1760, 1568u);  // %1235
     float sq1186 = sqrt(f1186);                  // %1236
     precise float f1241 = mul_leg(f1177, sq1186); // %1241
@@ -717,15 +743,14 @@ PSOut main(PSIn inp)
     float f1334 = saturate(f1333);                // %1334
     float f1335 = mad(dd1328, dd1328, f1331);     // %1335
     float f1336 = mad(dd1326, dd1326, f1332);     // %1336
-    precise float f1339 = mul_leg(asfloat(0x3FE6E48Eu), s0v.y); // %1339 (guard %65==0; const nonzero)
+    float f1339 = asfloat(0x3FE6E48Eu) * s0v.y; // %1339 FOLD (const ~1.804 finite nonzero; s0v.y Sample UNORM finite; +0x±1.804==+0 except -0.0 sample bits, see REPORT)
     float f1340 = f1334 * f1334;                  // %1340 plain
     float f1341 = f1335 + f1336;                  // %1341
     float f1342 = f1235 + 1.0f;                   // %1342
     float f1343 = mad(asfloat(0x3FCB3333u), s0v.x, f1339); // %1343 = FMad(const,%64,%1339)
     float f1344 = f1340 * f1340;                  // %1344 plain
     float f1345 = asfloat(0x3FC45F30u) * f1341;   // %1345 PLAIN fmul (no guard in DXIL)
-    uint sh_800b; ByteAddressBuffer b_800b = open_raw2(tA, 800u, sh_800b); // %1357
-    uint f1370 = rd_u(b_800b, sh_800b, base72);   // %1370 (%498 via %1363 shift)
+    uint f1370 = w525;   // %1370: same dword/view as %525 (hoisted above; tail reopen removed)
     float f1371 = mad(asfloat(0x3FB27525u), s0v.z, f1343); // %1371 = FMad(const,%66,%1343)
     precise float f1376 = mul_leg(f1345, f1342);  // %1376
     float f1377 = cb1152 + 1.0f;                  // %1377 = %1152+1
@@ -761,7 +786,7 @@ PSOut main(PSIn inp)
     bool fade_bit = ((f1370 & 2u) != 0u);          // %1431/%1432
     bool fade_zero = (asuint(cb144.z) == 0u);     // %1436 (%1434=cb144.z)
     if (!fade_bit && !fade_zero) {
-        float2 fade2 = rd_f2(b_1760, sh_1760, 1512u); // %1443,%1444 (mask3 load)
+        // fade2 hoisted from Load3@1512 above (%1443,%1444).
         float f1445 = (float)i1411;              // %1445 sitofp(%1411)
         float d1446 = v3 - fade2.x;              // %1446 = %3-%1443
         precise float f1451 = mul_leg(fade2.y, d1446); // %1451
@@ -769,18 +794,20 @@ PSOut main(PSIn inp)
         float f1453 = f1452 * f1452;             // %1453 plain
         precise float f1458 = mul_leg(f1452, f1422); // %1458
         float f1459 = f1453 * f1452;             // %1459 plain
-        precise float f1464 = mul_leg(f1459, f1445); // %1464
+        float f1464 = f1459 * f1445; // %1464 FOLD (only consumer is (int)f1464 at %1473; +-0 -> 0 either way)
         precise float f1468 = mul_leg(f1459, f1424); // %1468
         precise float f1472 = mul_leg(f1459, f1423); // %1472
         int i1473 = (int)f1464;                  // %1473 fptosi
         out1477 = f1468; out1478 = f1472; out1479 = f1458; out1480 = i1473;
     }
     // ---- final (%1476) -------------------------------------------------------
-    uint f1487 = rd_u(b_1760, sh_1760, 1520u);    // %1487
+    uint f1487 = f1487v;    // %1487 (hoisted from Load3@1512 above)
     uint f1489 = ((uint)out1480 << 4u) | 9u;      // %1488 shl bits + |9 (%1489)
     uint sh_1600; ByteAddressBuffer b_1600 = open_raw2(tA, 1600u, sh_1600); // %1501
-    float f1513 = rd_f(b_1600, sh_1600, 608u);    // %1513
-    float f1519 = rd_f(b_1600, sh_1600, 620u);    // %1519
+    // Coalesced: original Load@608 + Load@620 (12 B apart). Load4@608: .x=f1513, .w=f1519.
+    uint4 b1600w = b_1600.Load4(addr_raw(sh_1600, 608u));
+    float f1513 = asfloat(b1600w.x);               // %1513
+    float f1519 = asfloat(b1600w.w);               // %1519
     uint sh_32; ByteAddressBuffer b_32 = open_raw2(tB, 32u, sh_32); // %1531 (%11+32)
     uint f1544 = rd_u(b_32, sh_32, 32u);          // %1544
     bool f1546 = (f1544 != 0u);                   // %1546
@@ -789,11 +816,11 @@ PSOut main(PSIn inp)
     float f1548 = (float)f1547;                   // %1548 uitofp
     float f1549 = mad(asfloat(0x40165A5Bu), f1548, v2); // %1549 = FMad(const,%1548,%2)
     float f1550 = mad(asfloat(0x40165A5Bu), f1548, v1); // %1550 = FMad(const,%1548,%1)
-    precise float f1553 = mul_leg(asfloat(0x3F77E8B2u), f1549); // %1553 (guard %1549==0)
+    float f1553 = asfloat(0x3F77E8B2u) * f1549; // %1553 FOLD (const 0.9684 finite nonzero; f1549 finite: mad(2.366..,[0,63],pos.y); frac_c kills zero-sign downstream)
     float f1554 = mad(asfloat(0x3FB12E28u), f1550, f1553); // %1554 = FMad(const,%1550,%1553)
     float f1557 = frac_c(f1554);                  // %1555/%1557 via frac clamp
     float f1558 = 1.0f - out1479;                 // %1558 = 1-%1479
-    precise float f1561 = mul_leg(asfloat(0x404A7DD0u), f1557); // %1561 (guard %1557==0)
+    float f1561 = asfloat(0x404A7DD0u) * f1557; // %1561 FOLD (const pi finite nonzero; f1557=frac_c output in [0,1), zero is +0.0 so plain == guarded bits)
     float f1563 = mad(-f1513, f1558, 1.0f);       // %1563 = FMad(-%1513,%1558,1)
     precise float f1568 = mul_leg(f1513, f1558);  // %1568
     float f1571c = frac_c(f1561);                 // %1571 via frac clamp

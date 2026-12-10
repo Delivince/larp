@@ -76,7 +76,47 @@ pub(crate) const READONLY_CANDIDATE: usize = 29;
 /// call (Wave 16A `record_mixed` merge): calls avoided by coalescing
 /// the former two back-to-back calls into one.
 pub(crate) const CALLS_COALESCED: usize = 30;
-const COUNTERS: usize = 31;
+/// Wave 17A (W7): why a kept buffer entry fell back to a global barrier
+/// instead of a targeted `D3D12_BUFFER_BARRIER`. Each fallback bumps
+/// exactly one cause, so the causes sum to `TITLE_BUF_FALLBACK` (31..=39).
+/// Partition discipline (mirrors the decision order in `barriers.rs`):
+/// `switch_off` is checked first and stands alone (nothing else is
+/// counted for that entry); a held entry refused only at the recording
+/// decision bumps `compute_refused`; every other refused entry bumps
+/// the first refusal that applies in this order: `shadow_miss`,
+/// `uav_uav`, `index_sync_or_access`, `clear_uav`, `sync_all_combo`,
+/// `write_alone`, `other_access`. An entry can match several causes
+/// (e.g. UAV->UAV with a shadow miss); the first in that order owns it,
+/// so the per-cause numbers are a partition, not overlapping sets.
+pub(crate) const FALLBACK_SHADOW_MISS: usize = 31;
+pub(crate) const FALLBACK_UAV_UAV: usize = 32;
+pub(crate) const FALLBACK_INDEX: usize = 33;
+pub(crate) const FALLBACK_CLEAR_UAV: usize = 34;
+pub(crate) const FALLBACK_SYNC_ALL_COMBO: usize = 35;
+pub(crate) const FALLBACK_WRITE_ALONE: usize = 36;
+pub(crate) const FALLBACK_OTHER_ACCESS: usize = 37;
+pub(crate) const FALLBACK_SWITCH_OFF: usize = 38;
+pub(crate) const FALLBACK_COMPUTE_REFUSED: usize = 39;
+/// Global entries `coalesce_globals` removed within one title call
+/// (Wave 17A): entries in before vs. after, so the collapse ratio of
+/// the fallback globals is visible next to `TITLE_BUF_FALLBACK` and
+/// `BARRIERS_TOTAL`. The FULL short-circuit (a call containing FULL
+/// collapses to FULL alone) counts the same way.
+pub(crate) const GLOBALS_COALESCED: usize = 40;
+/// All W7 fallback causes in partition order (see above): indices
+/// 31..=39. `report` sums them; a test pins the range to the constants.
+pub(crate) const FALLBACK_CAUSES: [usize; 9] = [
+    FALLBACK_SHADOW_MISS,
+    FALLBACK_UAV_UAV,
+    FALLBACK_INDEX,
+    FALLBACK_CLEAR_UAV,
+    FALLBACK_SYNC_ALL_COMBO,
+    FALLBACK_WRITE_ALONE,
+    FALLBACK_OTHER_ACCESS,
+    FALLBACK_SWITCH_OFF,
+    FALLBACK_COMPUTE_REFUSED,
+];
+const COUNTERS: usize = 41;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -201,11 +241,113 @@ pub(crate) fn report(frames: f64) {
         v[READONLY_ELIDED],
         v[READONLY_CANDIDATE],
     );
+    // Wave 17A (W7): the fallback-global split. Missing slot = 0.0
+    // (the default for untouched counters); the causes partition
+    // TITLE_BUF_FALLBACK, the globals-coalesced count is the collapse.
+    let causes: Vec<f64> = FALLBACK_CAUSES.iter().map(|&c| v[c]).collect();
+    let causes_total: f64 = causes.iter().sum();
+    tracing::info!(
+        "  gpu flushes per frame (W7): fallback causes shadow-miss {:.1} uav-uav {:.1} index {:.1} clear-uav {:.1} sync-all-combo {:.1} write-alone {:.1} other-access {:.1} switch-off {:.1} compute-refused {:.1} (total {:.1} vs fallback-global {:.1}); globals coalesced {:.1}",
+        causes[0],
+        causes[1],
+        causes[2],
+        causes[3],
+        causes[4],
+        causes[5],
+        causes[6],
+        causes[7],
+        causes[8],
+        causes_total,
+        v[TITLE_BUF_FALLBACK],
+        v[GLOBALS_COALESCED],
+    );
 }
+
+/// One W7 fallback cause: the single reason a kept buffer entry stayed
+/// global. [`FallbackCause::index`] is its `flushstat` slot (31..=39, in
+/// `FALLBACK_CAUSES` order); the barriers decision bumps exactly one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FallbackCause {
+    ShadowMiss = 0,
+    UavUav = 1,
+    IndexSyncOrAccess = 2,
+    ClearUav = 3,
+    SyncAllCombo = 4,
+    WriteAlone = 5,
+    OtherAccess = 6,
+    SwitchOff = 7,
+    ComputeRefused = 8,
+}
+
+impl FallbackCause {
+    /// The cause at partition position `i` (0..=8), or `None` outside.
+    pub(crate) fn from_index(i: usize) -> Option<Self> {
+        Some(match i {
+            0 => FallbackCause::ShadowMiss,
+            1 => FallbackCause::UavUav,
+            2 => FallbackCause::IndexSyncOrAccess,
+            3 => FallbackCause::ClearUav,
+            4 => FallbackCause::SyncAllCombo,
+            5 => FallbackCause::WriteAlone,
+            6 => FallbackCause::OtherAccess,
+            7 => FallbackCause::SwitchOff,
+            8 => FallbackCause::ComputeRefused,
+            _ => return None,
+        })
+    }
+
+    /// This cause's `flushstat` counter slot.
+    #[inline]
+    pub(crate) fn index(self) -> usize {
+        FALLBACK_CAUSES[self as usize]
+    }
+
+    /// The name the W7 report line prints for this cause.
+    pub(crate) fn name(self) -> &'static str {
+        FALLBACK_CAUSE_NAMES[self as usize]
+    }
+}
+
+/// The cause names the W7 line prints, in `FALLBACK_CAUSES` order.
+pub(crate) const FALLBACK_CAUSE_NAMES: [&str; 9] = [
+    "shadow-miss",
+    "uav-uav",
+    "index",
+    "clear-uav",
+    "sync-all-combo",
+    "write-alone",
+    "other-access",
+    "switch-off",
+    "compute-refused",
+];
 
 #[cfg(test)]
 mod tests {
-    use super::{sync_slot, sync_top, SyncSeen};
+    use super::{sync_slot, sync_top, FallbackCause, SyncSeen, FALLBACK_CAUSE_NAMES, FALLBACK_CAUSES, GLOBALS_COALESCED};
+
+    #[test]
+    fn fallback_causes_partition_title_buf_fallback() {
+        // The nine W7 causes are consecutive (31..=39) and distinct, so
+        // their sum is a partition of TITLE_BUF_FALLBACK; each maps to
+        // exactly one named cause for the report line.
+        assert_eq!(FALLBACK_CAUSES.len(), 9);
+        assert_eq!(FALLBACK_CAUSE_NAMES.len(), 9);
+        for (i, &c) in FALLBACK_CAUSES.iter().enumerate() {
+            assert_eq!(c, 31 + i, "cause {i} must be slot {}", 31 + i);
+        }
+        let mut sorted = FALLBACK_CAUSES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 9, "causes must be distinct slots");
+        assert!(GLOBALS_COALESCED > *FALLBACK_CAUSES.last().unwrap());
+        // Every cause round-trips through the enum the barriers code uses.
+        for i in 0..9usize {
+            let cause = FallbackCause::from_index(i).expect("index in range");
+            assert_eq!(cause.index(), FALLBACK_CAUSES[i]);
+            assert_eq!(cause.name(), FALLBACK_CAUSE_NAMES[i]);
+        }
+        assert!(FallbackCause::from_index(9).is_none());
+    }
 
     #[test]
     fn sync_pairs_group_and_sort_by_count() {

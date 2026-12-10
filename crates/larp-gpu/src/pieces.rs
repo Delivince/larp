@@ -55,7 +55,13 @@
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   afterwards ([`upload`]). One exception (Wave 17C, `LARP_FED_DIRECT`): an
+//!   own buffer in CPU-mapped card memory (budget-admitted at its making,
+//!   like a buffer object's copy) takes its piece's bytes straight from the
+//!   system copy under the table's lock — no upload memory, no copy queue,
+//!   no fence signal for it ([`Buffer::direct`], [`go_up`]). Large buffers
+//!   are never direct: a reserved one has no CPU mapping, and a
+//!   whole-committed slab would commit its bytes in CPU-visible memory.
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -353,6 +359,33 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+    /// An own buffer in card memory the CPU maps ([`crate::heapfeed::Direct`]):
+    /// its piece's bytes are written straight there, with no copy on the copy
+    /// queue (`LARP_FED_DIRECT`, budget-charged at the making like a buffer
+    /// object's copy). `None` for every large buffer — a reserved one has no
+    /// CPU mapping at all, and a whole-committed slab would commit its bytes
+    /// in CPU-visible memory whole. Phase 1 of Wave 17C is own buffers only.
+    direct: Option<crate::heapfeed::Direct>,
+}
+
+/// Whether an own buffer's bytes may be written straight into the CPU-mapped
+/// card buffer instead of staged through the copy queue: not sparse (a
+/// reserved resource has no CPU mapping), not large (header decision), the
+/// direct-upload opt-in on, and the card budget admitted the buffer's bytes
+/// at its making. Pure, so the gate is testable without a device.
+fn direct_own(sparse: bool, large: bool, fed_direct: bool, admitted: bool) -> bool {
+    !sparse && !large && fed_direct && admitted
+}
+
+/// Whether `[at, at + len)` of a piece at `offset` in a buffer of `bytes`
+/// bytes is inside the buffer. Pure, so the bounds are testable without a
+/// device. `len == 0` is refused here as elsewhere ([`go_up`] returns first).
+fn direct_range_ok(bytes: u64, offset: u64, at: u64, len: usize) -> bool {
+    len > 0
+        && offset
+            .checked_add(at)
+            .and_then(|start| start.checked_add(len as u64))
+            .is_some_and(|end| end <= bytes)
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -556,12 +589,31 @@ impl State {
         } else {
             None
         };
+        // An own buffer may lie in card memory the CPU maps (Wave 17C): its
+        // one piece's bytes are then written straight there (module comment),
+        // budget-charged at the making. Any refusal keeps the committed
+        // buffer exactly as before.
+        let admitted = !large
+            && sparse.is_none()
+            && crate::perf_flags::fed_direct()
+            && crate::cardmem::may_place(size);
+        let direct = direct_own(sparse.is_some(), large, crate::perf_flags::fed_direct(), admitted)
+            .then(|| {
+                host.card_mapped_buffer_as(crate::hostmem::Pool::Geometry, size, true)
+                    .and_then(|(resource, data)| {
+                        Some((resource, crate::heapfeed::Direct::new(data)?))
+                    })
+            })
+            .flatten();
         let resource = match &sparse {
             Some(s) => {
                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
                 Some(s.resource().clone())
             }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+            None => match &direct {
+                Some((resource, _)) => Some(resource.clone()),
+                None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+            },
         };
         let Some(resource) = resource else {
             add(NO_BUFFER, 1);
@@ -585,7 +637,10 @@ impl State {
         }
         let units = slab_units(size);
         let free = large.then(|| BTreeMap::from([(0, units)]));
-        self.buffers.insert(slot, Buffer { resource, slots, bytes: size, free, sparse });
+        self.buffers.insert(
+            slot,
+            Buffer { resource, slots, bytes: size, free, sparse, direct: direct.map(|(_, d)| d) },
+        );
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -952,6 +1007,41 @@ pub fn ended(object: usize, system: usize) {
 fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
+    }
+    // Wave 17C: an own buffer in CPU-mapped card memory takes the bytes
+    // straight (module comment). The check and the write are under the
+    // table's lock, as a staged copy's queueing is: a release settling the
+    // buffer or a new piece taking its space cannot interleave, so the
+    // write lands in the piece it was asked for or not at all. A piece
+    // released but not yet settled rests in its space, so a write here
+    // before the release is still that piece's own bytes.
+    {
+        let g = state();
+        let direct = g.as_ref().and_then(|s| {
+            let p = s.pieces.get(&address).filter(|p| p.id == id)?;
+            let b = s.buffers.get(&p.slot)?;
+            let base = b.direct?.ptr();
+            direct_range_ok(b.bytes, p.offset, at, len).then_some((base, p.offset))
+        });
+        if let Some((base, offset_in)) = direct {
+            // SAFETY: `[offset_in + at, offset_in + at + len)` is inside the
+            // mapped buffer (`direct_range_ok`), held by the table's lock
+            // for the write; `system` is the piece's own system copy bytes
+            // (the callers' ranges), read with `read_title` as a staged
+            // copy is. Write-combined: flushed by the store fence below,
+            // before any later submission is sent.
+            let into = unsafe {
+                std::slice::from_raw_parts_mut(base.add((offset_in + at) as usize), len)
+            };
+            if !crate::host::read_title(system as *const u8, into) {
+                add(UNREADABLE, 1);
+                into.fill(0);
+            }
+            crate::heapfeed::store_fence();
+            add(DIRECT_PIECES, 1);
+            add(DIRECT_PIECES_BYTES, len as u64);
+            return;
+        }
     }
     wait_for_room(len as u64);
     let upload = upload(len as u64);
@@ -1359,7 +1449,11 @@ mod at {
     pub(super) const ENDED_NO_PIECE: usize = 53;
     pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    /// Bytes written straight into an own buffer in CPU-mapped card memory
+    /// (Wave 17C; `LARP_FED_DIRECT`): pieces that took no copy-queue copy.
+    pub(super) const DIRECT_PIECES: usize = 56;
+    pub(super) const DIRECT_PIECES_BYTES: usize = 57;
+    pub(super) const COUNTS: usize = 58;
 }
 use at::*;
 
@@ -1557,7 +1651,8 @@ pub(crate) fn report(frames: f64) {
     });
     tracing::debug!(
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
-         threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
+         threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB), \
+         written straight into an own buffer {:.2} ({:.2} MB with no copy); \
          released by the allocator {:.2}, at their object's end {:.2} (ends of objects in the arena with no piece \
          {:.2}), at their object's making again {:.2}; spaces free again once the submissions started at their \
          release finished {:.2}; buffer objects made over bytes a live piece has {:.2} ({:.3} MB of such bytes); large \
@@ -1575,6 +1670,8 @@ pub(crate) fn report(frames: f64) {
         per(FILLS_NO_PIECE),
         per(UPLOADED),
         mb(UPLOADED_BYTES),
+        per(DIRECT_PIECES),
+        mb(DIRECT_PIECES_BYTES),
         per(RELEASED),
         per(ENDED),
         per(ENDED_NO_PIECE),
@@ -1781,5 +1878,32 @@ mod geometry_slab_tests {
             excess_empty_slab_slots([(0, false), (5, true), (1, true), (2, false), (3, true)]),
             vec![3, 5]
         );
+    }
+
+    /// Wave 17C: only an own, non-sparse, budget-admitted buffer with the
+    /// direct opt-in on is written straight; every other shape keeps the
+    /// copy-queue path (a reserved resource has no CPU mapping, a large
+    /// slab would commit whole in CPU-visible memory).
+    #[test]
+    fn direct_own_only_for_an_admitted_own_buffer_with_the_opt_in_on() {
+        assert!(direct_own(false, false, true, true));
+        assert!(!direct_own(true, false, true, true)); // sparse: no CPU mapping
+        assert!(!direct_own(false, true, true, true)); // large: phase 1 is own only
+        assert!(!direct_own(false, false, false, true)); // opt-in off
+        assert!(!direct_own(false, false, true, false)); // budget refused
+    }
+
+    /// Wave 17C: the straight write must stay inside the buffer, with no
+    /// wrap on the piece offset, the fill offset or the length.
+    #[test]
+    fn direct_range_stays_inside_the_buffer() {
+        let bytes = 1 << 20;
+        assert!(direct_range_ok(bytes, 0, 0, 256));
+        assert!(direct_range_ok(bytes, 0, bytes - 256, 256));
+        assert!(!direct_range_ok(bytes, 0, bytes - 255, 256));
+        assert!(!direct_range_ok(bytes, 0, 0, 0));
+        assert!(!direct_range_ok(bytes, u64::MAX - 8, 0, 16));
+        assert!(!direct_range_ok(bytes, 0, u64::MAX - 8, 16));
+        assert!(!direct_range_ok(bytes, 0, 0, (bytes + 1) as usize));
     }
 }

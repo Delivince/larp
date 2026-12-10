@@ -1241,9 +1241,15 @@ impl Read {
         if self.kept.len() <= 1 {
             return;
         }
+        // Wave 17A (W7): measure the collapse. `before` is captured
+        // here, on the only path that removes entries; `after` is
+        // `kept.len()` when it returns. The FULL short-circuit below
+        // counts exactly like the general path.
+        let before = self.kept.len() as u64;
         if self.kept.contains(&FULL) {
             self.kept.clear();
             self.kept.push(FULL);
+            crate::flushstat::bump(crate::flushstat::GLOBALS_COALESCED, before.saturating_sub(1));
             return;
         }
         let mut write = 0usize;
@@ -1263,6 +1269,7 @@ impl Read {
             write = keep + 1;
         }
         self.kept.truncate(write);
+        crate::flushstat::bump(crate::flushstat::GLOBALS_COALESCED, before.saturating_sub(self.kept.len() as u64));
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -1357,6 +1364,7 @@ impl Read {
     /// compute list that the sanitizer refuses falls back there). An
     /// entry not held stays a global barrier exactly as before.
     fn buffer_entry(&mut self, g: Global, resource: usize, offset: u64, size: u64) {
+        use crate::flushstat::FallbackCause as C;
         self.orders_indirect |= g.orders_indirect();
         // Counted for the W6 diagnostics: a pure read-after-read buffer
         // entry. It is NOT dropped here -- as a global it may still order
@@ -1371,33 +1379,49 @@ impl Read {
         } else {
             crate::flushstat::bump(crate::flushstat::TITLE_BUF_NARROW_SYNC, 1);
         }
-        if targeted_enhanced_buffer()
-            && buffer_entry_targetable(g.sync, g.access)
-            && let Some((data, bytes)) = crate::resource::buffer_bytes(resource as crate::object::This)
-        {
-            let address = data as u64;
-            // The entry's range inside the title buffer: an unbounded
-            // entry (size u64::MAX) covers the whole buffer. A range
-            // outside it resolves to no copy and falls back.
-            let (at, len) = if size == u64::MAX {
-                (address, bytes)
-            } else {
-                (address.wrapping_add(offset), size.min(bytes.saturating_sub(offset)))
-            };
-            if at.checked_add(len.max(1)).is_some()
-                && let Some(shadow) = crate::shadow::find(at, len)
-            {
-                let left = shadow.left(at);
-                if left >= len && len > 0 {
+        // Wave 17A: decide the hold and its W7 cause in one pass, in the
+        // same order as before (switch, shape, host copy, range, shadow)
+        // so the recorded barrier is unchanged; only the counter split
+        // is new. `held` is the entry's `(raw, g)` when held.
+        let enabled = targeted_enhanced_buffer();
+        if enabled && buffer_entry_targetable(g.sync, g.access) {
+            if let Some((data, bytes)) = crate::resource::buffer_bytes(resource as crate::object::This) {
+                let address = data as u64;
+                // The entry's range inside the title buffer: an unbounded
+                // entry (size u64::MAX) covers the whole buffer. A range
+                // outside it resolves to no copy and falls back.
+                let (at, len) = if size == u64::MAX {
+                    (address, bytes)
+                } else {
+                    (address.wrapping_add(offset), size.min(bytes.saturating_sub(offset)))
+                };
+                let shadow = if at.checked_add(len.max(1)).is_some() {
+                    match crate::shadow::find(at, len) {
+                        Some(shadow) if shadow.left(at) >= len && len > 0 => Some(shadow),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(shadow) = shadow {
                     let raw = shadow.buffer.as_raw();
                     self.buffers.push((g, raw, 0, u64::MAX));
                     self.shadows.push(shadow);
                     return;
                 }
             }
-        }
-        if targeted_enhanced_buffer() {
+            // Enabled, targetable, but no host copy covers the range.
             crate::flushstat::bump(crate::flushstat::TITLE_BUF_FALLBACK, 1);
+            crate::flushstat::bump(C::ShadowMiss.index(), 1);
+        } else if enabled {
+            crate::flushstat::bump(crate::flushstat::TITLE_BUF_FALLBACK, 1);
+            let cause = targetable_refusal(g.sync, g.access).unwrap_or(C::OtherAccess);
+            crate::flushstat::bump(cause.index(), 1);
+        } else {
+            // Switch off: the entry was never eligible; count only the
+            // cause (TITLE_BUF_FALLBACK stays the pre-17A total, which
+            // bumped only while the switch was on).
+            crate::flushstat::bump(C::SwitchOff.index(), 1);
         }
         self.take(g);
     }
@@ -1637,6 +1661,42 @@ fn buffer_entry_targetable(sync: [u32; 2], access: [u32; 2]) -> bool {
         }
     }
     access.iter().all(|&a| a == ACCESS_COMMON || (a & !BUFFER_ACCESS_OK) == 0)
+}
+
+/// The W7 fallback cause of an entry [`buffer_entry_targetable`] refuses,
+/// in partition order (see `flushstat::FallbackCause`): the first refusal
+/// that applies, mirroring the check order above (`SYNC_NONE` sides never
+/// reach [`Read::buffer_entry`] as fallbacks -- `read` drops them -- so a
+/// NONE sync has no cause here and maps to `OtherAccess`). Kept in step
+/// with `buffer_entry_targetable` by the parity test below: targetable
+/// iff no cause applies.
+fn targetable_refusal(sync: [u32; 2], access: [u32; 2]) -> Option<crate::flushstat::FallbackCause> {
+    use crate::flushstat::FallbackCause as C;
+    if access[0] & ACCESS_UNORDERED_ACCESS != 0 && access[1] & ACCESS_UNORDERED_ACCESS != 0 {
+        return Some(C::UavUav);
+    }
+    if sync[0] & SYNC_INDEX_INPUT != 0
+        || sync[1] & SYNC_INDEX_INPUT != 0
+        || access.iter().any(|&a| a & ACCESS_INDEX_BUFFER != 0)
+    {
+        return Some(C::IndexSyncOrAccess);
+    }
+    if sync[0] & SYNC_CLEAR_UAV != 0 || sync[1] & SYNC_CLEAR_UAV != 0 {
+        return Some(C::ClearUav);
+    }
+    if (sync[0] & SYNC_ALL != 0 && sync[0] != SYNC_ALL) || (sync[1] & SYNC_ALL != 0 && sync[1] != SYNC_ALL) {
+        return Some(C::SyncAllCombo);
+    }
+    for &a in &access {
+        let write_bits = a & (ACCESS_COPY_DEST | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS);
+        if write_bits != 0 && a.count_ones() > 1 {
+            return Some(C::WriteAlone);
+        }
+    }
+    if !access.iter().all(|&a| a == ACCESS_COMMON || (a & !BUFFER_ACCESS_OK) == 0) {
+        return Some(C::OtherAccess);
+    }
+    None
 }
 
 /// The targeted form of a kept entry `g` on list type `compute`:
@@ -2163,11 +2223,26 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             for &(g, raw, offset, size) in &read.buffers {
                 match targeted_buffer_form(g, compute, enabled) {
                     Some(form) => {
-                        buffer_forms.push((form, raw, offset, size));
                         crate::flushstat::bump(crate::flushstat::TITLE_BUF_TARGETED, 1);
+                        // Wave 17A: drop an exact repeat of a targeted
+                        // entry already in this call. Entries inside one
+                        // `Barrier()` call are unordered among
+                        // themselves and nothing is recorded between
+                        // them (the Wave 16A `record_mixed` argument),
+                        // so `(form, raw, offset, size)` stated twice
+                        // says the same thing twice; the second is a
+                        // no-op. First occurrence wins, order kept.
+                        if !buffer_forms.contains(&(form, raw, offset, size)) {
+                            buffer_forms.push((form, raw, offset, size));
+                        }
                     }
                     None => {
                         crate::flushstat::bump(crate::flushstat::TITLE_BUF_FALLBACK, 1);
+                        // Wave 17A: the entry was held (enabled and
+                        // targetable) and refused only here -- on a
+                        // COMPUTE list, or by the widened-form/pair
+                        // checks in `targeted_buffer_form`.
+                        crate::flushstat::bump(crate::flushstat::FallbackCause::ComputeRefused.index(), 1);
                         fallback.push(g);
                     }
                 }
@@ -4219,6 +4294,146 @@ mod tests {
         assert!(!buffer_entry_targetable([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE]));
         assert!(buffer_entry_targetable([SYNC_COPY, SYNC_EXECUTE_INDIRECT], [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT]));
         assert!(buffer_entry_targetable([SYNC_EXECUTE_INDIRECT, SYNC_ALL_SHADING], [ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]));
+    }
+
+    #[test]
+    fn targetable_refusal_partitions_every_shape() {
+        use crate::flushstat::FallbackCause as C;
+        // Each non-targetable shape has exactly the cause the partition
+        // order assigns (first applicable), and targetable <=> None.
+        let cases: &[([u32; 2], [u32; 2], Option<C>)] = &[
+            // UAV->UAV (RTX 5090 Close() 0x80070057; Wave 6E/17).
+            (
+                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                Some(C::UavUav),
+            ),
+            // Index access, any side; index sync, any side.
+            (
+                [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                [ACCESS_INDEX_BUFFER, ACCESS_SHADER_RESOURCE],
+                Some(C::IndexSyncOrAccess),
+            ),
+            (
+                [SYNC_INDEX_INPUT, SYNC_COPY],
+                [ACCESS_VERTEX_BUFFER, ACCESS_COPY_DEST],
+                Some(C::IndexSyncOrAccess),
+            ),
+            // CLEAR_UAV anywhere.
+            ([SYNC_CLEAR_UAV, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON], Some(C::ClearUav)),
+            ([SYNC_ALL, SYNC_CLEAR_UAV], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], Some(C::ClearUav)),
+            // SYNC_ALL combined with another stage.
+            ([SYNC_ALL | SYNC_COPY, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON], Some(C::SyncAllCombo)),
+            ([SYNC_ALL, SYNC_ALL | SYNC_EXECUTE_INDIRECT], [ACCESS_COMMON, ACCESS_COMMON], Some(C::SyncAllCombo)),
+            // Write access sharing a side.
+            ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST | ACCESS_SHADER_RESOURCE, ACCESS_COMMON], Some(C::WriteAlone)),
+            (
+                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE],
+                Some(C::WriteAlone),
+            ),
+            // Texture-only / NO_ACCESS access: other.
+            ([SYNC_COPY, SYNC_ALL], [ACCESS_RENDER_TARGET, ACCESS_COMMON], Some(C::OtherAccess)),
+            ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_NO_ACCESS], Some(C::OtherAccess)),
+            ([SYNC_RENDER_TARGET, SYNC_ALL_SHADING], [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE], Some(C::OtherAccess)),
+            // First-applicable wins: UAV->UAV beats index and clear.
+            (
+                [SYNC_CLEAR_UAV | SYNC_INDEX_INPUT, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS | ACCESS_INDEX_BUFFER, ACCESS_UNORDERED_ACCESS],
+                Some(C::UavUav),
+            ),
+            // Legal shapes: no cause.
+            ([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON], None),
+            (
+                [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                None,
+            ),
+            ([SYNC_COPY, SYNC_COPY], [ACCESS_VERTEX_BUFFER, ACCESS_CONSTANT_BUFFER], None),
+            (
+                [SYNC_EXECUTE_INDIRECT, SYNC_ALL_SHADING],
+                [ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+                None,
+            ),
+        ];
+        for &(sync, access, want) in cases {
+            assert_eq!(
+                targetable_refusal(sync, access),
+                want,
+                "sync {sync:#x?} access {access:#x?} must refuse as {want:?} (partition order)"
+            );
+            assert_eq!(
+                buffer_entry_targetable(sync, access),
+                want.is_none(),
+                "sync {sync:#x?} access {access:#x?} parity with buffer_entry_targetable"
+            );
+        }
+        // SYNC_NONE cannot arise as a fallback (`read` drops it); the
+        // refusal treats it as untargetable without claiming a cause.
+        assert!(!buffer_entry_targetable([SYNC_NONE, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]));
+        assert_eq!(
+            targetable_refusal([SYNC_NONE, SYNC_COPY], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]),
+            Some(C::OtherAccess),
+            "a NONE side maps to OtherAccess (dropped before it can fall back)"
+        );
+    }
+
+    #[test]
+    fn coalesce_globals_collapses_and_counts_removed() {
+        // The W7 counter is gated on LARP_CARD_TIMES, so the removed
+        // count is checked through the kept set itself (the pure
+        // reduction `coalesce_globals` performs), which the counter
+        // mirrors entry-for-entry.
+        let held = |kept: Vec<Global>| {
+            let mut read = Read { kept, ..Default::default() };
+            let before = read.kept.len();
+            read.coalesce_globals();
+            (before, read.kept.len())
+        };
+        let dup = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        assert_eq!(held(vec![dup; 8]), (8, 1), "eight duplicates collapse to one");
+        assert_eq!(held(vec![dup, FULL, dup]), (3, 1), "FULL short-circuit collapses to FULL alone");
+    }
+
+    #[test]
+    fn targeted_forms_dedupe_exact_repeats_in_one_call() {
+        // Wave 17A: the targeted-dedupe predicate in `title_groups` --
+        // an exact `(form, raw, offset, size)` repeat is dropped, a
+        // different form/raw/offset/size is kept. (A unit test cannot
+        // build a HostList without a device, so the predicate `title_groups`
+        // applies, `Vec::contains`, is exercised directly here; the
+        // hardware test below closes the recorded call.)
+        let form = |sync: [u32; 2], access: [u32; 2]| Global { sync, access };
+        let a = form(
+            [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        );
+        let b = form([SYNC_COPY, SYNC_COPY], [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]);
+        let raw1 = 0x1000usize as *mut std::ffi::c_void;
+        let raw2 = 0x2000usize as *mut std::ffi::c_void;
+        let entries: Vec<(Global, *mut std::ffi::c_void, u64, u64)> = vec![
+            (a, raw1, 0, u64::MAX),
+            (a, raw1, 0, u64::MAX),
+            (b, raw1, 0, u64::MAX),
+            (a, raw2, 0, u64::MAX),
+            (a, raw1, 64, u64::MAX),
+            (a, raw1, 0, 4096),
+        ];
+        let mut forms: Vec<(Global, *mut std::ffi::c_void, u64, u64)> = Vec::new();
+        for &(f, raw, offset, size) in &entries {
+            if !forms.contains(&(f, raw, offset, size)) {
+                forms.push((f, raw, offset, size));
+            }
+        }
+        assert_eq!(forms.len(), 5, "only the exact repeat is dropped");
+        assert_eq!(forms[0], (a, raw1, 0, u64::MAX), "first occurrence kept, order kept");
+        assert!(forms.contains(&(b, raw1, 0, u64::MAX)), "different form kept");
+        assert!(forms.contains(&(a, raw2, 0, u64::MAX)), "different raw kept");
+        assert!(forms.contains(&(a, raw1, 64, u64::MAX)), "different offset kept");
+        assert!(forms.contains(&(a, raw1, 0, 4096)), "different size kept");
     }
 
     #[test]
