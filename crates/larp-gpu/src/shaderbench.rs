@@ -1924,4 +1924,410 @@ mod tests {
         );
     }
 
+    /// Wave 18A: targeted-legacy vs global UAV→UAV barrier cost on RTX 5090.
+    ///
+    /// Wave 17 live telemetry: ~99.7% of remaining ~600 `fallback-global`
+    /// barriers/frame are UAV→UAV (`shadow-miss = 0.0`); `coalesce_globals`
+    /// still leaves ~280 global UAV→UAV flushes/frame. Production keeps
+    /// UAV→UAV global because a targeted enhanced `D3D12_BUFFER_BARRIER`
+    /// with UAV on both sides fails `Close()` with `0x80070057` on RTX 5090
+    /// (Wave 6E, driver 621.47; `barriers::buffer_entry_targetable`).
+    /// This bench answers the remaining question with hard Blackwell data:
+    /// is a *targeted legacy* UAV barrier (`D3D12_RESOURCE_BARRIER_TYPE_UAV`
+    /// with `pResource = buf`, a different API path than enhanced buffer
+    /// barriers) legal on DIRECT and COMPUTE, and what does each form cost?
+    ///
+    /// Forms measured (200 small dispatches back-to-back in ONE list,
+    /// bracketed by two GPU timestamps; per-barrier µs = (form − none)/199):
+    /// 1. `global-enhanced`: `D3D12_GLOBAL_BARRIER`
+    ///    `SYNC_COMPUTE_SHADING / ACCESS_UNORDERED_ACCESS →
+    ///     ACCESS_UNORDERED_ACCESS` (today's production form).
+    /// 2. `global-legacy`: `D3D12_RESOURCE_BARRIER_TYPE_UAV`, `pResource = NULL`.
+    /// 3. `targeted-legacy`: legacy UAV with `pResource = buf`
+    ///    (alternating two buffers when `LARP_BENCH_UAV_TWO=1` semantics:
+    ///    here always two buffers alternated) — plus a Close/execute
+    ///    legality verdict on DIRECT and COMPUTE (no `0x80070057`).
+    /// A `none` baseline (dispatches only) is subtracted so dispatch cost
+    /// does not masquerade as barrier cost.
+    ///
+    /// ```text
+    /// cargo test -p larp-gpu --release --lib \
+    ///   shaderbench::tests::bench_uav_uav_legacy_targeted_vs_global_on_5090 \
+    ///   -- --ignored --nocapture --test-threads=1
+    /// ```
+    /// Env: `LARP_BENCH_UAV_N` measured iterations (default 30, after 5
+    /// warmup); `LARP_BENCH_UAV_DISPATCHES` dispatches per list (default 200).
+    #[test]
+    #[ignore = "needs a real D3D12 device (RTX 5090); Wave 18A UAV→UAV barrier probe"]
+    fn bench_uav_uav_legacy_targeted_vs_global_on_5090() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        const WARMUP_UAV: usize = 5;
+        const MEASURED_UAV: usize = 30;
+        const DISPATCHES_UAV: u32 = 200;
+
+        let measured_n: usize = std::env::var("LARP_BENCH_UAV_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MEASURED_UAV)
+            .max(1);
+        let dispatches: u32 = std::env::var("LARP_BENCH_UAV_DISPATCHES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DISPATCHES_UAV)
+            .max(2);
+        let total = WARMUP_UAV + measured_n;
+        let barriers_per_list = (dispatches - 1) as f64;
+
+        let Some(device) = hardware_device() else {
+            panic!("no real D3D12 device on this machine");
+        };
+        let direct_q: ID3D12CommandQueue = unsafe {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: 0,
+                    Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .expect("direct queue")
+        };
+        let compute_q: Option<ID3D12CommandQueue> = unsafe {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    Priority: 0,
+                    Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .ok()
+        };
+        let freq = unsafe { direct_q.GetTimestampFrequency() }.unwrap_or(1);
+        let fence: ID3D12Fence =
+            unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let mut fence_value = 0u64;
+
+        // Minimal compute kernel: one tiny UAV RMW dispatch. Compiled with
+        // dxc when present (same probe as bench_frontend_and_barriers);
+        // without dxc the legality legs below still run dispatch-free
+        // (barrier-only lists), only the timed forms need the kernel.
+        let kernel: Option<Vec<u8>> = (|| {
+            let dxc = std::env::var_os("LARP_BENCH_DXC")
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .or_else(|| {
+                    [
+                        "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\x64\\dxc.exe",
+                        "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\10.0.26100.0\\arm64\\dxc.exe",
+                    ]
+                    .iter()
+                    .map(PathBuf::from)
+                    .find(|p| p.exists())
+                })?;
+            let src = "RWStructuredBuffer<uint> u;\n[numthreads(64,1,1)]\nvoid main(uint3 id: SV_DispatchThreadID) { u[id.x & 1023u] += 1u; }\n";
+            let src_path = std::env::temp_dir().join("larp18a_uav_kernel.hlsl");
+            std::fs::write(&src_path, src).ok()?;
+            let dxil_path = std::env::temp_dir().join("larp18a_uav_kernel.dxil");
+            let out = std::process::Command::new(&dxc)
+                .args([
+                    "-T", "cs_6_0", "-E", "main", "-O3",
+                    src_path.to_str()?,
+                    "-Fo",
+                    dxil_path.to_str()?,
+                ])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            std::fs::read(&dxil_path).ok()
+        })();
+
+        // Root signature + PSO: root0 = UAV buffer (the only binding the
+        // kernel needs). Without a kernel, lists record barriers only.
+        let (root_sig, pso): (Option<ID3D12RootSignature>, Option<ID3D12PipelineState>) =
+            match &kernel {
+                Some(dxil) => {
+                    let descs = [D3D12_ROOT_PARAMETER {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        Anonymous: D3D12_ROOT_PARAMETER_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR {
+                                ShaderRegister: 0,
+                                RegisterSpace: 0,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    }];
+                    let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                        NumParameters: descs.len() as u32,
+                        pParameters: descs.as_ptr(),
+                        NumStaticSamplers: 0,
+                        pStaticSamplers: std::ptr::null(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                    };
+                    let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+                    unsafe {
+                        D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                    }
+                    .expect("serialize root signature");
+                    let blob = blob.expect("root signature blob");
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+                            .to_vec()
+                    };
+                    let sig: ID3D12RootSignature =
+                        unsafe { device.CreateRootSignature(0, &bytes) }.expect("create root signature");
+                    let pso: ID3D12PipelineState = unsafe {
+                        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&sig),
+                            CS: D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: dxil.as_ptr().cast(),
+                                BytecodeLength: dxil.len(),
+                            },
+                            ..Default::default()
+                        })
+                    }
+                    .expect("compute pso");
+                    (Some(sig), Some(pso))
+                }
+                None => (None, None),
+            };
+
+        // Two distinct UAV buffers: targeted form alternates them, so a
+        // win cannot be a same-resource no-op the driver elides.
+        let buf_a = dummy_buffer(&device, 64 << 10);
+        let buf_b = dummy_buffer(&device, 64 << 10);
+        let bufs = [&buf_a, &buf_b];
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum UavForm {
+            None,
+            GlobalEnhanced,
+            GlobalLegacy,
+            TargetedLegacy,
+        }
+
+        // Record one list: timestamps bracket dispatches+barriers. When
+        // `with_dispatch` is false the list carries barriers only (1
+        // barrier, legality probe). Returns the Close() result.
+        fn record_uav_list(
+            device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+            list_type: D3D12_COMMAND_LIST_TYPE,
+            form: UavForm,
+            dispatches: u32,
+            with_dispatch: bool,
+            root_sig: Option<&ID3D12RootSignature>,
+            pso: Option<&ID3D12PipelineState>,
+            bufs: [&ID3D12Resource; 2],
+            qheap: &ID3D12QueryHeap,
+            rb: &ID3D12Resource,
+        ) -> (
+            windows::core::Result<()>,
+            ID3D12CommandAllocator,
+            ID3D12GraphicsCommandList,
+        ) {
+            let (alloc, list) = make_list(device, list_type).expect("uav bench list");
+            let list7: ID3D12GraphicsCommandList7 = list.cast().expect("list7 for enhanced barriers");
+            unsafe {
+                list.EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                if with_dispatch {
+                    if let (Some(sig), Some(pso)) = (root_sig, pso) {
+                        list.SetComputeRootSignature(sig);
+                        list.SetPipelineState(pso);
+                        list.SetComputeRootUnorderedAccessView(0, bufs[0].GetGPUVirtualAddress());
+                    }
+                }
+                let n_barriers = if with_dispatch { dispatches.saturating_sub(1) } else { 1 };
+                for i in 0..dispatches.max(u32::from(!with_dispatch)) {
+                    if with_dispatch && pso.is_some() {
+                        list.Dispatch(1, 1, 1);
+                    }
+                    if i < n_barriers {
+                        match form {
+                            UavForm::None => {}
+                            UavForm::GlobalEnhanced => {
+                                let gb = D3D12_GLOBAL_BARRIER {
+                                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                };
+                                let group = D3D12_BARRIER_GROUP {
+                                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                                    NumBarriers: 1,
+                                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                                        pGlobalBarriers: &gb,
+                                    },
+                                };
+                                list7.Barrier(&[group]);
+                            }
+                            UavForm::GlobalLegacy => {
+                                let barrier = D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            pResource: std::mem::ManuallyDrop::new(None),
+                                        }),
+                                    },
+                                };
+                                list.ResourceBarrier(&[barrier]);
+                            }
+                            UavForm::TargetedLegacy => {
+                                let res = bufs[(i as usize) % 2];
+                                let barrier = D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                                        }),
+                                    },
+                                };
+                                list.ResourceBarrier(&[barrier]);
+                            }
+                        }
+                    }
+                }
+                list.EndQuery(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(qheap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, rb, 0);
+            }
+            let closed = unsafe { list.Close() };
+            (closed, alloc, list)
+        }
+
+        // ---- Legality: targeted legacy UAV Close()+execute, DIRECT+COMPUTE ----
+        let (qheap_l, rb_l, _mapped_l) = timestamp_rig(&device, 2);
+        for (qname, qtype, queue) in [
+            ("DIRECT", D3D12_COMMAND_LIST_TYPE_DIRECT, Some(&direct_q)),
+            (
+                "COMPUTE",
+                D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                compute_q.as_ref(),
+            ),
+        ] {
+            let Some(queue) = queue else {
+                eprintln!("BENCH18A legal queue={qname} stage=unavailable reason=no-queue");
+                continue;
+            };
+            for (fname, form) in [
+                ("global-enhanced", UavForm::GlobalEnhanced),
+                ("global-legacy", UavForm::GlobalLegacy),
+                ("targeted-legacy", UavForm::TargetedLegacy),
+            ] {
+                let (closed, _alloc, list) =
+                    record_uav_list(&device, qtype, form, 2, true, root_sig.as_ref(), pso.as_ref(), bufs, &qheap_l, &rb_l);
+                match closed {
+                    Ok(()) => {
+                        fence_value += 1;
+                        let v = fence_value;
+                        let cmd: ID3D12CommandList = list.cast().expect("cast legal");
+                        unsafe {
+                            queue.ExecuteCommandLists(&[Some(cmd)]);
+                            queue.Signal(&fence, v).expect("legal signal");
+                            while fence.GetCompletedValue() < v {
+                                std::thread::yield_now();
+                            }
+                        }
+                        eprintln!(
+                            "BENCH18A legal queue={qname} form={fname} close=ok execute=ok removed_ok={}",
+                            unsafe { device.GetDeviceRemovedReason() }.is_ok()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "BENCH18A legal queue={qname} form={fname} close=FAILED err={e} (0x80070057 = E_INVALIDARG)"
+                        );
+                    }
+                }
+            }
+        }
+        unsafe { rb_l.Unmap(0, None) };
+
+        // ---- Timed: DIRECT queue, 200 dispatches/list (needs kernel) ----
+        if kernel.is_none() {
+            eprintln!("BENCH18A timed stage=skipped reason=no-dxc-kernel (set LARP_BENCH_DXC)");
+            eprintln!(
+                "BENCH18A done removed_ok={}",
+                unsafe { device.GetDeviceRemovedReason() }.is_ok()
+            );
+            return;
+        }
+        let (qheap, rb, mapped) = timestamp_rig(&device, 2);
+        let queue = &direct_q;
+        let mut baseline_us: Option<f64> = None;
+        for (fname, form) in [
+            ("none", UavForm::None),
+            ("global-enhanced", UavForm::GlobalEnhanced),
+            ("global-legacy", UavForm::GlobalLegacy),
+            ("targeted-legacy", UavForm::TargetedLegacy),
+        ] {
+            let mut gpus = Vec::new();
+            let mut walls = Vec::new();
+            let mut close_failed = false;
+            for f in 0..total {
+                let (closed, _alloc, list) = record_uav_list(
+                    &device,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    form,
+                    dispatches,
+                    true,
+                    root_sig.as_ref(),
+                    pso.as_ref(),
+                    bufs,
+                    &qheap,
+                    &rb,
+                );
+                if let Err(e) = closed {
+                    eprintln!("BENCH18A timed form={fname} stage=close-failed err={e}");
+                    close_failed = true;
+                    break;
+                }
+                let t1 = std::time::Instant::now();
+                fence_value += 1;
+                let v = fence_value;
+                let cmd: ID3D12CommandList = list.cast().expect("cast timed");
+                unsafe {
+                    queue.ExecuteCommandLists(&[Some(cmd)]);
+                    queue.Signal(&fence, v).expect("timed signal");
+                    while fence.GetCompletedValue() < v {
+                        std::thread::yield_now();
+                    }
+                }
+                let wall = t1.elapsed().as_secs_f64() * 1000.0;
+                let vals = unsafe { std::slice::from_raw_parts(mapped.cast::<u64>(), 2) };
+                let gpu = us_between(freq, vals[0], vals[1]) / 1000.0;
+                if f >= WARMUP_UAV {
+                    gpus.push(gpu);
+                    walls.push(wall);
+                }
+            }
+            if close_failed || gpus.is_empty() {
+                eprintln!("BENCH18A timed form={fname} stage=no-samples");
+                continue;
+            }
+            let gpu_ms = median_ms(&gpus);
+            let wall_ms = median_ms(&walls);
+            if form == UavForm::None {
+                baseline_us = Some(gpu_ms * 1000.0);
+            }
+            let base = baseline_us.unwrap_or(0.0);
+            let per_barrier_us = if form == UavForm::None {
+                0.0
+            } else {
+                ((gpu_ms * 1000.0) - base) / barriers_per_list
+            };
+            eprintln!(
+                "BENCH18A timed form={fname} gpu_ms={gpu_ms:.4} wall_ms={wall_ms:.4} barriers={} per_barrier_us={per_barrier_us:.4}",
+                dispatches - 1
+            );
+        }
+        unsafe { rb.Unmap(0, None) };
+        eprintln!(
+            "BENCH18A done removed_ok={}",
+            unsafe { device.GetDeviceRemovedReason() }.is_ok()
+        );
+    }
+
 }

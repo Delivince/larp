@@ -3902,4 +3902,55 @@ pub(super) mod gpu {
     }
 
 
+    /// The console's integer dot product of four signed bytes: `acc` plus the
+    /// products of the bytes of `a` and `b`, wrapping at 32 bits.
+    fn dot4_i8_reference(a: u32, b: u32, acc: u32) -> u32 {
+        let byte = |x: u32, i: u32| i32::from((x >> (8 * i)) as u8 as i8);
+        (0..4).fold(acc as i32, |s, i| s.wrapping_add(byte(a, i) * byte(b, i))) as u32
+    }
+
+    /// `v_dot4c_i32_i8` (VOP2: the destination is the accumulator) and
+    /// `v_dot4_i32_i8` (VOP3P) add the four signed byte products of the two
+    /// sources, wrapping at 32 bits: the float form is exact here (the sum
+    /// reaches 2^16), including the halves `op_sel`/`op_sel_hi` pick.
+    #[test]
+    fn integer_dot4_adds_signed_byte_products_with_wraparound() {
+        // v_mov_b32 v0, v3; v_dot4c_i32_i8 v0, v1, v2 (VOP2 opcode 0x0D: the
+        // destination is the accumulator).
+        let dot4c = build_valu_cs(&[vop1(0x001, 0, vgpr(3)), 0x1A00_0501]);
+        // v_dot4_i32_i8 v0, v1, v2, v3 (VOP3P opcode 0x16, op_sel_hi:[1,1,1]).
+        let dot4 = build_valu_cs(&[0xCC16_4000, 0x1C0E_0501]);
+        // The same, op_sel:[0,1,0] op_sel_hi:[1,0,1]: the halves of v2 swapped.
+        let swapped = build_valu_cs(&[0xCC16_5000, 0x0C0E_0501]);
+        // The same, op_sel_hi:[1,0,1]: the low half of v2 twice.
+        let low_twice = build_valu_cs(&[0xCC16_4000, 0x0C0E_0501]);
+        let cases: &[[u32; 4]] = &[
+            [0x0102_0304, 0x0506_0708, 10, 0],
+            [0x80FF_7F01, 0x80FF_7F01, 0, 0],
+            [0x7F7F_7F7F, 0x7F7F_7F7F, 0x7FFF_FFFF, 0],
+            [0x8080_8080, 0x7F7F_7F7F, 5, 0],
+            [0x12F3_C47A, 0xE5D6_0B91, 0xFFFF_FF00, 0],
+            // The largest sum, 4 x (-128 x -128) = 2^16, the exactness limit
+            // of the float path.
+            [0x8080_8080, 0x8080_8080, 0, 0],
+            [0x8080_8080, 0x8080_8080, 0x7FFF_FFFF, 0],
+            [0x8000_0080, 0x80FF_8001, 0xFFFF_0000, 0],
+        ];
+        let shaders: [(&str, &HostShader, fn(u32) -> u32); 4] = [
+            ("v_dot4c_i32_i8", &dot4c, |b| b),
+            ("v_dot4_i32_i8", &dot4, |b| b),
+            ("v_dot4_i32_i8 swapped", &swapped, |b| b.rotate_left(16)),
+            ("v_dot4_i32_i8 low twice", &low_twice, |b| b & 0xFFFF | b << 16),
+        ];
+        for (label, shader, src1) in shaders {
+            run_cases(shader, cases, |backend, [a, b, acc, _], got| {
+                let want = dot4_i8_reference(a, src1(b), acc);
+                assert_eq!(
+                    got, want,
+                    "{backend}: {label}({a:#010x}, {b:#010x}, {acc:#010x}) = {got:#010x}, want {want:#010x}",
+                );
+            });
+        }
+    }
+
 }

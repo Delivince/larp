@@ -1566,8 +1566,13 @@ fn present_to(swap_chain: &IDXGISwapChain3, host: Option<&Host>, staged: Option<
             turn
         })
     });
-    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    // Serialized against GRAPHICS submissions when a host is at hand (#5673).
+    let hr = match host {
+        Some(host) => host.present_swap_chain(swap_chain),
+        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+        None => unsafe { swap_chain.Present(0, crate::host::present_flags()) },
+    };
+    crate::host::presented(hr);
     if let Some(turn) = turn {
         turn.presented();
     }
@@ -1956,8 +1961,8 @@ impl Presenting {
                 }
             }
         }
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        // Serialized against GRAPHICS submissions (`Host::graphics_queue_lock`, #5673).
+        crate::host::presented(host.present_swap_chain(&self.swap_chain));
         if let Some(turn) = turn {
             turn.presented();
         }
