@@ -18883,7 +18883,7 @@ mod safe_fast_legacy_mul_tests {
                 let inner = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[yf, yf, neg_one]);
                 let outer = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[la, la, inner]);
                 let r = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[outer]);
-                emit_single_legacy_mul(&mut s, b, r, la)
+                emit_single_legacy_mul(&mut s, b, r, rcp_y)
             }
             3 => emit_single_legacy_mul(&mut s, b, rsq, la),
             4 => emit_single_legacy_mul(&mut s, b, rcp_y, rsq),
@@ -18893,7 +18893,7 @@ mod safe_fast_legacy_mul_tests {
                 let inner = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[rcp_y, rcp_y, zz]);
                 let outer = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[rcp_y, rcp_y, inner]);
                 let r = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[outer]);
-                emit_single_legacy_mul(&mut s, b, r, la)
+                emit_single_legacy_mul(&mut s, b, r, rcp_y)
             }
             6 => emit_legacy_mul(&mut s, b, rsq, rcp_y),
             _ => emit_single_legacy_mul(&mut s, b, la, yf),
