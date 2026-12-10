@@ -107,6 +107,14 @@ mod tests {
     }
 
     #[test]
+    fn truncated_trailing_archive_header_is_rejected() {
+        let mut data = junk_archive();
+        data.push(b'!');
+
+        assert!(ImportLibrary::parse(&data).is_err());
+    }
+
+    #[test]
     fn single_junk_member_unchanged() {
         let lib = ImportLibrary::parse(&junk_archive()).expect("junk member is parseable");
         assert!(lib.imports.is_empty());

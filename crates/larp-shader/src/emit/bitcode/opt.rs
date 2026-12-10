@@ -3104,6 +3104,7 @@ impl Module {
     /// (8bbcbda6/915ed81e/87df9971) legacy guards, every one with an
     /// `FMad(x,x,+saturate/eps)`-shaped argument the depth-24 analysis
     /// proves finite with a floor.
+
     fn rsqrt_finite_positive(&self, v: V) -> bool {
         let V::Inst(id) = v else { return false };
         let Op::Call(f, args) = &self.insts[id as usize].op else {
@@ -3117,6 +3118,44 @@ impl Module {
         }
         let px = self.float_nonneg_info(args[1], 24);
         px.finite() && px.nonneg_zero && px.lb.is_some_and(|e| e >= -125.0)
+    }
+
+    /// Wave 19C (SAFE_FAST v4): whether `v` is `rsqrt(x)` (opcode 25) whose
+    /// argument `x` is never negative (sign bit clear for every non-NaN
+    /// outcome, `nonneg_zero`) AND is taint-free under the caller's
+    /// SAFE_FAST fixed point. For such an `x`, `rsqrt(x)` is never +-0.0:
+    /// `x == +0` gives `+Inf`, finite `x > 0` gives a positive normal or
+    /// `+Inf` (subnormal `x`), never `+-0`, and clean `x` is finite, so
+    /// there is no `NaN`/`-Inf`/`-0` path at all. Strictly weaker than
+    /// `rsqrt_finite_positive`'s `finite && lb >= -125` floor: the corpus'
+    /// normal-length-square chains (`FMad(x,x,FMad(y,y,z*z))` over raw
+    /// loads; Wave 19C census over the SF1 dumps: 62 guard sites) carry
+    /// `nonneg_zero` but no `lb`, because the FMad-square floor is gated
+    /// on finite operands (`ab_finite`) that raw loads never satisfy. The
+    /// taint gate licenses dropping the floor: clean `x` is finite by the
+    /// SAFE_FAST contract, so `rsqrt(x)` is a positive normal or `+Inf`.
+    /// Used like `nonzero` by `simplify_legacy_mul`: a single-factor guard
+    /// folds outright (it only fires at `rsqrt(x) == 0`, unreachable); a
+    /// two-factor guard drops the rsqrt side's test (2->1). Never applied
+    /// with SAFE_FAST off, and never when the argument is tainted
+    /// (`rsqrt(+Inf)` is `+0.0`).
+    fn rsqrt_never_zero_clean(&self, v: V, taint: &[bool]) -> bool {
+        let V::Inst(id) = v else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.unary.f32"
+            || args.len() != 2
+            || !self.int_k(args[0]).is_some_and(|(_, c)| c == 25)
+        {
+            return false;
+        }
+        let arg = args[1];
+        if self.value_may_be_nonfinite(arg, taint) {
+            return false;
+        }
+        let px = self.float_nonneg_info(arg, 24);
+        px.nonneg_zero
     }
 
     /// Matches `v_mul_legacy_f32` zero-guard selects (`select(z, +0.0, fmul(a, b))`),
@@ -3943,6 +3982,11 @@ impl Module {
                         // product's zero sign is `sign(a)`, and `a`'s
                         // nonneg_zero settles it exactly.
                         || self.rsqrt_finite_positive(a)
+                        // Wave 19C v4 (SAFE_FAST): `a` is `rsqrt(x)` over a clean,
+                        // never-negative `x` -- never `+-0.0`, so the guard is dead.
+                        // The finiteness comes from the SAFE_FAST taint gate
+                        // (no `lb` needed); with SAFE_FAST off this never fires.
+                        || (safe_fast && self.rsqrt_never_zero_clean(a, &taint))
                         || (pa.nonneg_zero && self.rsqrt_finite_positive(b));
                     // W6A single-factor: the guard fires iff `a == 0`.
                     // NaN-disagreement needs `a == ±0` and `b = ±Inf/NaN`.
@@ -4070,6 +4114,14 @@ impl Module {
                     if a_dead {
                         reduced.push((i, c_b));
                     } else if b_dead {
+                        reduced.push((i, ca));
+                    } else if safe_fast && self.rsqrt_never_zero_clean(a, &taint) {
+                        // Wave 19C v4 (SAFE_FAST): `a` is `rsqrt(x)` over a clean,
+                        // never-negative `x` -- never `+-0.0`, so its `== 0` test is
+                        // dead; keep only `b`'s test (lamp-safe: `b == 0` against
+                        // `rsqrt(x) == +Inf` still answers `+0.0`).
+                        reduced.push((i, c_b));
+                    } else if safe_fast && self.rsqrt_never_zero_clean(b, &taint) {
                         reduced.push((i, ca));
                     } else if unobs && pb.finite() {
                         reduced.push((i, c_b));
@@ -18775,6 +18827,103 @@ mod safe_fast_legacy_mul_tests {
     /// the module in the caller, here only the predicate/shape is proven.
     fn s_op_is_oeq_zero(v: V) -> Option<bool> {
         Some(matches!(v, V::Inst(_)))
+    }
+
+    /// Wave 19C v4: `rsqrt(x)` over a clean, never-negative normal-length
+    /// square (`FMad(x,x,FMad(y,y,z*z))` over raw loads) is never `+-0.0`,
+    /// so its zero-guard test is dead even though no `lb` exists (the
+    /// FMad-square floor needs finite operands raw loads never satisfy).
+    /// Positives need SAFE_FAST on; negatives pin the lamp shape, a
+    /// tainted argument (`rsqrt(+Inf) == +0.0`), and SAFE_FAST off.
+    fn sq_chain_rsqrt(s: &mut Shader, b: usize, xf: V, yf: V, zf: V) -> V {
+        let f32t = s.t.f32;
+        let zz = s.m.bin(b, Bin::Mul, zf, zf);
+        let inner = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[yf, yf, zz]);
+        let outer = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[xf, xf, inner]);
+        s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[outer])
+    }
+
+    fn emit_single_legacy_mul(s: &mut Shader, b: usize, asked: V, other: V) -> V {
+        let zero = s.m.f32(0);
+        let m = s.m.bin(b, Bin::Mul, asked, other);
+        let az = s.m.cmp(b, pred::OEQ, asked, zero);
+        s.m.select(b, az, zero, m)
+    }
+
+    fn count_ors(m: &Module) -> usize {
+        m.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or, ..)))
+            .count()
+    }
+
+    // kind 0: single-factor legacy_mul(asked=rsqrt(sqchain), rcp) -- folds to 0 selects under SAFE_FAST.
+    // kind 1: single-factor legacy_mul(asked=load, rsqrt(sqchain)) -- guard stays (lamp: 0 * +Inf).
+    // kind 2: single-factor legacy_mul(asked=rsqrt(sqchain_negc), load) -- negative c breaks nonneg_zero.
+    // kind 3: single-factor legacy_mul(asked=rsqrt(sqchain), load) -- folds to 0 selects under SAFE_FAST.
+    // kind 4: single-factor legacy_mul(asked=rcp, rsqrt(sqchain)) -- guard stays (lamp: 0 * rcp).
+    // kind 5: single-factor legacy_mul(asked=rsqrt(tainted_sqchain), load) -- rsqrt(+Inf) == +0.0, stays.
+    // kind 6: two-factor legacy_mul(rsqrt(sqchain), rcp) -- 2->1 reduction (select=1, or=0 under SAFE_FAST).
+    fn run_v4(kind: u8, safe_fast: bool) -> (usize, usize) {
+        let _g = SafeFastGuard::set(safe_fast);
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let one = s.m.f32(1.0f32.to_bits());
+        let la = load_f32(&mut s, b, 0);
+        let yf = load_f32(&mut s, b, 2);
+        let rcp_y = s.m.bin(b, Bin::UDiv, one, yf);
+        let rsq = sq_chain_rsqrt(&mut s, b, la, yf, yf);
+        let out = match kind {
+            0 => emit_single_legacy_mul(&mut s, b, rsq, rcp_y),
+            1 => emit_single_legacy_mul(&mut s, b, la, rsq),
+            2 => {
+                let neg_one = s.m.f32((-1.0f32).to_bits());
+                let inner = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[yf, yf, neg_one]);
+                let outer = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[la, la, inner]);
+                let r = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[outer]);
+                emit_single_legacy_mul(&mut s, b, r, la)
+            }
+            3 => emit_single_legacy_mul(&mut s, b, rsq, la),
+            4 => emit_single_legacy_mul(&mut s, b, rcp_y, rsq),
+            5 => {
+                // tainted square chain: FMad(rcp, rcp, rcp*rcp) may be +Inf
+                let zz = s.m.bin(b, Bin::Mul, rcp_y, rcp_y);
+                let inner = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[rcp_y, rcp_y, zz]);
+                let outer = s.op(b, "tertiary.f32", Attr::ReadNone, f32t, 46, &[rcp_y, rcp_y, inner]);
+                let r = s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[outer]);
+                emit_single_legacy_mul(&mut s, b, r, la)
+            }
+            6 => emit_legacy_mul(&mut s, b, rsq, rcp_y),
+            _ => emit_single_legacy_mul(&mut s, b, la, yf),
+        };
+        sink_f32(&mut s, b, out);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        (count_selects(&s.m), count_ors(&s.m))
+    }
+
+    #[test]
+    fn safe_fast_v4_rsqrt_never_zero_clean_folds_and_pins_lamp() {
+        // Positives (1-factor): asked-side rsqrt over a clean square chain folds to
+        // the plain product under SAFE_FAST (guard can only fire at `rsqrt(x) == 0`,
+        // unreachable for clean nonneg `x`) and keeps the guard with SAFE_FAST off.
+        assert_eq!(run_v4(0, true).0, 0, "v4: asked rsqrt x rcp must fold (safe-fast)");
+        assert_eq!(run_v4(0, false).0, 1, "v4: asked rsqrt x rcp keeps guard with safe-fast off");
+        assert_eq!(run_v4(3, true).0, 0, "v4: asked rsqrt x load must fold (safe-fast)");
+        assert_eq!(run_v4(3, false).0, 1, "v4: asked rsqrt x load keeps guard with safe-fast off");
+        // Positive (2->1): two-factor rsqrt(clean_sq) x rcp drops rsqrt==0 (or: 1 -> 0)
+        // while keeping rcp==0 (select stays 1, lamp-safe).
+        assert_eq!(run_v4(6, true), (1, 0), "v4: two-factor rsqrt x rcp reduces 2->1 (safe-fast)");
+        assert_eq!(run_v4(6, false), (1, 1), "v4: two-factor rsqrt x rcp keeps both sides with safe-fast off");
+        // Negatives: free-position rsqrt keeps the guard (load == 0 against rsqrt == +Inf
+        // is the lamp answer), negative chain constant breaks nonneg_zero, and tainted
+        // argument breaks the premise (`rsqrt(+Inf) == +0.0`).
+        assert_eq!(run_v4(1, true).0, 1, "v4: free rsqrt must keep guard (lamp)");
+        assert_eq!(run_v4(2, true).0, 1, "v4: negative-c chain must keep guard");
+        assert_eq!(run_v4(4, true).0, 1, "v4: asked rcp x free rsqrt must keep guard (0 * rcp(x) lamp)");
+        assert_eq!(run_v4(5, true).0, 1, "v4: tainted-argument rsqrt must keep guard");
     }
 }
 

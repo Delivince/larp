@@ -1301,6 +1301,21 @@ mod tests {
                 });
             }
         }
+        if let Some(ov_dir) = std::env::var_os("LARP_BENCH_OVERRIDE_DXIL").map(PathBuf::from) {
+            for e in &mut out {
+                let p = ov_dir.join(format!("{}.compute.dxil", e.hash));
+                if let Ok(bytes) = std::fs::read(&p) {
+                    eprintln!(
+                        "BENCHOUT override_dxil hash={} old_bytes={} new_bytes={} file={}",
+                        e.hash,
+                        e.host_shader.dxil.len(),
+                        bytes.len(),
+                        p.display()
+                    );
+                    e.host_shader.dxil = bytes;
+                }
+            }
+        }
         out
     }
     /// Wave 6E ÔÇö the D3D12 front-end + barrier cost probe on a real RTX
