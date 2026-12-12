@@ -1416,6 +1416,11 @@ fn pacer_wake_event() -> Option<HANDLE> {
 }
 
 fn wake_pacer() {
+    // Wake both the condvar (`Next::Idle` / `Next::At`) and the Win32 event
+    // (`Next::Made` in `WaitForMultipleObjects`): missing `notify_one()` left
+    // `pacer()` asleep forever once `on_queue` hit `Next::Idle`, causing every
+    // subsequent generated frame to be dropped in `let_go()` (1x FPS).
+    WAITING.notify_one();
     if let Some(wake) = pacer_wake_event() {
         unsafe {
             let _ = SetEvent(wake);
@@ -1875,7 +1880,7 @@ impl Presenting {
             if self.owed == Owed::None {
                 self.present(host, staged.as_ref().map(|staging| (&buffer, staging)));
             } else {
-                WAITING.notify_one();
+                wake_pacer();
             }
         }
     }
@@ -3779,6 +3784,29 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn wake_pacer_wakes_idle_condvar_waiter() {
+        use std::sync::{Arc, Barrier, Mutex};
+        let ready = Arc::new(Barrier::new(2));
+        let ready_t = Arc::clone(&ready);
+        let guard_lock = Arc::new(Mutex::new(false));
+        let lock_t = Arc::clone(&guard_lock);
+        let handle = std::thread::spawn(move || {
+            let g = lock_t.lock().unwrap();
+            ready_t.wait();
+            let (_g, res) = super::WAITING.wait_timeout(g, Duration::from_millis(500)).unwrap();
+            !res.timed_out()
+        });
+        ready.wait();
+        // Give the waiter a moment to enter `WAITING.wait_timeout`, then call `wake_pacer()`.
+        std::thread::sleep(Duration::from_millis(15));
+        {
+            let _g = guard_lock.lock().unwrap();
+        }
+        super::wake_pacer();
+        assert!(handle.join().unwrap(), "wake_pacer() must wake a pacer thread sleeping on WAITING");
     }
 }
 
