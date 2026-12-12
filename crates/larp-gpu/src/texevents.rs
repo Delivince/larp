@@ -93,7 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1335,7 +1335,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        if a.used * 4 > ARENA * 3 {
+        if a.used * 2 >= ARENA {
             make_next();
         }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
@@ -1437,16 +1437,24 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
-/// `LARP_UPLOAD_AHEAD`: the arena made ahead, for the cut that finds the current one full.
-static NEXT: Mutex<Option<Arena>> = Mutex::new(None);
+/// Number of 16 MiB upload arenas kept ready ahead of the current one so
+/// back-to-back streaming bursts never fall back to inline heap/arena creation.
+const NEXT_SPARE: usize = 2;
+
+/// `LARP_UPLOAD_AHEAD`: arenas made ahead, for cuts that find the current one full.
+static NEXT: Mutex<VecDeque<Arena>> = Mutex::new(VecDeque::new());
 
 fn take_next() -> Option<Arena> {
-    NEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
+    let taken = NEXT.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+    if taken.is_some() {
+        make_next();
+    }
+    taken
 }
 
-/// `LARP_UPLOAD_AHEAD`: when the current arena is three quarters used, `crate::ahead`'s thread is
-/// asked for the next ([`make_ahead`]), none if one is waiting already. Called under `QUEUE`:
-/// asking takes no lock.
+/// `LARP_UPLOAD_AHEAD`: when the current arena is half used (or after taking a
+/// spare), `crate::ahead`'s thread is asked to refill [`NEXT`] up to
+/// [`NEXT_SPARE`]. Called under `QUEUE`: asking takes no lock.
 fn make_next() {
     if !crate::perf_flags::upload_ahead() {
         return;
@@ -1455,7 +1463,7 @@ fn make_next() {
         // One waits for an upload heap: the heap's job is asked instead, which finds room given
         // back meanwhile (and asks for the arena), or makes a heap.
         crate::ahead::want(crate::ahead::Job::UploadHeap);
-    } else if NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+    } else if NEXT.lock().unwrap_or_else(|e| e.into_inner()).len() < NEXT_SPARE {
         crate::ahead::want(crate::ahead::Job::Arena);
     }
 }
@@ -1488,20 +1496,32 @@ pub(crate) fn arena_waiting() -> bool {
 pub(crate) fn make_ahead() -> crate::ahead::Step {
     use crate::ahead::Step;
     use crate::heaps::Existing;
-    if NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if NEXT.lock().unwrap_or_else(|e| e.into_inner()).len() >= NEXT_SPARE {
         return Step::Done;
     }
     let Some(host) = crate::host::host() else { return Step::Failed };
     match host.upload_buffer_existing(crate::hostmem::Pool::Upload, ARENA) {
         Existing::Placed((buffer, data)) => {
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            let surplus = NEXT.lock().unwrap_or_else(|e| e.into_inner()).replace(Arena { buffer, data, used: 0 });
+            let arena = Arena { buffer, data, used: 0 };
+            let (surplus, need_more) = {
+                let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+                if next.len() >= NEXT_SPARE {
+                    (Some(arena), false)
+                } else {
+                    next.push_back(arena);
+                    (None, next.len() < NEXT_SPARE)
+                }
+            };
             crate::ahead::count(if surplus.is_some() {
                 crate::ahead::counter::ARENA_SURPLUS
             } else {
                 crate::ahead::counter::ARENA_AHEAD
             });
             drop(surplus);
+            if need_more {
+                crate::ahead::want(crate::ahead::Job::Arena);
+            }
             Step::Done
         }
         Existing::NoRoom => {

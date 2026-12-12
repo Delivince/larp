@@ -303,9 +303,27 @@ fn put_in(pool: &mut Pool, made: Heap) {
 /// At most this many heaps of upload memory (2 GiB of the PC's memory) are made ahead.
 const AHEAD_MOST: usize = 16;
 
-/// Whether a heap of `pool` has a free piece of `MOST` bytes (an upload arena's).
+/// Number of `MOST`-sized (16 MiB) free arena slots kept ahead in upload heaps
+/// so a fast streaming burst never drains the last slot while `CreateHeap`
+/// (~90–183 ms) is still running on the background worker.
+const AHEAD_SLOTS: u64 = 2;
+
+/// Count of `MOST`-sized free pieces across `free_sizes`, saturated at `AHEAD_SLOTS`.
+fn has_ahead_slots(free_sizes: impl IntoIterator<Item = u64>) -> bool {
+    let mut slots = 0u64;
+    for n in free_sizes {
+        slots += n / MOST;
+        if slots >= AHEAD_SLOTS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `pool` has at least [`AHEAD_SLOTS`] free pieces of `MOST` bytes
+/// (upload arenas) across its heaps.
 fn has_room(pool: &Pool) -> bool {
-    pool.heaps.iter().flatten().any(|h| h.free.values().any(|&n| n >= MOST))
+    has_ahead_slots(pool.heaps.iter().flatten().flat_map(|h| h.free.values().copied()))
 }
 
 /// `LARP_UPLOAD_AHEAD`: where no heap of upload memory has a piece of `MOST` bytes free, the
@@ -1147,5 +1165,17 @@ mod tests {
         );
         assert_eq!(heaps, [Some(1), None, Some(0), None, None]);
         assert_eq!(trim_empty(&mut heaps, true, empty), (Step::Done, vec![]));
+    }
+
+    #[test]
+    fn upload_ahead_requires_two_arena_slots_of_headroom() {
+        assert!(!has_ahead_slots([]));
+        assert!(!has_ahead_slots([MOST - 1]));
+        // One 16 MiB slot left triggers early background UploadHeap creation.
+        assert!(!has_ahead_slots([MOST]));
+        assert!(!has_ahead_slots([MOST, MOST - 1]));
+        // Two 16 MiB slots (in one piece or split across heaps) satisfies headroom.
+        assert!(has_ahead_slots([MOST * 2]));
+        assert!(has_ahead_slots([MOST, MOST]));
     }
 }
