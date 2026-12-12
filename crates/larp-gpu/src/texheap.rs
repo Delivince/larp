@@ -276,6 +276,16 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
+/// Same pass as [`bytes`], with the pooled block count and bytes included
+/// (skuza-oss/vodka `88d765f`'s `block_usage`): `[blocks, pooled bytes, all
+/// heap bytes, taken bytes]`; `None` before the first texture.
+pub(crate) fn block_usage() -> Option<[u64; 4]> {
+    ALLOCATOR.get()?.as_ref()?;
+    let pooled = pool_blocks()?;
+    let taken = self::bytes()?;
+    Some([pooled.count(), pooled.pools.iter().map(|p| p[1]).sum(), taken[0], taken[1]])
+}
+
 /// One worker sample of the four D3D12MA pools and the single-texture heaps.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PoolBlocks {

@@ -64,9 +64,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
 
 const PAGE: usize = 64 << 10;
 
@@ -309,6 +310,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     };
     struct One {
         address: usize,
+        /// The member's guest address end ([`Member::end`]).
+        end: usize,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
@@ -354,13 +357,34 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One { address, end: m.end, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
             for &j in there {
                 shares[i][j] = i != j;
+            }
+        }
+    }
+    // PR #443 (rison1337, issues #295 / #322): even with exact guest page overlap,
+    // the shoreline RGBA32F UAV and R11G11B10_FLOAT RT+UAV have incompatible opaque
+    // native layouts when only partially overlapping — keep them disjoint on the
+    // placed packer (this base has no tiled packer to isolate on as well).
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if !shares[i][j] {
+                continue;
+            }
+            if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+                // Common guest bytes: the overlap of the two members' address ranges.
+                let lo = ones[i].address.max(ones[j].address);
+                let hi = ones[i].end.min(ones[j].end);
+                let common = hi.saturating_sub(lo) as u64;
+                if incompatible_float_alias((&ones[i].desc, ones[i].size), (&ones[j].desc, ones[j].size), common) {
+                    shares[i][j] = false;
+                    shares[j][i] = false;
+                }
             }
         }
     }
@@ -502,10 +526,66 @@ pub(crate) fn report() {
     );
 }
 
+/// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
+/// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// The shoreline pass writes an RGBA32F UAV (691c456b95e4519f) and later
+/// samples it (ee153b918d4ef2c9). A packed-float render target aliases
+/// part of it on the console. On D3D12 those textures have opaque native
+/// layouts: even matching the guest page offsets left a blue fringe (#322).
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::heap_residency_priority;
     use crate::residency::Priority;
+
+    #[test]
+    fn shoreline_float_views_cannot_share_a_partial_allocation() {
+        use super::incompatible_float_alias;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let full = 4 << 20;
+        let part = 960 << 10;
+        assert!(incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+    }
 
     #[test]
     fn alias_pool_heap_residency_matches_tier_and_heap_kind() {

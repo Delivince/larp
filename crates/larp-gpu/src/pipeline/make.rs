@@ -38,11 +38,173 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Startup preload priority tiers for graphics pipelines kept resident in RAM.
+const TIER_NONE: u8 = 0;
+/// Previously drawn in an earlier session (`drawn-pipelines.txt`), bake, or cull.
+const TIER_DRAWN: u8 = 1;
+/// Depth-only shadow casters (`graphics_no_depth` with `NumRenderTargets == 0`).
+const TIER_NO_DEPTH_SHADOW: u8 = 2;
+/// Remaining non-depth-tested graphics pipelines (lighting, post-FX, UI, decals).
+const TIER_NO_DEPTH_OTHER: u8 = 3;
+
+/// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
+/// resident in RAM during startup to eliminate mid-gameplay draw stalls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreloadNoDepthMode {
+    /// Default on native Windows: preload previously drawn/bake/cull pipelines
+    /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
+    /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
+    /// RAM/commit headroom drops below the safety floor.
+    Auto,
+    /// Preload `drawn` + all `graphics_no_depth` (~73k PSOs, ~2 min startup)
+    /// guarded by the 4 GiB RAM floor (`force` lowers floor to 1.5 GiB).
+    All,
+    /// Preload `drawn` + all `graphics_no_depth` down to an emergency 1.5 GiB floor.
+    Force,
+    /// Preload only previously drawn, bake, and cull pipelines (default on Wine).
+    Drawn,
+    /// Legacy behavior: only compute pipelines stay resident at startup.
+    Off,
+}
+
+fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
+    let default = if on_wine {
+        PreloadNoDepthMode::Drawn
+    } else {
+        PreloadNoDepthMode::Auto
+    };
+    let Some(raw) = val else {
+        return default;
+    };
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return default;
+    }
+    match s.as_str() {
+        "auto" | "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => {
+            PreloadNoDepthMode::Auto
+        }
+        "all" => PreloadNoDepthMode::All,
+        "force" => PreloadNoDepthMode::Force,
+        "drawn" | "used" => PreloadNoDepthMode::Drawn,
+        "0" | "off" | "false" | "no" => PreloadNoDepthMode::Off,
+        _ => {
+            tracing::warn!(
+                value = raw,
+                "LARP_PRELOAD_NO_DEPTH: unrecognized value (expected auto, shadows, all, force, drawn, or off); using default"
+            );
+            default
+        }
+    }
+}
+
+fn preload_no_depth_mode() -> PreloadNoDepthMode {
+    static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
+        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
+        mode
+    })
+}
+
+/// Minimum free physical RAM and Windows commit headroom required to keep
+/// unseen `graphics_no_depth` PSOs resident in RAM (4 GiB in `Auto`, 1.5 GiB
+/// in `All`; `drawn`/bake/cull use 2 GiB in `Auto`/`Shadows`/`Drawn`).
+const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
+const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
+const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
+
+fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
+    match (mode, tier) {
+        (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
+        (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Drawn, _) => None,
+        (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, _) => None,
+        (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
+            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
+        }
+        (PreloadNoDepthMode::Force, TIER_DRAWN | TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
+            Some(PRELOAD_ALL_FLOOR_BYTES)
+        }
+        _ => None,
+    }
+}
+
+fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
+    match headroom {
+        Some((commit, phys)) => commit >= floor && phys >= floor,
+        None => true,
+    }
+}
+
+/// Windows virtual commit headroom (`ullAvailPageFile`) and available
+/// physical RAM (`ullAvailPhys`): both must hold, or a high-core compile
+/// burst can exhaust physical RAM while virtual commit still looks healthy.
+fn avail_memory_headroom() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        Some((mem.ullAvailPageFile, mem.ullAvailPhys))
+    } else {
+        None
+    }
+}
+
+static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
+static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn preload_allowed_for(tier: u8) -> bool {
+    let mode = preload_no_depth_mode();
+    let Some(floor) = preload_floor_for(mode, tier) else {
+        return false;
+    };
+    let exhausted = if tier == TIER_DRAWN {
+        &PRELOAD_DRAWN_EXHAUSTED
+    } else {
+        &PRELOAD_UNSEEN_EXHAUSTED
+    };
+    if exhausted.load(Ordering::Relaxed) {
+        PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    const SAMPLE_STRIDE: u64 = 32;
+    if PRELOAD_RAM_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+        let headroom = avail_memory_headroom();
+        if !headroom_allows_preload(headroom, floor) {
+            if !exhausted.swap(true, Ordering::Relaxed) {
+                let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
+                tracing::info!(
+                    tier,
+                    floor_mb = floor >> 20,
+                    avail_commit_mb = commit_mb,
+                    avail_phys_mb = phys_mb,
+                    "pipelines: RAM headroom reached preload safety floor; remaining unseen graphics_no_depth PSOs will load on demand"
+                );
+            }
+            PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    }
+    true
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
+    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
+    preload_tier: AtomicU8,
     /// The worker making it now, as its index plus one; 0 while no worker
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
@@ -92,10 +254,33 @@ impl Pending {
         described: &str,
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
+        let tier = if is_compute {
+            TIER_NONE
+        } else if shaders
+            .iter()
+            .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        {
+            TIER_DRAWN
+        } else if graphics.is_none()
+            || graphics
+                .as_deref()
+                .is_some_and(GraphicsState::is_depth_tested_geometry)
+        {
+            TIER_NONE
+        } else if graphics
+            .as_deref()
+            .is_some_and(|g| g.targets.NumRenderTargets == 0)
+        {
+            TIER_NO_DEPTH_SHADOW
+        } else {
+            TIER_NO_DEPTH_OTHER
+        };
         Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            preload_tier: AtomicU8::new(tier),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key,
@@ -117,6 +302,7 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            preload_tier: AtomicU8::new(TIER_NONE),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key: quad_key(&base.key),
@@ -128,6 +314,24 @@ impl Pending {
             dropped_count: AtomicU32::new(0),
             base: Some(base.clone()),
         }
+    }
+
+    fn preload_tier(&self) -> u8 {
+        self.preload_tier.load(Ordering::Relaxed)
+    }
+
+    fn mark_preload_drawn(&self) {
+        if !self.computes() {
+            self.preload_tier.store(TIER_DRAWN, Ordering::Relaxed);
+        }
+    }
+
+    fn should_preload_keep(&self) -> bool {
+        if self.computes() {
+            return false;
+        }
+        let tier = self.preload_tier();
+        tier != TIER_NONE && preload_allowed_for(tier)
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -178,6 +382,7 @@ impl Pending {
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
+        let keep_preload = self.should_preload_keep();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
         // Loading draw history for the first time can publish a commit pause.
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
@@ -195,6 +400,14 @@ impl Pending {
         let always_keep = compute || keep_graphics_pipelines();
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
+        // Non-async (`graphics_no_depth`, bake, cull) and previously drawn
+        // pipelines bypass the blob-only warmup (`keep_preload`) so their
+        // host PSOs are loaded from disk blobs into RAM at startup,
+        // eliminating multi-second mid-gameplay draw-thread stalls. The
+        // drawn-pipeline commit guard above still pauses retention on a
+        // low-commit PC, and `should_preload_keep` applies its own
+        // commit+physical headroom floor per tier.
+        let keep_resident = keep_resident || keep_preload;
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -254,13 +467,20 @@ impl Pending {
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
         let keep_finished = always_keep
+            || keep_preload
             || (made.is_some()
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
-            let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+            let kept = if compute {
+                &KEPT_COMPUTE
+            } else if keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX {
+                &KEPT_PRELOADED
+            } else {
+                &KEPT_FOR_DRAWS
+            };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
         } else {
@@ -497,19 +717,24 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
+/// Share one snapshot with the list reader. A title creation can win the
+/// race with listed() and put a pipeline on the workers' queue first.
+/// Mark it *before* either path can warm and discard a previously used PSO.
+fn prior_draws() -> &'static std::collections::HashSet<String> {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
-    DRAWN
-        .get_or_init(|| {
-            refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
-            tracing::info!(
-                count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
-            );
-            drawn
-        })
-        .contains(key)
+    DRAWN.get_or_init(|| {
+        refresh_drawn_commit_guard();
+        let drawn = super::created::drawn();
+        tracing::info!(
+            count = drawn.len(),
+            "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+        );
+        drawn
+    })
+}
+
+fn drawn_before(key: &str) -> bool {
+    prior_draws().contains(key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -646,10 +871,12 @@ impl SystemCommit {
     }
 }
 
-/// Graphics pipelines kept for draws, including those retained at warmup, compute
-/// pipelines (all kept), and the graphics pipelines released as soon as
-/// made because nothing had asked ([`Pending::make`]).
+/// Graphics pipelines kept for draws, graphics pipelines preloaded into RAM
+/// at startup (`graphics_no_depth` + previously drawn), compute pipelines
+/// (all kept), and the graphics pipelines released as soon as made because
+/// nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
+static KEPT_PRELOADED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
@@ -1373,11 +1600,37 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
-/// At the title's creation of a pipeline: the one with its key, queued for
-/// the workers. The first creation starts the listed ones ([`listed`]).
+/// Lazy mode skips replay of the full creation list. Still prepare the
+/// pipelines a cutscene cannot afford to wait on during its first shots.
+fn lazy_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LAZY_PIPELINES")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
+    !lazy || compute || tier == TIER_DRAWN
+}
+
+/// Compute dispatches are synchronous. Deferring them to their first
+/// dispatch can cost seconds of the opening sequence while its clock runs.
+/// In lazy mode use the title's own two creation batches, with the usual
+/// input hold and render-phase fence, without replaying every permutation.
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
-    static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    static START: std::sync::Once = std::sync::Once::new();
+    let lazy = lazy_pipelines();
+    START.call_once(|| {
+        if lazy {
+            HOLD.store(true, Ordering::Relaxed);
+            LISTED_QUEUED.store(true, Ordering::Relaxed);
+            tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
+            progress();
+        } else {
+            listed();
+        }
+    });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
@@ -1398,7 +1651,20 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    if !p.computes() && prior_draws().contains(p.key()) {
+        p.mark_preload_drawn();
+    }
+    if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+        queue(&p);
+    }
+    if lazy && !p.computes() {
+        static QUADS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+        if QUADS.get_or_init(super::created::quads).contains(p.key()) {
+            let q = shared(Pending::quad_of(&p));
+            q.mark_preload_drawn();
+            queue(&q);
+        }
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1525,12 +1791,17 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let drawn_keys = prior_draws();
+        let [mut queued, mut variants, mut drawn_marked] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
+            if drawn_keys.contains(p.key()) {
+                p.mark_preload_drawn();
+                drawn_marked += 1;
+            }
             queue(&p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -1549,7 +1820,12 @@ fn listed() {
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
-                queue(&shared(Pending::quad_of(&p)));
+                let q = shared(Pending::quad_of(&p));
+                if drawn_keys.contains(q.key()) {
+                    q.mark_preload_drawn();
+                    drawn_marked += 1;
+                }
+                queue(&q);
                 variants += 1;
             }
             p
@@ -1570,6 +1846,7 @@ fn listed() {
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
+            drawn_preloads = drawn_marked,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -1748,6 +2025,9 @@ fn progress() {
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                        kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+                        kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
+                        preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
@@ -1911,6 +2191,13 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    /// Previously drawn, bake, and cull graphics pipelines (highest graphics
+    /// preload priority).
+    preload_drawn: VecDeque<Arc<Pending>>,
+    /// Depth-only shadow casters (`graphics_no_depth`, `rts == 0`).
+    preload_shadows: VecDeque<Arc<Pending>>,
+    /// Remaining non-depth-tested graphics pipelines (`graphics_no_depth`).
+    preload_other: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
@@ -1925,6 +2212,9 @@ impl Queue {
     const fn new() -> Self {
         Self {
             compute_queued: VecDeque::new(),
+            preload_drawn: VecDeque::new(),
+            preload_shadows: VecDeque::new(),
+            preload_other: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             started: BTreeSet::new(),
@@ -1950,7 +2240,12 @@ impl Queue {
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
         } else {
-            self.queued.push_back(p.clone());
+            match p.preload_tier() {
+                TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
+                TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER => self.preload_other.push_back(p.clone()),
+                _ => self.queued.push_back(p.clone()),
+            }
         }
         Some(prev == NOT_QUEUED)
     }
@@ -1962,13 +2257,18 @@ impl Queue {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
+        // Compute pipelines ahead of graphics preloads (drawn -> rts=0 shadows
+        // -> other graphics_no_depth -> async depth-tested geometry), using
+        // lookahead to avoid compiling the same brand-new shader on two workers.
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| self.pop_graphics())?;
+            .or_else(|| Self::pop_from_graphics(&mut self.preload_drawn, &self.compiling))
+            .or_else(|| Self::pop_from_graphics(&mut self.preload_shadows, &self.compiling))
+            .or_else(|| Self::pop_from_graphics(&mut self.preload_other, &self.compiling))
+            .or_else(|| Self::pop_from_graphics(&mut self.queued, &self.compiling))?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -1979,9 +2279,9 @@ impl Queue {
         Some(p)
     }
 
-    /// The first queued graphics pipeline none of whose shaders another
-    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
-    /// the front; else the front one. The host driver compiles each new
+    /// The first queued graphics pipeline in `lane` none of whose shaders
+    /// another worker is compiling for the first time, within [`GRAPHICS_SCAN`]
+    /// of the front; else the front one. The host driver compiles each new
     /// shader at the pipeline it first comes with and reuses it whatever
     /// the partner or state (NVIDIA, cold cache: 5.0 s for a pipeline with
     /// a new mesh and pixel shader, 37 ms with both compiled), and the title
@@ -1991,17 +2291,21 @@ impl Queue {
     /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
     /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
     /// Only the order changes, never what is made.
-    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+    fn pop_from_graphics(
+        lane: &mut VecDeque<Arc<Pending>>,
+        compiling: &[(usize, usize)],
+    ) -> Option<Arc<Pending>> {
         // A queued entry can have been asked for since, and claimed.
-        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            self.queued.pop_front();
+        while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            lane.pop_front();
         }
-        let compiling = &self.compiling;
+        if lane.is_empty() {
+            return None;
+        }
         let at = if compiling.is_empty() {
             0
         } else {
-            self.queued
-                .iter()
+            lane.iter()
                 .take(GRAPHICS_SCAN)
                 .position(|p| {
                     p.queue_state.load(Ordering::Relaxed) == QUEUED
@@ -2009,7 +2313,7 @@ impl Queue {
                 })
                 .unwrap_or(0)
         };
-        self.queued.remove(at)
+        lane.remove(at)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -2520,6 +2824,8 @@ fn say_drained() {
             compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
+            preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -2653,6 +2959,87 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn preload_no_depth_mode_parsing_and_ram_floors() {
+        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
+        assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);
+        assert_eq!(parse_preload_no_depth_mode(Some("shadows"), false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(Some("drawn"), false), PreloadNoDepthMode::Drawn);
+        assert_eq!(parse_preload_no_depth_mode(Some("0"), false), PreloadNoDepthMode::Off);
+        assert_eq!(parse_preload_no_depth_mode(Some("off"), false), PreloadNoDepthMode::Off);
+
+        // Auto preloads drawn and rts=0 shadow casters, skipping unseen non-shadow and graphics_depth.
+        assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NONE), None);
+        assert_eq!(
+            preload_floor_for(PreloadNoDepthMode::Auto, TIER_DRAWN),
+            Some(PRELOAD_DRAWN_FLOOR_BYTES)
+        );
+        assert_eq!(
+            preload_floor_for(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW),
+            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
+        );
+        assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER), None);
+
+        // All includes TIER_NO_DEPTH_OTHER at 4 GiB floor; Force lowers floor to 1.5 GiB.
+        assert_eq!(
+            preload_floor_for(PreloadNoDepthMode::All, TIER_NO_DEPTH_OTHER),
+            Some(PRELOAD_UNSEEN_FLOOR_BYTES)
+        );
+        assert_eq!(
+            preload_floor_for(PreloadNoDepthMode::Force, TIER_NO_DEPTH_OTHER),
+            Some(PRELOAD_ALL_FLOOR_BYTES)
+        );
+
+        // Drawn skips both unseen tiers; Off skips all.
+        assert_eq!(preload_floor_for(PreloadNoDepthMode::Drawn, TIER_NO_DEPTH_SHADOW), None);
+        assert!(preload_floor_for(PreloadNoDepthMode::Drawn, TIER_DRAWN).is_some());
+        assert_eq!(preload_floor_for(PreloadNoDepthMode::Off, TIER_DRAWN), None);
+
+        // RAM headroom check enforces both commit and physical free RAM floors.
+        assert!(headroom_allows_preload(Some((8 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
+        assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
+        assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
+        assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn selective_startup_keeps_blocking_dispatches_and_draw_history() {
+        assert!(preload_on_creation(true, true, TIER_NONE));
+        assert!(preload_on_creation(true, false, TIER_DRAWN));
+        for tier in [TIER_NONE, TIER_NO_DEPTH_SHADOW, TIER_NO_DEPTH_OTHER] {
+            assert!(!preload_on_creation(true, false, tier));
+            assert!(preload_on_creation(false, false, tier));
+        }
+    }
+
+    #[test]
+    fn preload_lanes_pop_drawn_then_shadows_then_other_then_plain_graphics() {
+        fn pixel(name: &str) -> Arc<Pending> {
+            pending("pixel", name)
+        }
+        let mut queue = Queue::new();
+        let plain = pixel("plain");
+        let other = pixel("other");
+        other.preload_tier.store(TIER_NO_DEPTH_OTHER, Ordering::Relaxed);
+        let shadow = pixel("shadow");
+        shadow.preload_tier.store(TIER_NO_DEPTH_SHADOW, Ordering::Relaxed);
+        let drawn = pixel("drawn");
+        drawn.preload_tier.store(TIER_DRAWN, Ordering::Relaxed);
+        let compute = pending("compute", "compute");
+        // Pushed in reverse priority order: lane, not push order, decides.
+        for p in [&plain, &other, &shadow, &drawn, &compute] {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        assert_eq!(
+            drained(&mut queue),
+            ["compute", "drawn", "shadow", "other", "plain"]
+        );
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {

@@ -523,6 +523,9 @@ pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    /// Raw tiled bytes detiled by compute into a copy-ready footprint
+    /// (skuza-oss/vodka `682ed12`, LARP_GPU_DETILE).
+    GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -1098,7 +1101,7 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
@@ -1113,7 +1116,7 @@ pub fn landed(into: Destination, ok: bool) {
                 hosted.try_precreate();
             }
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
             precreate(&hosted, &d);
             (id, d, shape, new, origin)
         }
@@ -1146,6 +1149,7 @@ pub fn landed(into: Destination, ok: bool) {
         if let Some(upload) = d.upload {
             queue([upload]);
         }
+        queue(d.gpu);
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -1171,7 +1175,7 @@ pub fn landed(into: Destination, ok: bool) {
 /// [`Hosted::try_precreate`] in `landed`'s `Work::Change` is kept: it does
 /// not cache a transient failure, this authoritative call does.
 fn precreate(hosted: &Hosted, d: &Detiled) {
-    if d.upload.is_some() && precreate_on() {
+    if (d.upload.is_some() || !d.gpu.is_empty()) && precreate_on() {
         let _ = hosted.texture(crate::texevents::Maker::Detile);
     }
 }
@@ -1199,6 +1203,7 @@ const PLACEMENT: u64 = 512;
 /// What a buffer's detiling made.
 struct Detiled {
     upload: Option<Op>,
+    gpu: Vec<Op>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1337,10 +1342,12 @@ fn detile(
     image: Option<&(larp_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
+    gpu: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
+        gpu: Vec::new(),
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1394,17 +1401,55 @@ fn detile(
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
         return d;
+    }
+    // Loaded textures retain CPU pointers into their upload buffer. Streamed
+    // changes need those pointers only for CPU reads or kept-texture hashes.
+    // Every other eligible piece is detiled by compute instead; a piece whose
+    // GPU preparation declines (kill-switch, no pass, no scratch) stays here
+    // and is detiled by the CPU as before (skuza-oss/vodka `682ed12`).
+    let mut cpu_parts = Vec::new();
+    for (level, slice, sub, f, rows, row_bytes, n) in parts {
+        let source = (|| {
+            if !gpu || cpu || hashes {
+                return None;
+            }
+            let m = &layout.mips[(level - shift) as usize];
+            if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes) || f.Footprint.Depth != 1 {
+                return None;
+            }
+            let (start, end) = place(layout, level - shift, slice);
+            let start = usize::try_from(start.checked_sub(offset)?).ok()?;
+            let end = usize::try_from(end.checked_sub(offset)?).ok()?;
+            let source = bytes.get(start..end)?;
+            crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+        })();
+        if let Some(prepared) = source {
+            d.done.push((level, slice));
+            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+        } else {
+            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+        }
+    }
+    if cpu_parts.is_empty() {
+        return d;
+    }
+    total = 0;
+    for p in &mut cpu_parts {
+        total = total.next_multiple_of(PLACEMENT);
+        p.3.Offset = total;
+        total += p.6;
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
-    let mut copies = Vec::with_capacity(parts.len());
-    let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
+    let mut copies = Vec::with_capacity(cpu_parts.len());
+    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
@@ -1417,17 +1462,17 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
-            parts.iter().filter(|p| p.1 == slice).collect();
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
+            cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1884,9 +1929,20 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
+/// The store's look at the card's memory once a frame
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
+    // Once a frame (skuza-oss/vodka `88d765f`): repeated submissions in
+    // one frame would re-walk the same trim. The compaction half of that
+    // commit is not ported: this branch has no `compact`/`sparse` heap
+    // relocation to gate (see REPORT.md).
+    static LAST_TRIM_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(std::sync::atomic::Ordering::Relaxed) == frame
+        || LAST_TRIM_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) == frame
+    {
+        return;
+    }
     with_mips(|m| m.store.trim());
 }
 
@@ -2139,7 +2195,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // The placing thread's own detile: the shape's whole level
                 // set, from the bytes where the layout puts them.
                 let mips = shape.layout().desc.mips;
-                let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+                let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
                 precreate(hosted, &d);
                 let layout = shape.layout();
                 let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
@@ -2382,7 +2438,7 @@ fn run_detile(job: &Job) {
     if !live {
         return;
     }
-    let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None, LOADED_BYTES, false);
+    let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None, LOADED_BYTES, false, false);
     precreate(&job.hosted, &d);
     let layout = job.shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };

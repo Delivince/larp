@@ -54,6 +54,30 @@ use windows::core::Interface;
 
 use crate::object::This;
 
+/// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
+/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on; set `0`/`off`
+/// to free SR when RR runs). Prevents synchronous NGX feature re-creation
+/// freezes on cutscenes and black fades that briefly drop back from RR to SR
+/// (credit: Xmarc / @recompdev).
+///
+/// Wave 20B port note: `ecad957` has no RR (`crate::rr`) dispatch path to
+/// guard with this, so the flag is ported without an anrop; wire it where
+/// the SR feature is released on RR takeover when that path lands.
+#[allow(dead_code)] // anrop saknas tills RR-vägen (`crate::rr`) landar; se doc ovan
+fn keep_sr_with_rr() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| keep_sr_with_rr_for(std::env::var("LARP_DLSS_KEEP_SR").ok().as_deref()))
+}
+
+/// [`keep_sr_with_rr`] for the variable's value: on unless an off word (`0`,
+/// `off`, ...), mirroring `enabled_by_default` in the vodka source.
+fn keep_sr_with_rr_for(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.trim();
+        !(v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
+    })
+}
+
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
@@ -73,7 +97,18 @@ fn wanted_for(value: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod wanted_tests {
-    use super::wanted_for;
+    use super::{keep_sr_with_rr_for, wanted_for};
+
+    #[test]
+    fn keep_sr_with_rr_defaults_on_unless_off_word() {
+        assert!(keep_sr_with_rr_for(None));
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!keep_sr_with_rr_for(Some(off)), "{off:?}");
+        }
+        for on in ["1", "on", "true", "hw"] {
+            assert!(keep_sr_with_rr_for(Some(on)), "{on:?}");
+        }
+    }
 
     #[test]
     fn upscaler_off_by_text_or_number_is_unhooked() {

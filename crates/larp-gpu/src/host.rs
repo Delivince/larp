@@ -2155,6 +2155,37 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
+/// Dedups `buffers` by `key`, keeping the first of each key and summing
+/// `bytes` over the kept entries (skuza-oss/vodka `682ed12`): uploads and
+/// GPU-detile scratch arenas are shared, so retiring each once suffices.
+pub(crate) fn dedup_buffers_by_key<T>(
+    buffers: Vec<T>,
+    key: impl Fn(&T) -> usize,
+    bytes: impl Fn(&T) -> usize,
+) -> (Vec<T>, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    for buffer in buffers {
+        if seen.insert(key(&buffer)) {
+            total += bytes(&buffer);
+            kept.push(buffer);
+        }
+    }
+    (kept, total)
+}
+
+/// Retires each distinct upload `buffer` once (by its COM pointer).
+pub(crate) fn retire_unique_upload_buffers(buffers: Vec<ID3D12Resource>) {
+    let (buffers, _bytes) = dedup_buffers_by_key(buffers, |b| b.as_raw() as usize, |b| {
+        // SAFETY: live D3D12 buffer resource.
+        usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
+    });
+    for buffer in buffers {
+        retire(buffer);
+    }
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -3776,7 +3807,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed.
-        if dred_on() {
+        if dred_hw_on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
@@ -5038,6 +5069,18 @@ fn record_twin_copy(
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        larp_core::switch::on("LARP_D3D12_DRED")
+            && std::env::var_os("LARP_D3D12_DRED")
+                .is_none_or(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+    })
+}
+
+/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
+/// names) without the runtime's command noting: enabled by either
+/// `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw` (vodka `a446760`).
+pub(crate) fn dred_hw_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
 }
 
@@ -5123,7 +5166,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || larp_core::switch::on("LARP_NAME_OBJECTS")
+        dred_hw_on() || aftermath_wanted() || larp_core::switch::on("LARP_NAME_OBJECTS")
     })
 }
 
@@ -8561,7 +8604,10 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Until the device is published no caller can have submitted flights.
+    // A CPU fence wait must not start (or block on) device initialization
+    // (skuza-oss/vodka `88d765f`).
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -10684,6 +10730,7 @@ impl Host {
         let mut at = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -10712,6 +10759,36 @@ impl Host {
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
+                        }
+                        Op::GpuUpload { into, subresource, prepared } => {
+                            buffers.push(prepared.raw.clone());
+                            gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                            let Some(i) = find(&mut seen, &mut at, into) else { continue };
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                            }
+                            // SAFETY: the list is open and buffers/gpu_holds
+                            // retain prepared resources through submission.
+                            crate::detile_gpu::record(&list, prepared);
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&prepared.output),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            // The arena can hold another mip in this list or a
+                            // later submission; each segment starts in common.
+                            list.ResourceBarrier(&[transition(
+                                &prepared.output,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )]);
                         }
                         Op::Copy { from, into, subresources } => {
                             let (Some(f), Some(i)) = (find(&mut seen, &mut at, from), find(&mut seen, &mut at, into)) else {
@@ -10791,8 +10868,21 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for buffer in buffers {
-            retire(buffer);
+        // Each upload arena buffer once: uploads share them.
+        retire_unique_upload_buffers(buffers);
+        // The GPU detiles' scratch outputs, each arena once: the hold beside
+        // each buffer keeps its arena alive until this submission has
+        // finished, as the upload buffers above (skuza-oss/vodka `88d765f`).
+        let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
+            gpu_holds,
+            |(buffer, _)| buffer.as_raw() as usize,
+            |(buffer, _)| {
+                // SAFETY: live D3D12 buffer resource.
+                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
+            },
+        );
+        for hold in gpu_holds {
+            retire(hold);
         }
         drop(seen);
         drop(ops);
@@ -13120,6 +13210,14 @@ impl Host {
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
+        // Behind every copy the copy queue was sent so far: `object_send`
+        // above (and the sends a concurrent submission queued) tie copy-queue
+        // command allocators (`keep_copy`), retired upload/dst buffers
+        // (`retire`), and staging arenas to this submission's completion on
+        // the graphics queue. Without this wait a 0.05 ms Present finish lets
+        // those allocators/buffers be reset/freed mid-DMA (0x887A0006)
+        // (vodka `a446760`).
+        self.behind_copies(crate::queues::GRAPHICS);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -14058,7 +14156,7 @@ impl Host {
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_hw_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
         };
         let mut text = String::new();
         let mut fault_va = None;

@@ -171,6 +171,19 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether this pipeline draws depth-tested color world geometry, as
+    /// opposed to a depth-only shadow pass (`NumRenderTargets == 0`) or a
+    /// fullscreen pass with no depth format. Startup preload tiering
+    /// (`super::make`) keeps the latter resident ahead of their first draw:
+    /// a shadow caster or a `graphics_no_depth` pipeline made only for its
+    /// blob and released would stall the draw thread for seconds at its
+    /// first use in a cutscene or a new area.
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets > 0
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -2014,6 +2027,25 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    #[test]
+    fn depth_tested_geometry_classifies_world_and_shadow_passes() {
+        // Default has DepthEnable=true but DXGI_FORMAT_UNKNOWN -> fullscreen/no-depth pass.
+        let mut g = GraphicsState::default();
+        assert!(!g.is_depth_tested_geometry());
+
+        // Depth-only / shadow pass (NumRenderTargets = 0, D32_FLOAT).
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!g.is_depth_tested_geometry());
+
+        // Depth-tested world geometry (NumRenderTargets = 1, D32_FLOAT).
+        g.targets.NumRenderTargets = 1;
+        assert!(g.is_depth_tested_geometry());
+
+        // Fullscreen lighting / post-process / UI with DepthEnable=false.
+        g.depth.DepthEnable = false.into();
+        assert!(!g.is_depth_tested_geometry());
     }
 }
 

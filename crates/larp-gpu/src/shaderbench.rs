@@ -1313,6 +1313,9 @@ mod tests {
                         p.display()
                     );
                     e.host_shader.dxil = bytes;
+                    if !e.host_shader.root_srvs.contains(&larp_shader::emit::SLOT_SHIFTS) {
+                        e.host_shader.root_srvs.push(larp_shader::emit::SLOT_SHIFTS);
+                    }
                 }
             }
         }

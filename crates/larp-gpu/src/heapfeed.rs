@@ -1536,8 +1536,13 @@ fn writers_done(generation: usize) {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
-        } else {
+        } else if spins < 320 {
             std::thread::yield_now();
+        } else {
+            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep so
+            // a higher-priority submitting thread cannot starve a lower-priority
+            // title thread that is finishing its copy (@recompdev / issue #266).
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 }
